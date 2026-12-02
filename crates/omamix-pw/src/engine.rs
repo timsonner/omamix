@@ -23,15 +23,6 @@
 //! a headphone send would put the mic in the headphones. Neither stream sets
 //! `target.object` or `AUTOCONNECT`, so neither attaches itself to a sink.
 //!
-//! The loop thread binds the `default` metadata object and listens to
-//! `property` events. It does not write metadata. Mix Mic is created
-//! only after `default.audio.source` has been read. If that read never
-//! arrives, Mix Mic is not published. If the default source is Mix Mic, the
-//! loop quits, which destroys the Mix Mic node and leaves the session default
-//! where the session manager put it. A `DefaultSource` strip keeps that
-//! kind, so a later default-source name moves the tap instead of staying on
-//! the name read at startup.
-//!
 //! Each node that feeds a strip is read for its Props param (`mute`,
 //! `channelVolumes`, and `softMute` / `softVolumes` when the pod has them).
 //! The loop subscribes to later Props changes. It does not write volume or
@@ -1772,6 +1763,7 @@ fn note_remove(shared: &LoopShared, id: u32) {
         }
     }
     inner.bindings.retain(|binding| binding.id != id);
+    inner.bind_queue.retain(|global| global.id != id);
 }
 
 fn note_info(shared: &LoopShared, id: u32, props: &[(String, String)]) {
@@ -2091,7 +2083,9 @@ fn bind_one(shared: &Rc<LoopShared>, global: &GlobalObject<PropertiesBox>) {
         _ => return,
     };
     shared.inner.borrow_mut().bindings.push(binding);
-    if let Some(node) = shared.inner.borrow_mut().nodes.get_mut(&id) {
+    if matches!(global.type_, pw::types::ObjectType::Node)
+        && let Some(node) = shared.inner.borrow_mut().nodes.get_mut(&id)
+    {
         node.bound = true;
     }
 }
@@ -2924,27 +2918,21 @@ fn note_metadata(shared: &LoopShared, key: &str, value: Option<&str>) {
     let name = value.and_then(metadata::metadata_node_name);
     let mut inner = shared.inner.borrow_mut();
     if key == metadata::AUDIO_SOURCE_KEY {
-        if name.as_deref() == Some(MIX_MIC_NODE_NAME) {
-            eprintln!(
-                "omamix: warning: Mix Mic is the default source, so the Mix Mic node is being removed. A stored choice of Mix Mic does this on every start. Pick another source, then start omamix again."
-            );
-            inner.source_seen = true;
-            inner.default_source = name;
-            inner.quit = true;
-            if !inner.ready_sent
-                && let Some(tx) = inner.ready_tx.take()
-            {
-                let _ = tx.send(Boot::Failed(
-                    "Mix Mic is the default source, so it was not left published".into(),
-                ));
+        let seen = inner.source_seen;
+        let previous = inner.default_source.clone();
+        let observation = metadata::observe_default_source(previous.as_deref(), name.as_deref());
+        if seen {
+            match observation {
+                DefaultDeviceObservation::Changed { now } => {
+                    eprintln!("omamix: default source is now {now}");
+                }
+                DefaultDeviceObservation::MixMicIsDefault
+                    if previous.as_deref() != Some(MIX_MIC_NODE_NAME) =>
+                {
+                    eprintln!("omamix: default source is now {MIX_MIC_NODE_NAME}");
+                }
+                _ => {}
             }
-            return;
-        }
-        if inner.source_seen
-            && let DefaultDeviceObservation::Changed { now } =
-                metadata::observe_default_source(inner.default_source.as_deref(), name.as_deref())
-        {
-            eprintln!("omamix: default source is now {now}");
         }
         inner.source_seen = true;
         inner.default_source = name;
@@ -3096,14 +3084,13 @@ fn resolve_requested_devices(inner: &mut LoopInner) -> Result<(), String> {
         let name = metadata::resolve_default_source(&snapshot)
             .map_err(|_| "no default audio source".to_string())?;
         if name == MIX_MIC_NODE_NAME {
-            return Err(
-                "the default source is Mix Mic, so it is not attached to a strip".to_string(),
-            );
+            eprintln!("omamix: the default source is Mix Mic, so it is not attached to a strip");
+        } else {
+            if !inner.source_seen {
+                inner.source_seen = true;
+            }
+            wanted.push(name);
         }
-        if !inner.source_seen {
-            inner.source_seen = true;
-        }
-        wanted.push(name);
     }
     let catalog = catalog_nodes(inner);
     let missing = route::absent_device_names(&wanted, &catalog);
@@ -3685,5 +3672,203 @@ mod source_prop_tests {
         assert!(level_from(&soft_only).is_muted());
         let soft_flag = props_pod(Some(false), Some(&[1.0]), Some(true), Some(&[1.0]));
         assert!(level_from(&soft_flag).is_muted());
+        mix_mic_as_default_source_stays_published_and_is_not_a_strip();
+    }
+
+    fn capture(name: &str, owned: bool) -> NodeRec {
+        NodeRec {
+            identity: NodeIdentity {
+                node_name: name.to_string(),
+                media_class: "Audio/Source/Virtual".into(),
+                omamix_owned: owned,
+                ..NodeIdentity::default()
+            },
+            bound: true,
+            level: None,
+            logged_muted: None,
+            props_polls: 0,
+        }
+    }
+
+    fn harness(scene: Scene) -> (LoopShared, std::sync::mpsc::Receiver<Boot>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = LoopShared {
+            pending: Mutex::new(Vec::new()),
+            view: None,
+            inner: RefCell::new(LoopInner {
+                instance: "test".into(),
+                scene,
+                tone: false,
+                fallback_missing_devices: false,
+                queue: CommandQueue::new(),
+                ready_tx: Some(tx),
+                ready_sent: false,
+                own: Some(OwnClient {
+                    client_id: 3,
+                    pid: 1,
+                }),
+                mix_mic_node: Some(9),
+                filter_node: Some(8),
+                source_seen: false,
+                sink_seen: false,
+                default_source: None,
+                default_sink: None,
+                configured_source: None,
+                configured_seen: false,
+                settle_round: 3,
+                settle_pending: None,
+                saw_settle_done: false,
+                strips_checked: false,
+                started: Instant::now(),
+                list_tx: None,
+                published: true,
+                engine_linked: false,
+                engine_saw_edges: false,
+                engine_link_keys: Vec::new(),
+                engine_up: [false, false],
+                engine_tries: 0,
+                engine_wait: 0,
+                retired_slots: Vec::new(),
+                quit: false,
+                nodes: HashMap::new(),
+                ports: HashMap::new(),
+                edges: HashMap::new(),
+                taps: HashMap::new(),
+                refused: HashMap::new(),
+                unlinked_clients: HashSet::new(),
+                clients: HashMap::new(),
+                bind_queue: Vec::new(),
+                bindings: Vec::new(),
+                links: HashMap::new(),
+                next_link_key: 1,
+                adapter: None,
+                core: std::ptr::null_mut(),
+                registry: std::ptr::null_mut(),
+                stats_logged: None,
+            }),
+        };
+        (shared, rx)
+    }
+
+    fn source_value(name: &str) -> String {
+        format!("{{\"name\":\"{name}\"}}")
+    }
+
+    fn mix_mic_as_default_source_stays_published_and_is_not_a_strip() {
+        let mut scene = Scene::empty("headless");
+        scene
+            .strips
+            .push(Strip::new(1, "default", SourceKind::DefaultSource));
+        scene.strips.push(Strip::new(
+            2,
+            "other",
+            SourceKind::CaptureDevice {
+                node_name: "other-source".into(),
+            },
+        ));
+        let (shared, rx) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.nodes.insert(4, capture("other-source", false));
+            inner.nodes.insert(9, capture(MIX_MIC_NODE_NAME, true));
+            inner
+                .nodes
+                .insert(8, capture(contract::FILTER_NODE_NAME, true));
+        }
+
+        note_metadata(
+            &shared,
+            metadata::AUDIO_SOURCE_KEY,
+            Some(&source_value(MIX_MIC_NODE_NAME)),
+        );
+        {
+            let inner = shared.inner.borrow();
+            assert!(inner.source_seen);
+            assert_eq!(inner.default_source.as_deref(), Some(MIX_MIC_NODE_NAME));
+            assert!(!inner.quit);
+            assert!(inner.published);
+            assert!(inner.adapter.is_none());
+            assert!(inner.ready_tx.is_some());
+        }
+        assert!(rx.try_recv().is_err());
+
+        let resolved = resolve_requested_devices(&mut shared.inner.borrow_mut());
+        assert!(resolved.is_ok());
+        {
+            let inner = shared.inner.borrow();
+            assert!(!inner.quit);
+            assert!(matches!(
+                inner.scene.strips[0].source,
+                SourceKind::DefaultSource
+            ));
+            let peers = wanted_peers(&inner);
+            assert!(peers.contains(&4));
+            assert!(!peers.contains(&9));
+            assert!(!peers.contains(&8));
+        }
+
+        note_metadata(
+            &shared,
+            metadata::AUDIO_SOURCE_KEY,
+            Some(&source_value("other-source")),
+        );
+        {
+            let inner = shared.inner.borrow();
+            assert_eq!(inner.default_source.as_deref(), Some("other-source"));
+            assert!(!inner.quit);
+            assert!(inner.published);
+            let peers = wanted_peers(&inner);
+            assert!(peers.contains(&4));
+            assert!(!peers.contains(&9));
+        }
+        assert!(rx.try_recv().is_err());
+
+        note_metadata(
+            &shared,
+            metadata::AUDIO_SOURCE_KEY,
+            Some(&source_value(MIX_MIC_NODE_NAME)),
+        );
+        {
+            let inner = shared.inner.borrow();
+            assert_eq!(inner.default_source.as_deref(), Some(MIX_MIC_NODE_NAME));
+            assert!(!inner.quit);
+            assert!(inner.published);
+            assert!(inner.ready_tx.is_some());
+            let peers = wanted_peers(&inner);
+            assert!(peers.contains(&4));
+            assert!(!peers.contains(&9));
+        }
+        assert!(rx.try_recv().is_err());
+
+        note_metadata(
+            &shared,
+            metadata::AUDIO_SOURCE_KEY,
+            Some(&source_value(MIX_MIC_NODE_NAME)),
+        );
+        {
+            let inner = shared.inner.borrow();
+            assert!(!inner.quit);
+            assert!(inner.published);
+        }
+        assert!(rx.try_recv().is_err());
+
+        let mut explicit = Scene::empty("headless");
+        explicit.strips.push(Strip::new(
+            3,
+            "mix",
+            SourceKind::CaptureDevice {
+                node_name: MIX_MIC_NODE_NAME.into(),
+            },
+        ));
+        let (explicit_shared, _) = harness(explicit);
+        {
+            let mut inner = explicit_shared.inner.borrow_mut();
+            inner.nodes.insert(9, capture(MIX_MIC_NODE_NAME, true));
+            inner.source_seen = true;
+            inner.default_source = Some("other-source".into());
+        }
+        let refused = resolve_requested_devices(&mut explicit_shared.inner.borrow_mut());
+        assert!(refused.is_err());
+        assert!(!explicit_shared.inner.borrow().quit);
     }
 }

@@ -105,9 +105,6 @@ pub fn metadata_node_name(value: &str) -> Option<String> {
 }
 
 /// What to do after reading a default device name.
-///
-/// [`DefaultDeviceObservation::MixMicIsDefault`] means destroy the Mix Mic
-/// node. None of these variants is a write.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DefaultDeviceObservation {
     Steady,
@@ -115,9 +112,6 @@ pub enum DefaultDeviceObservation {
     MixMicIsDefault,
 }
 
-/// Classify the default source. Mix Mic as that source is
-/// [`DefaultDeviceObservation::MixMicIsDefault`] even when the name did not
-/// change, so a node that is already the default is torn down.
 pub fn observe_default_source(
     previous: Option<&str>,
     now: Option<&str>,

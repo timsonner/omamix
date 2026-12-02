@@ -708,33 +708,56 @@ pw-metadata -r "${XDG_RUNTIME_DIR:?}/omamix-private-0" \
   -n default 0 default.audio.source '{ "name": "omamix.mix-mic" }' \
   >"$OMAMIX_SCRATCH/log/metadata-set.txt" 2>&1
 
-warned=0
+noticed=0
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if [ -f "$OMAMIX_SCRATCH/log/omamix.log" ] \
-    && grep -q 'Mix Mic is the default source' "$OMAMIX_SCRATCH/log/omamix.log" 2>/dev/null; then
-    warned=1
+    && grep -q 'default source is now omamix.mix-mic' "$OMAMIX_SCRATCH/log/omamix.log" 2>/dev/null; then
+    noticed=1
     break
   fi
   sleep 0.1
 done
-if [ "$warned" != 1 ]; then
-  die "Mix Mic default-source warning was not logged"
+if [ "$noticed" != 1 ]; then
+  die "Mix Mic default-source notice was not logged"
 fi
-echo "Mix Mic default-source warning logged"
+echo "Mix Mic default-source notice logged"
+if ! daemon_alive omamix; then
+  die "omamix quit when Mix Mic became the default source"
+fi
 
-python3 - "${XDG_RUNTIME_DIR:?}/omamix-private-0" "$OMAMIX_SCRATCH/log/omamix.log" <<'PY' || die "Mix Mic was still published after the warning"
+python3 - "${XDG_RUNTIME_DIR:?}/omamix-private-0" "$OMAMIX_SCRATCH/log/omamix.log" <<'PY' || die "Mix Mic was removed or linked into the engine"
 import json, subprocess, sys
 socket = sys.argv[1]
 raw = subprocess.check_output(["pw-dump", "-N", "-r", socket], text=True)
+data = json.loads(raw)
 source_id = None
-for obj in json.loads(raw):
+mix_id = None
+names = {}
+for obj in data:
     if obj.get("type") != "PipeWire:Interface:Node":
         continue
     props = (obj.get("info") or {}).get("props") or {}
-    if props.get("node.name") == "omamix.mix-mic":
-        sys.exit(1)
-    if props.get("node.name") == "private-source":
+    name = props.get("node.name")
+    names[str(obj["id"])] = name
+    if name == "omamix.mix-mic":
+        mix_id = str(obj["id"])
+    if name == "private-source":
         source_id = str(obj["id"])
+if mix_id is None:
+    sys.exit(1)
+for obj in data:
+    if obj.get("type") != "PipeWire:Interface:Link":
+        continue
+    info = obj.get("info") or {}
+    bag = (info.get("props") or {})
+    out_id = bag.get("link.output.node")
+    in_id = bag.get("link.input.node")
+    if out_id is None:
+        out_id = info.get("output-node-id")
+    if in_id is None:
+        in_id = info.get("input-node-id")
+    if names.get(str(out_id)) == "omamix.mix-mic" and names.get(str(in_id)) == "omamix.mix-engine":
+        sys.exit(1)
 meta = subprocess.check_output(
     ["pw-metadata", "-r", socket, "-n", "default"], text=True
 )
@@ -746,7 +769,7 @@ subprocess.check_call(
     ["pw-cli", "-r", socket, "destroy", source_id],
     stdout=subprocess.DEVNULL,
 )
-print("private-source removed")
+print("Mix Mic stayed published")
 PY
 
 if [ "$OMAMIX_WP_STARTED" = 1 ] && ! daemon_alive wireplumber; then
