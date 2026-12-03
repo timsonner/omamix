@@ -1360,8 +1360,6 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.sample_peak = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("scope\t") {
             decode_scope_line(rest, &mut levels)?;
-        } else {
-            return Err(ControlError::new(format!("bad levels line {line}")));
         }
     }
     Ok(levels)
@@ -2160,5 +2158,22 @@ mod levels_protocol_tests {
         let again = decode_levels(&legacy).unwrap();
         assert_eq!(again.xruns, 0);
         assert_eq!(again.master_limit_gr, 0.0);
+    }
+
+    #[test]
+    fn levels_unknown_line_decodes() {
+        let mut modern = Levels::silent();
+        modern.xruns = 2;
+        let mut body = encode_levels(&modern);
+        body.push_str("\nintegrated_lufs=-14.0\n");
+        assert!(!legacy_levels_body(&body));
+        let decoded = decode_levels(&body).unwrap();
+        assert_eq!(decoded.xruns, 2);
+    }
+
+    #[test]
+    fn levels_malformed_known_line_errors() {
+        let body = "published=1\nmaster_peak=not-a-float\n";
+        assert!(decode_levels(body).is_err());
     }
 }

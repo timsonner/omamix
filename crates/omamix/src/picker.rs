@@ -1018,7 +1018,9 @@ mod tests {
 
     #[test]
     fn changes_save_only_after_the_debounce_and_the_file_matches() {
-        let dir = std::env::temp_dir().join(format!("omamix-picker-{}", std::process::id()));
+        let dir = omamix_core::test_temp_dir(
+            "picker-changes_save_only_after_the_debounce_and_the_file_matches",
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("scene.toml");
         let mut picker = Picker::from_scene(Scene::empty("window"));
@@ -1139,7 +1141,7 @@ mod tests {
         picker.set_strip_band(id, 3, 6.0, due);
         picker.set_strip_comp_enabled(id, true, due);
         picker.set_master_comp_enabled(true, due);
-        let dir = std::env::temp_dir().join(format!("omamix-eq-{}", std::process::id()));
+        let dir = omamix_core::test_temp_dir("picker-eq_band_clamps_resets_flat_and_saves");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("scene.toml");
         omamix_core::save_scene_file(&path, picker.scene()).unwrap();
@@ -1314,7 +1316,9 @@ mod tests {
             EditResult::Unchanged
         ));
         assert!(picker.is_dirty());
-        let dir = std::env::temp_dir().join(format!("omamix-chain-{}", std::process::id()));
+        let dir = omamix_core::test_temp_dir(
+            "picker-chain_reorder_keeps_the_limiter_last_and_bypass_clears_latency",
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("scene.toml");
         omamix_core::save_scene_file(&path, picker.scene()).unwrap();
@@ -1385,7 +1389,8 @@ mod tests {
             picker.set_pan(id, f32::NAN, now),
             Some(StripParamUpdate::Pan(0.0))
         );
-        let dir = std::env::temp_dir().join(format!("omamix-pan-{}", std::process::id()));
+        let dir =
+            omamix_core::test_temp_dir("picker-set_pan_clamps_marks_dirty_and_returns_command");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("scene.toml");
         omamix_core::save_scene_file(&path, picker.scene()).unwrap();
