@@ -65,6 +65,7 @@ use pw::spa::pod::Pod;
 
 use crate::EngineError;
 use crate::contract;
+use crate::control::{ControlState, Levels};
 use crate::filter::{MixFilter, ProcessShared};
 use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP, TapSlots};
 
@@ -309,7 +310,15 @@ pub fn open_window_engine(scene: Scene) -> Result<WindowEngine, EngineError> {
         .name("omamix-pw".into())
         .spawn(move || {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                pw_thread(options, None, pw_rx, ready_tx, queue, Some(view_thread));
+                pw_thread(
+                    options,
+                    None,
+                    pw_rx,
+                    ready_tx,
+                    queue,
+                    Some(view_thread),
+                    None,
+                );
             }));
         })
         .map_err(|err| EngineError::PipeWire(err.to_string()))?;
@@ -334,15 +343,25 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Boot>();
     let (pw_tx, pw_rx) = pw::channel::channel::<LoopMsg>();
     let queue = CommandQueue::new();
+    let control = ControlState::new(options.scene.clone(), queue.sender());
     arm_signals();
 
     let duration = options.duration;
     let tone = options.tone;
+    let control_thread = Arc::clone(&control);
     let thread = std::thread::Builder::new()
         .name("omamix-pw".into())
         .spawn(move || {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                pw_thread(options, None, pw_rx, ready_tx, queue, None);
+                pw_thread(
+                    options,
+                    None,
+                    pw_rx,
+                    ready_tx,
+                    queue,
+                    None,
+                    Some(control_thread),
+                );
             }));
         })
         .map_err(|err| EngineError::PipeWire(err.to_string()))?;
@@ -362,6 +381,7 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
     if tone {
         println!("omamix: Mix Mic tone is 440 Hz at amplitude 0.2");
     }
+    let control_socket = open_control_socket(&control);
 
     let deadline = duration.map(|span| Instant::now() + span);
     let (look_tx, look_rx) = std::sync::mpsc::channel::<StdinCmd>();
@@ -392,6 +412,7 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
         }
     }
 
+    drop(control_socket);
     let _ = pw_tx.send(LoopMsg::Shutdown);
     let _ = thread.join();
 
@@ -560,7 +581,7 @@ pub fn run_list() -> Result<String, EngineError> {
         .name("omamix-pw".into())
         .spawn(move || {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                pw_thread(options, Some(list_tx), pw_rx, ready_tx, queue, None);
+                pw_thread(options, Some(list_tx), pw_rx, ready_tx, queue, None, None);
             }));
         })
         .map_err(|err| EngineError::PipeWire(err.to_string()))?;
@@ -604,6 +625,26 @@ pub fn run_list() -> Result<String, EngineError> {
     }
 }
 
+fn open_control_socket(control: &Arc<ControlState>) -> Option<crate::control::ControlServer> {
+    let path = match crate::default_socket_path() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("omamix: control socket: {err}");
+            return None;
+        }
+    };
+    match crate::control::ControlServer::bind(&path, Arc::clone(control)) {
+        Ok(server) => {
+            eprintln!("omamix: control socket {} mode 0600", path.display());
+            Some(server)
+        }
+        Err(err) => {
+            eprintln!("omamix: control socket: {err}");
+            None
+        }
+    }
+}
+
 fn pw_thread(
     options: HeadlessOptions,
     list_tx: Option<std::sync::mpsc::Sender<Vec<route::ListedNode>>>,
@@ -611,6 +652,7 @@ fn pw_thread(
     ready_tx: std::sync::mpsc::Sender<Boot>,
     queue: CommandQueue,
     view: Option<Arc<WindowView>>,
+    control: Option<Arc<ControlState>>,
 ) {
     let report = view.clone();
     let fail = move |message: &str| {
@@ -673,6 +715,7 @@ fn pw_thread(
     let shared_loop = Rc::new(LoopShared {
         pending: Mutex::new(Vec::new()),
         view,
+        control,
         inner: RefCell::new(LoopInner {
             instance,
             scene: options.scene,
@@ -1082,6 +1125,7 @@ fn interleaved_dest(data: &mut pw::spa::buffer::Data, copied: usize) -> Option<(
 struct LoopShared {
     pending: Mutex<Vec<Pending>>,
     view: Option<Arc<WindowView>>,
+    control: Option<Arc<ControlState>>,
     inner: RefCell<LoopInner>,
 }
 
@@ -1367,9 +1411,9 @@ fn tick(
 }
 
 fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
-    let Some(view) = &shared.view else {
+    if shared.view.is_none() && shared.control.is_none() {
         return;
-    };
+    }
     let inner = shared.inner.borrow();
     let catalog = listed_nodes(&inner);
     let sinks = route::listed_sinks(&catalog_nodes(&inner), inner.own.as_ref());
@@ -1444,7 +1488,33 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 Vec::new(),
             )
         };
+    let scene = inner.scene.clone();
     drop(inner);
+    if let Some(control) = &shared.control {
+        control.publish(
+            scene,
+            Levels {
+                catalog: catalog.clone(),
+                sinks: sinks.clone(),
+                default_source: default_source.clone(),
+                catalog_ready: ready,
+                published,
+                failure: None,
+                master_peak,
+                master_rms,
+                strips: strips.clone(),
+                strip_gr: strip_gr.clone(),
+                master_gr,
+                sample_rate,
+                quantum,
+                strip_slots: strip_slots.clone(),
+                strip_muted: strip_muted.clone(),
+            },
+        );
+    }
+    let Some(view) = &shared.view else {
+        return;
+    };
     view.publish(WindowSnapshot {
         catalog,
         sinks,
@@ -4021,6 +4091,7 @@ mod source_prop_tests {
         let shared = LoopShared {
             pending: Mutex::new(Vec::new()),
             view: None,
+            control: None,
             inner: RefCell::new(LoopInner {
                 instance: "test".into(),
                 scene,
