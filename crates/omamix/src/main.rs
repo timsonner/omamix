@@ -598,7 +598,6 @@ mod cli_tests {
     fn scene_name_loads_a_preset() {
         let dir = std::env::temp_dir().join(format!("omamix-cli-preset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // SAFETY: these tests run single-threaded and restore the variable before exit.
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", dir.as_os_str());
         }
