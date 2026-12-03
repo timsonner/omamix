@@ -8,5 +8,6 @@ rust-version.workspace = true
 description = "Graph model, dB math, and DSP chain for omamix"
 
 [dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.8"

@@ -16,6 +16,7 @@ pub mod link;
 pub mod live_cap;
 pub mod metadata;
 pub mod meter;
+pub mod nr;
 pub mod params;
 pub mod route;
 pub mod scene_file;

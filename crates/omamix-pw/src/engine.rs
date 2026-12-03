@@ -654,6 +654,7 @@ fn pw_thread(
     view: Option<Arc<WindowView>>,
     control: Option<Arc<ControlState>>,
 ) {
+    omamix_core::nr::warm_model();
     let report = view.clone();
     let fail = move |message: &str| {
         if let Some(view) = &report {
@@ -1824,6 +1825,7 @@ fn apply_live_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
         .apply(slot, StripParamUpdate::Enabled(strip.enabled));
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
+    engine.set_strip_nr(slot, strip.nr_enabled, strip.nr_mix);
 }
 
 fn apply_event(shared: &Rc<LoopShared>, event: Pending) {
@@ -3387,6 +3389,7 @@ fn apply_saved_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
     }
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
+    engine.set_strip_nr(slot, strip.nr_enabled, strip.nr_mix);
 }
 
 fn apply_saved_master(engine: &mut MixFilter, master: &MasterBus) {
