@@ -1029,12 +1029,7 @@ role = "other"
         let scene = sample_scene();
         save_scene_file(&live, &scene).unwrap();
         let before = fs::read_to_string(&live).unwrap();
-        let missing = scene_preset_path(
-            "no-such-preset",
-            Some(dir.as_os_str()),
-            None,
-        )
-        .unwrap();
+        let missing = scene_preset_path("no-such-preset", Some(dir.as_os_str()), None).unwrap();
         let err = load_scene_file(&missing).unwrap_err();
         assert!(err.is_missing());
         let after = fs::read_to_string(&live).unwrap();
