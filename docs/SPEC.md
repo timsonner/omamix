@@ -15,7 +15,7 @@ Tim records screen videos and streams (YouTube, X, Rumble browser studio) with h
 - UNVERIFIED: **Tim reported**, on XPS15-OMARCHY, that headphone volume is a hardware knob on that machine's interface, so what he hears is not what's recorded. ALSA on that adapter exposes PCM playback only (no headphone element), which is consistent with that report. The knob position was not read. Another system may have no such device. The app must show true output meters and offer a "hear the final mix" monitor.
 - UNVERIFIED: **Tim reported** that gpu-screen-recorder's `default_input` captured silence when the default source was a pactl module-remap-source virtual mic, and that it worked when that source was named explicitly. This session did not re-test that. The virtual mic must be a real PipeWire Audio/Source/Virtual node (media.class Audio/Source/Virtual, owned by the app), and must be tested as the system default source with gpu-screen-recorder, Chromium/Firefox getUserMedia, and OBS.
 - PipeWire volume sliders are cubic (40% is about −24 dB). Show dB everywhere, not just percent.
-- Tim hates mouse-wheel-over-slider changing volume by accident. No scroll-to-change unless a fader is focused/clicked first.
+- Tim hates mouse-wheel-over-slider changing volume by accident. The scroll wheel never changes a fader or slider value; it scrolls the panel. Faders use drag, arrow keys, or a typed readout.
 - Apps appear/disappear as they start and stop playing; routing must persist per app (by application.name / binary) and re-attach automatically.
 
 ## v1 scope (must have)
