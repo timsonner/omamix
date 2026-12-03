@@ -36,6 +36,37 @@ fn library_delay_samples(rate: u32) -> u32 {
     scaled_samples(LIB_AT_48K, rate)
 }
 
+const FADE_MS: f32 = 15.0;
+
+pub fn fade_samples(rate: u32) -> u32 {
+    let rate = clamp_rate(rate);
+    let samples = (FADE_MS * 0.001 * rate as f32).ceil();
+    if samples.is_finite() {
+        (samples as u32).max(1)
+    } else {
+        1
+    }
+}
+
+fn fade_step(rate: u32) -> f32 {
+    1.0 / fade_samples(rate) as f32
+}
+
+fn equal_power(gain: f32) -> (f32, f32) {
+    let gain = gain.clamp(0.0, 1.0);
+    let theta = gain * std::f32::consts::FRAC_PI_2;
+    let (dry, wet) = (theta.cos(), theta.sin());
+    if dry.is_finite() && wet.is_finite() {
+        (dry, wet)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+fn finite_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 fn scaled_samples(at_48k: u32, rate: u32) -> u32 {
     let rate = clamp_rate(rate);
     let num = u64::from(at_48k) * u64::from(rate);
@@ -61,6 +92,10 @@ fn warm_library() {
         let _ = state.process_frame(&mut output, &input);
         std::hint::black_box(output);
     });
+}
+
+pub fn warm_model() {
+    warm_library();
 }
 
 fn new_state() -> Box<nnnoiseless::DenoiseState<'static>> {
@@ -114,6 +149,18 @@ impl Channel {
         }
     }
 
+    fn primed(rate: u32) -> Self {
+        let mut channel = Self::new(rate);
+        channel.prime();
+        channel
+    }
+
+    fn prime(&mut self) {
+        for _ in 0..(NR_FRAME * 2) {
+            self.push_48k(0.0);
+        }
+    }
+
     fn set_rate(&mut self, rate: u32) {
         let rate = clamp_rate(rate);
         if self.rate == rate {
@@ -136,7 +183,7 @@ impl Channel {
         self.misses = 0;
     }
 
-    fn push(&mut self, sample: f32, mix: f32) -> f32 {
+    fn push(&mut self, sample: f32, mix: f32) -> (f32, bool) {
         let x = if sample.is_finite() { sample } else { 0.0 };
         let n = self.in_count;
         self.hist[(n as usize) % HIST] = x;
@@ -145,14 +192,14 @@ impl Channel {
         self.feed(n);
         let delay = self.delay as u64;
         if n < delay {
-            return 0.0;
+            return (0.0, false);
         }
         let t = n - delay;
         let dry = self.dry[(t as usize) % MAX_DELAY];
         let wet = self.sample_wet(t + u64::from(library_delay_samples(self.rate)));
         let mix = clamp_mix(mix);
         let y = dry * (1.0 - mix) + wet * mix;
-        if y.is_finite() { y } else { 0.0 }
+        (finite_sample(y), true)
     }
 
     fn feed(&mut self, n: u64) {
@@ -240,8 +287,8 @@ struct Pair {
 impl Pair {
     fn new(rate: u32) -> Self {
         Self {
-            left: Channel::new(rate),
-            right: Channel::new(rate),
+            left: Channel::primed(rate),
+            right: Channel::primed(rate),
         }
     }
 
@@ -255,15 +302,62 @@ impl Pair {
         self.right.reset_line();
     }
 
-    fn push(&mut self, left: f32, right: f32, mix: f32) -> (f32, f32) {
-        (self.left.push(left, mix), self.right.push(right, mix))
+    fn push(&mut self, left: f32, right: f32, mix: f32) -> (f32, f32, bool) {
+        let (left, ready_l) = self.left.push(left, mix);
+        let (right, ready_r) = self.right.push(right, mix);
+        (left, right, ready_l && ready_r)
+    }
+}
+
+pub struct NrState {
+    pair: Box<Pair>,
+    built_on: std::thread::ThreadId,
+}
+
+impl NrState {
+    pub fn build(rate: u32) -> Self {
+        warm_library();
+        Self {
+            pair: Box::new(Pair::new(rate)),
+            built_on: std::thread::current().id(),
+        }
+    }
+
+    pub fn built_on(&self) -> std::thread::ThreadId {
+        self.built_on
+    }
+
+    pub fn warm_planner(&mut self) {
+        self.pair.left.prime();
+        self.pair.right.prime();
+    }
+
+    pub fn into_raw(self) -> *mut u8 {
+        let NrState { pair, built_on: _ } = self;
+        Box::into_raw(pair) as *mut u8
+    }
+
+    pub fn from_raw(ptr: *mut u8) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                pair: unsafe { Box::from_raw(ptr as *mut Pair) },
+                built_on: std::thread::current().id(),
+            })
+        }
     }
 }
 
 struct Slot {
-    pair: Option<Pair>,
+    pair: Option<Box<Pair>>,
     enabled: bool,
-    mix: f32,
+    gain: f32,
+    gain_step: f32,
+    primed: bool,
+    mix_y: f32,
+    mix_target: f32,
+    mix_coeff: f32,
 }
 
 impl Slot {
@@ -271,51 +365,91 @@ impl Slot {
         Self {
             pair: None,
             enabled: false,
-            mix: 1.0,
+            gain: 0.0,
+            gain_step: fade_step(NR_RATE),
+            primed: false,
+            mix_y: 1.0,
+            mix_target: 1.0,
+            mix_coeff: 1.0,
         }
     }
 
-    fn prepare(&mut self, rate: u32, reset_line: bool) {
-        if self.pair.is_none() {
-            self.pair = Some(Pair::new(rate));
+    fn note(&mut self, enabled: bool, mix: f32, rate: u32) {
+        let mix = clamp_mix(mix);
+        self.gain_step = fade_step(rate);
+        self.mix_coeff = crate::params::one_pole_coeff(rate, crate::params::SMOOTH_TAU_SECS);
+        if enabled && self.pair.is_none() {
+            self.enabled = false;
+            self.mix_target = mix;
+            return;
         }
-        if let Some(pair) = self.pair.as_mut() {
-            pair.set_rate(rate);
-            if reset_line {
+        let rising = enabled && !self.enabled;
+        if rising && self.gain <= 0.0 {
+            if let Some(pair) = self.pair.as_mut() {
                 pair.reset_line();
             }
-        }
-    }
-
-    fn set(&mut self, enabled: bool, mix: f32, rate: u32) {
-        let mix = clamp_mix(mix);
-        if enabled {
-            self.prepare(rate, !self.enabled);
+            self.gain = 0.0;
+            self.primed = false;
+            self.mix_y = mix;
         }
         self.enabled = enabled;
-        self.mix = mix;
+        self.mix_target = mix;
     }
 
     fn set_rate(&mut self, rate: u32) {
+        self.gain_step = fade_step(rate);
+        self.mix_coeff = crate::params::one_pole_coeff(rate, crate::params::SMOOTH_TAU_SECS);
         if let Some(pair) = self.pair.as_mut() {
             pair.set_rate(rate);
         }
     }
 
-    fn reset_state(&mut self) {
-        self.pair = None;
-        self.enabled = false;
-        self.mix = 1.0;
+    fn smooth_mix(&mut self) -> f32 {
+        let target = self.mix_target;
+        let y = self.mix_y + self.mix_coeff * (target - self.mix_y);
+        let y = if y.is_finite() { y } else { target };
+        self.mix_y = if (y - target).abs() < 1.0e-5 {
+            target
+        } else {
+            y
+        };
+        self.mix_y
     }
 
     fn tick(&mut self, left: f32, right: f32) -> (f32, f32) {
-        if !self.enabled {
+        if !self.enabled && self.gain <= 0.0 {
             return (left, right);
         }
+        let mix = self.smooth_mix();
         let Some(pair) = self.pair.as_mut() else {
             return (left, right);
         };
-        pair.push(left, right, self.mix)
+        let (wet_l, wet_r, ready) = pair.push(left, right, mix);
+        if self.enabled {
+            if !self.primed {
+                if !ready {
+                    return (left, right);
+                }
+                self.primed = true;
+            }
+            let next = self.gain + self.gain_step;
+            self.gain = if next >= 1.0 { 1.0 } else { next };
+        } else {
+            let next = self.gain - self.gain_step;
+            self.gain = if next <= 0.0 { 0.0 } else { next };
+            if self.gain <= 0.0 {
+                self.primed = false;
+                return (left, right);
+            }
+        }
+        if self.gain >= 1.0 {
+            return (wet_l, wet_r);
+        }
+        let (dry_g, wet_g) = equal_power(self.gain);
+        (
+            finite_sample(left * dry_g + wet_l * wet_g),
+            finite_sample(right * dry_g + wet_r * wet_g),
+        )
     }
 }
 
@@ -343,10 +477,31 @@ impl NrRuntime {
         Self { slots, rate }
     }
 
-    pub fn prepare(&mut self, slot: usize, reset_line: bool) {
+    pub fn install(&mut self, slot: usize, state: NrState) -> Option<NrState> {
+        let Some(slot) = self.slots.get_mut(slot) else {
+            return Some(state);
+        };
+        let NrState { pair, built_on } = state;
+        slot.pair
+            .replace(pair)
+            .map(|pair| NrState { pair, built_on })
+    }
+
+    pub fn take(&mut self, slot: usize) -> Option<NrState> {
+        let slot = self.slots.get_mut(slot)?;
+        slot.enabled = false;
+        slot.gain = 0.0;
+        slot.primed = false;
+        slot.pair.take().map(|pair| NrState {
+            pair,
+            built_on: std::thread::current().id(),
+        })
+    }
+
+    pub fn adopt_slot(&mut self, slot: usize, enabled: bool, mix: f32) {
         let rate = self.rate;
         if let Some(slot) = self.slots.get_mut(slot) {
-            slot.prepare(rate, reset_line);
+            slot.note(enabled, mix, rate);
         }
     }
 
@@ -364,7 +519,11 @@ impl NrRuntime {
     pub fn set(&mut self, slot: usize, enabled: bool, mix: f32) {
         let rate = self.rate;
         if let Some(slot) = self.slots.get_mut(slot) {
-            slot.set(enabled, mix, rate);
+            if enabled && slot.pair.is_none() {
+                let NrState { pair, built_on: _ } = NrState::build(rate);
+                slot.pair = Some(pair);
+            }
+            slot.note(enabled, mix, rate);
         }
     }
 
@@ -373,19 +532,12 @@ impl NrRuntime {
         let rate = self.rate;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let (enabled, mix) = bank.load(index);
-            if enabled && slot.pair.is_none() {
-                slot.enabled = false;
-                slot.mix = mix;
-                continue;
-            }
-            slot.set(enabled, mix, rate);
+            slot.note(enabled, mix, rate);
         }
     }
 
     pub fn reset_slot(&mut self, slot: usize) {
-        if let Some(slot) = self.slots.get_mut(slot) {
-            slot.reset_state();
-        }
+        drop(self.take(slot));
     }
 
     pub fn tick(&mut self, slot: usize, left: f32, right: f32) -> (f32, f32) {

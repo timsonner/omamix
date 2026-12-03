@@ -14,6 +14,7 @@ struct AllocTrack {
     /// Set while `note` updates the cell, so a re-entrant alloc does not recurse.
     busy: bool,
     count: u32,
+    deallocs: u32,
 }
 
 thread_local! {
@@ -22,6 +23,7 @@ thread_local! {
             armed: false,
             busy: false,
             count: 0,
+            deallocs: 0,
         })
     };
 }
@@ -48,6 +50,34 @@ fn note() {
             armed: state.armed,
             busy: false,
             count: state.count.wrapping_add(1),
+            deallocs: state.deallocs,
+        });
+    });
+}
+
+fn note_dealloc() {
+    let Ok(state) = TRACK.try_with(|track| {
+        let state = track.get();
+        if state.busy || !state.armed {
+            return None;
+        }
+        track.set(AllocTrack {
+            busy: true,
+            ..state
+        });
+        Some(state)
+    }) else {
+        return;
+    };
+    let Some(state) = state else {
+        return;
+    };
+    let _ = TRACK.try_with(|track| {
+        track.set(AllocTrack {
+            armed: state.armed,
+            busy: false,
+            count: state.count,
+            deallocs: state.deallocs.wrapping_add(1),
         });
     });
 }
@@ -66,6 +96,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note_dealloc();
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -80,6 +111,7 @@ pub fn arm() {
             armed: true,
             busy: false,
             count: 0,
+            deallocs: 0,
         });
     });
 }
@@ -92,7 +124,21 @@ pub fn disarm() -> usize {
             armed: false,
             busy: false,
             count: 0,
+            deallocs: 0,
         });
         count as usize
+    })
+}
+
+pub fn disarm_counts() -> (usize, usize) {
+    TRACK.with(|track| {
+        let state = track.get();
+        track.set(AllocTrack {
+            armed: false,
+            busy: false,
+            count: 0,
+            deallocs: 0,
+        });
+        (state.count as usize, state.deallocs as usize)
     })
 }

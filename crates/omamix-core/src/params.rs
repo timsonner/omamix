@@ -580,16 +580,16 @@ impl StripMixer {
     }
 
     /// Neutral gain and center pan. Used when a tap slot is freed.
-    pub fn reset_slot(&mut self, slot: usize) {
+    pub fn reset_slot(&mut self, slot: usize) -> Option<crate::nr::NrState> {
         if slot >= STRIP_SLOT_COUNT {
-            return;
+            return None;
         }
         self.gains[slot].reset(1.0);
         self.pans[slot].reset(0.0);
         self.pan_key[slot] = f32::NAN;
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
-        self.nr.reset_slot(slot);
+        let retired = self.nr.take(slot);
         if let Some(cue) = &mut self.cue
             && slot < STRIP_SLOT_COUNT
         {
@@ -598,14 +598,23 @@ impl StripMixer {
             cue.left[start..end].fill(0.0);
             cue.right[start..end].fill(0.0);
         }
+        retired
     }
 
     pub fn set_nr(&mut self, slot: usize, enabled: bool, mix: f32) {
         self.nr.set(slot, enabled, mix);
     }
 
-    pub fn prepare_nr(&mut self, slot: usize, reset_line: bool) {
-        self.nr.prepare(slot, reset_line);
+    pub fn install_nr(
+        &mut self,
+        slot: usize,
+        state: crate::nr::NrState,
+    ) -> Option<crate::nr::NrState> {
+        self.nr.install(slot, state)
+    }
+
+    pub fn take_nr(&mut self, slot: usize) -> Option<crate::nr::NrState> {
+        self.nr.take(slot)
     }
 
     pub fn adopt_nr(&mut self, bank: &NrBank) {
@@ -2311,7 +2320,8 @@ mod tests {
 
     fn noise_reduction_suite() {
         use crate::nr::{
-            NR_FRAME, NrBank, NrRuntime, clamp_mix, delay_samples, scene_delay_samples,
+            NR_FRAME, NrBank, NrRuntime, NrState, clamp_mix, delay_samples, fade_samples,
+            scene_delay_samples, warm_model,
         };
         use crate::scope::ScopeBank;
         fn lcg(state: &mut u32) -> f32 {
@@ -2398,13 +2408,17 @@ mod tests {
         assert_eq!(left.to_bits(), sample.to_bits());
         let rate = 48_000u32;
         let delay = delay_samples(rate) as usize;
-        let mut input = vec![0.0f32; delay + 64];
+        let fade = fade_samples(rate) as usize;
+        let mut input = vec![0.0f32; delay + fade + 64];
         for (index, sample) in input.iter_mut().enumerate() {
             *sample = ((index * 17) % 23) as f32 / 23.0 - 0.4;
         }
         let out = render(true, 0.0, &input, rate);
-        assert!(out[..delay].iter().all(|sample| *sample == 0.0));
-        for index in delay..input.len() {
+        for index in 0..delay {
+            assert_eq!(out[index].to_bits(), input[index].to_bits());
+        }
+        let settle = delay + fade + 2;
+        for index in settle..input.len() {
             assert_eq!(out[index].to_bits(), input[index - delay].to_bits());
         }
         let frames = delay + rate as usize;
@@ -2439,8 +2453,19 @@ mod tests {
             let input: Vec<f32> = (0..frames).map(|_| lcg(&mut state) * 0.08).collect();
             let out = render(true, 1.0, &input, rate);
             assert!(out.iter().all(|sample| sample.is_finite()));
-            assert!(out[..delay].iter().all(|sample| sample.abs() <= 1.0e-6));
-            let lag = best_lag(&input[..input.len() - 1_000], &out, delay + NR_FRAME);
+            for index in 0..delay {
+                assert_eq!(
+                    out[index].to_bits(),
+                    input[index].to_bits(),
+                    "rate {rate} dry {index}"
+                );
+            }
+            let settle = delay + fade_samples(rate) as usize + 2;
+            let lag = best_lag(
+                &input[settle..input.len() - 1_000],
+                &out[settle..],
+                delay + NR_FRAME,
+            );
             assert_eq!(lag, delay, "rate {rate} lag {lag}");
             let mut runtime = NrRuntime::new(rate);
             runtime.set(0, true, 1.0);
@@ -2449,7 +2474,7 @@ mod tests {
             }
             assert_eq!(runtime.misses(0), 0, "rate {rate}");
         }
-        let frames = 256usize;
+        let frames = delay_samples(48_000) as usize + fade_samples(48_000) as usize + 64;
         let rate = 48_000u32;
         let mut state = 7u32;
         let input: Vec<f32> = (0..frames).map(|_| lcg(&mut state) * 0.2).collect();
@@ -2578,5 +2603,95 @@ mod tests {
             "MEASURED nr block: {per:?} for {frames} stereo frames, profile={profile}, OMAMIX_MACHINE={machine}"
         );
         std::hint::black_box(per);
+        fn max_step(samples: &[f32]) -> f32 {
+            let mut peak = 0.0f32;
+            for pair in samples.windows(2) {
+                peak = peak.max((pair[1] - pair[0]).abs());
+            }
+            peak
+        }
+        let freq = 180.0f32;
+        let amp = 0.5f32;
+        let enable_at = (0..4_000usize)
+            .find(|index| {
+                let t = *index as f32 / rate as f32;
+                (amp * (2.0 * std::f32::consts::PI * freq * t).sin()) > 0.45
+            })
+            .unwrap();
+        let disable_at =
+            enable_at + delay_samples(rate) as usize + fade_samples(rate) as usize + 8_000;
+        let total = disable_at + fade_samples(rate) as usize + 2_000;
+        let mut runtime = NrRuntime::new(rate);
+        let mut toggled = Vec::with_capacity(total);
+        for index in 0..total {
+            if index == enable_at {
+                runtime.set(0, true, 1.0);
+            }
+            if index == disable_at {
+                runtime.set(0, false, 1.0);
+            }
+            let t = index as f32 / rate as f32;
+            let sample = amp * (2.0 * std::f32::consts::PI * freq * t).sin();
+            let (left, _) = runtime.tick(0, sample, sample);
+            toggled.push(left);
+        }
+        let delay_n = delay_samples(rate) as usize;
+        let fade_n = fade_samples(rate) as usize;
+        let steady = max_step(&toggled[enable_at + delay_n + fade_n + 1_000..disable_at - 10]);
+        let enable_step = max_step(&toggled[enable_at - 1..enable_at + delay_n + fade_n + 8]);
+        let disable_step = max_step(&toggled[disable_at - 1..disable_at + fade_n + 8]);
+        let bound = (steady + 0.02).max(0.05);
+        assert!(
+            enable_step <= bound,
+            "enable step {enable_step} bound {bound} steady {steady}"
+        );
+        assert!(
+            disable_step <= bound,
+            "disable step {disable_step} bound {bound} steady {steady}"
+        );
+        let mut spiked = toggled.clone();
+        spiked[enable_at] = spiked[enable_at - 1] + 0.5;
+        assert!(max_step(&spiked[enable_at - 1..enable_at + 2]) > bound);
+        warm_model();
+        let warmup = NrState::build(rate);
+        let warmup_raw = warmup.into_raw() as usize;
+        let built = NrState::build(rate);
+        let built_on = built.built_on();
+        let raw = built.into_raw() as usize;
+        let joined = std::thread::spawn(move || {
+            let mut runtime = NrRuntime::new(rate);
+            let mut warmup = NrState::from_raw(warmup_raw as *mut u8).unwrap();
+            warmup.warm_planner();
+            let warmup_back = warmup.into_raw() as usize;
+            let data_id = std::thread::current().id();
+            crate::test_alloc::arm();
+            let state = NrState::from_raw(raw as *mut u8).unwrap();
+            let replaced = runtime.install(0, state);
+            assert!(replaced.is_none());
+            runtime.adopt_slot(0, true, 1.0);
+            for _ in 0..(NR_FRAME * 3) {
+                runtime.tick(0, 0.2, -0.2);
+            }
+            runtime.adopt_slot(0, false, 0.4);
+            for _ in 0..(NR_FRAME * 2) {
+                runtime.tick(0, 0.2, -0.2);
+            }
+            let taken = runtime.take(0);
+            let retired_raw = match taken {
+                Some(state) => state.into_raw() as usize,
+                None => 0,
+            };
+            let (allocs, deallocs) = crate::test_alloc::disarm_counts();
+            (data_id, allocs, deallocs, retired_raw, warmup_back)
+        })
+        .join()
+        .unwrap();
+        let (data_id, allocs, deallocs, retired_raw, warmup_back) = joined;
+        assert_ne!(data_id, built_on);
+        assert_eq!(allocs, 0);
+        assert_eq!(deallocs, 0);
+        assert_ne!(retired_raw, 0);
+        drop(NrState::from_raw(warmup_back as *mut u8));
+        drop(NrState::from_raw(retired_raw as *mut u8));
     }
 }

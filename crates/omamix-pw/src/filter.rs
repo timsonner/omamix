@@ -82,11 +82,14 @@ struct ClearJob {
     slot: usize,
     fl: *mut c_void,
     fr: *mut c_void,
+    retired_nr: *mut u8,
 }
 
 struct NrJob {
     shared: *const ProcessShared,
     slot: usize,
+    incoming: *mut u8,
+    retired: *mut u8,
 }
 
 pub const MAX_TAP_PORTS: usize = omamix_core::params::STRIP_SLOT_COUNT;
@@ -625,6 +628,7 @@ pub struct MixFilter {
     /// True after `pw_filter_connect`. Param updates stay off the unit-test
     /// filter, which has no PipeWire object.
     live: bool,
+    nr_installed: [bool; MAX_TAP_PORTS],
     /// Last `(samples, rate)` passed to `pw_filter_update_params` for `ProcessLatency`.
     latency_sent: Option<(u32, u32)>,
     /// Last `(input samples, output samples)` written to port `Latency`.
@@ -664,6 +668,7 @@ impl MixFilter {
         props: PropertiesBox,
         tone: bool,
     ) -> Result<Self, pw::Error> {
+        omamix_core::nr::warm_model();
         let name = CString::new("omamix mix engine").expect("name");
         let (shared, eq, comp, limit, chain) = ProcessShared::pair();
         unsafe { (*shared.mixer.get()).arm_cues() };
@@ -706,6 +711,7 @@ impl MixFilter {
             chain,
             destroyed: false,
             live: false,
+            nr_installed: [false; MAX_TAP_PORTS],
             latency_sent: None,
             ports_latency_sent: None,
             #[cfg(test)]
@@ -753,6 +759,7 @@ impl MixFilter {
         filter.live = true;
         filter.latency_sent = Some((samples, rate));
         filter.write_known_port_latency(samples);
+        filter.warm_nr_on_data_loop();
         Ok(filter)
     }
 
@@ -1067,31 +1074,96 @@ impl MixFilter {
 
     pub(crate) fn set_strip_nr(&mut self, slot: u16, enabled: bool, mix: f32) {
         let slot = usize::from(slot);
-        let (was_on, _) = self.shared.nr.load(slot);
-        if enabled && !self.prepare_nr_slot(slot, !was_on) {
-            eprintln!(
-                "omamix: noise reduction on slot {slot} stays bypassed; the data loop did not prepare it"
-            );
+        if slot >= MAX_TAP_PORTS {
             return;
+        }
+        let (was_on, _) = self.shared.nr.load(slot);
+        if enabled && !was_on && !self.nr_installed[slot] {
+            let state = omamix_core::nr::NrState::build(self.limit.sample_rate());
+            if !self.install_nr_state(slot, state) {
+                eprintln!(
+                    "omamix: noise reduction on slot {slot} stays bypassed; the data loop did not install it"
+                );
+                return;
+            }
+            self.nr_installed[slot] = true;
         }
         if self.shared.nr.store(slot, enabled, mix) {
             self.note_process_latency();
         }
     }
 
-    fn prepare_nr_slot(&mut self, slot: usize, reset_line: bool) -> bool {
+    fn install_nr_state(&mut self, slot: usize, state: omamix_core::nr::NrState) -> bool {
+        if slot >= MAX_TAP_PORTS {
+            drop(state);
+            return false;
+        }
         if !self.live {
-            unsafe { (*self.shared.mixer.get()).prepare_nr(slot, reset_line) };
+            let retired = unsafe { (*self.shared.mixer.get()).install_nr(slot, state) };
+            drop(retired);
             return true;
         }
         let mut job = NrJob {
             shared: Arc::as_ptr(&self.shared),
             slot,
+            incoming: state.into_raw(),
+            retired: ptr::null_mut(),
         };
-        self.prepare_nr_on_data_loop(&mut job, reset_line)
+        let ok = self.invoke_nr_on_data_loop(&mut job);
+        drop_nr_raw(job.retired);
+        if !ok {
+            drop_nr_raw(job.incoming);
+            return false;
+        }
+        true
     }
 
-    fn prepare_nr_on_data_loop(&self, job: &mut NrJob, reset_line: bool) -> bool {
+    fn warm_nr_on_data_loop(&mut self) {
+        let mut state = omamix_core::nr::NrState::build(self.limit.sample_rate());
+        if !self.live {
+            state.warm_planner();
+            drop(state);
+            return;
+        }
+        let mut ptr = state.into_raw();
+        let data_loop = unsafe { pw_filter_get_data_loop(self.raw.as_ptr()) };
+        if data_loop.is_null() {
+            drop_nr_raw(ptr);
+            return;
+        }
+        let spa_loop = unsafe { (*data_loop).spa_loop };
+        if spa_loop.is_null() {
+            drop_nr_raw(ptr);
+            return;
+        }
+        let funcs = unsafe { (*spa_loop).funcs };
+        if funcs.is_null() {
+            drop_nr_raw(ptr);
+            return;
+        }
+        let Some(invoke) = (unsafe { (*funcs).invoke }) else {
+            drop_nr_raw(ptr);
+            return;
+        };
+        let data = unsafe { (*spa_loop).data };
+        let rc = unsafe {
+            invoke(
+                data,
+                Some(warm_nr_planner),
+                0,
+                ptr::null(),
+                0,
+                true,
+                &mut ptr as *mut *mut u8 as *mut c_void,
+            )
+        };
+        drop_nr_raw(ptr);
+        if rc != 0 {
+            eprintln!("omamix: noise reduction planner was not warmed on the data loop");
+        }
+    }
+
+    fn invoke_nr_on_data_loop(&self, job: &mut NrJob) -> bool {
         let data_loop = unsafe { pw_filter_get_data_loop(self.raw.as_ptr()) };
         if data_loop.is_null() {
             return false;
@@ -1108,15 +1180,10 @@ impl MixFilter {
             return false;
         };
         let data = unsafe { (*spa_loop).data };
-        let callback = if reset_line {
-            prepare_nr_slot_reset
-        } else {
-            prepare_nr_slot_keep
-        };
         let rc = unsafe {
             invoke(
                 data,
-                Some(callback),
+                Some(install_nr_slot),
                 0,
                 ptr::null(),
                 0,
@@ -1215,6 +1282,9 @@ impl MixFilter {
         self.shared.clear_upstream_slot(slot);
         self.note_process_latency();
         if !self.live {
+            let retired = unsafe { (*self.shared.mixer.get()).take_nr(slot) };
+            drop(retired);
+            self.nr_installed[slot] = false;
             return;
         }
         let mut job = ClearJob {
@@ -1222,6 +1292,7 @@ impl MixFilter {
             slot,
             fl: ptr::null_mut(),
             fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
         };
         let cleared = self.clear_slot_on_data_loop(&mut job);
         if !cleared {
@@ -1230,6 +1301,8 @@ impl MixFilter {
             );
             return;
         }
+        drop_nr_raw(job.retired_nr);
+        self.nr_installed[slot] = false;
         unsafe {
             if !job.fl.is_null() {
                 let _ = pw_filter_remove_port(job.fl);
@@ -1343,6 +1416,7 @@ impl MixFilter {
             chain,
             destroyed: true,
             live: false,
+            nr_installed: [false; MAX_TAP_PORTS],
             latency_sent: None,
             ports_latency_sent: None,
             latency_queued: None,
@@ -1408,7 +1482,27 @@ impl Drop for MixFilter {
     }
 }
 
-unsafe extern "C" fn prepare_nr_slot_reset(
+unsafe extern "C" fn warm_nr_planner(
+    _loop: *mut SpaLoopHead,
+    _async: bool,
+    _seq: u32,
+    _data: *const c_void,
+    _size: usize,
+    _user: *mut c_void,
+) -> i32 {
+    if _user.is_null() {
+        return -1;
+    }
+    let slot = unsafe { &mut *(_user as *mut *mut u8) };
+    let Some(mut state) = omamix_core::nr::NrState::from_raw(*slot) else {
+        return -1;
+    };
+    state.warm_planner();
+    *slot = state.into_raw();
+    0
+}
+
+unsafe extern "C" fn install_nr_slot(
     _loop: *mut SpaLoopHead,
     _async: bool,
     _seq: u32,
@@ -1416,31 +1510,34 @@ unsafe extern "C" fn prepare_nr_slot_reset(
     _size: usize,
     user: *mut c_void,
 ) -> i32 {
-    prepare_nr_user(user, true)
-}
-
-unsafe extern "C" fn prepare_nr_slot_keep(
-    _loop: *mut SpaLoopHead,
-    _async: bool,
-    _seq: u32,
-    _data: *const c_void,
-    _size: usize,
-    user: *mut c_void,
-) -> i32 {
-    prepare_nr_user(user, false)
-}
-
-fn prepare_nr_user(user: *mut c_void, reset_line: bool) -> i32 {
     if user.is_null() {
         return -1;
     }
-    let job = unsafe { &*(user as *const NrJob) };
+    let job = unsafe { &mut *(user as *mut NrJob) };
     if job.shared.is_null() || job.slot >= MAX_TAP_PORTS {
         return -1;
     }
     let shared = unsafe { &*job.shared };
-    unsafe { (*shared.mixer.get()).prepare_nr(job.slot, reset_line) };
+    let incoming = job.incoming;
+    job.incoming = ptr::null_mut();
+    let mixer = unsafe { &mut *shared.mixer.get() };
+    let retired = if incoming.is_null() {
+        mixer.take_nr(job.slot)
+    } else {
+        let Some(state) = omamix_core::nr::NrState::from_raw(incoming) else {
+            return -1;
+        };
+        mixer.install_nr(job.slot, state)
+    };
+    job.retired = match retired {
+        Some(state) => state.into_raw(),
+        None => ptr::null_mut(),
+    };
     0
+}
+
+fn drop_nr_raw(ptr: *mut u8) {
+    drop(omamix_core::nr::NrState::from_raw(ptr));
 }
 
 unsafe extern "C" fn clear_tap_slot(
@@ -1475,7 +1572,11 @@ unsafe extern "C" fn clear_tap_slot(
     }
     shared.input_count.store(count, Ordering::Release);
     reset_slot_atomics(shared, slot);
-    unsafe { (*shared.mixer.get()).reset_slot(slot) };
+    let retired = unsafe { (*shared.mixer.get()).reset_slot(slot) };
+    job.retired_nr = match retired {
+        Some(state) => state.into_raw(),
+        None => ptr::null_mut(),
+    };
     0
 }
 
@@ -2056,6 +2157,7 @@ mod tests {
             slot: 0,
             fl: ptr::null_mut(),
             fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
         };
         let rc = unsafe {
             clear_tap_slot(
@@ -2092,6 +2194,7 @@ mod tests {
             slot: 2,
             fl: ptr::null_mut(),
             fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
         };
         let rc = unsafe {
             clear_tap_slot(
@@ -2241,6 +2344,7 @@ mod tests {
             slot: 1,
             fl: ptr::null_mut(),
             fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
         };
         let rc = unsafe {
             clear_tap_slot(

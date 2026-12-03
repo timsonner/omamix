@@ -654,6 +654,7 @@ fn pw_thread(
     view: Option<Arc<WindowView>>,
     control: Option<Arc<ControlState>>,
 ) {
+    omamix_core::nr::warm_model();
     let report = view.clone();
     let fail = move |message: &str| {
         if let Some(view) = &report {
