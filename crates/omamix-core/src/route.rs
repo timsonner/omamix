@@ -127,6 +127,40 @@ pub fn is_capture_device_class(class: &str) -> bool {
     )
 }
 
+pub fn is_playback_sink_class(class: &str) -> bool {
+    class == "Audio/Sink" || class.starts_with("Audio/Sink/") || class == "Audio/Duplex"
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedSink {
+    pub node_name: String,
+    pub description: String,
+}
+
+pub fn listed_sinks(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<ListedSink> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if catalog_is_ours(node, own) || node.node_name.is_empty() || node.omamix_owned {
+            continue;
+        }
+        if !is_playback_sink_class(&node.media_class) {
+            continue;
+        }
+        if node.node_name == MIX_MIC_NODE_NAME
+            || node.node_name == "omamix.mix-engine"
+            || node.node_name == "omamix.monitor"
+            || node.node_name.starts_with("omamix.headphone.")
+        {
+            continue;
+        }
+        out.push(ListedSink {
+            node_name: node.node_name.clone(),
+            description: node.description.clone(),
+        });
+    }
+    out
+}
+
 /// Node globals often omit `application.process.binary`. The client object has it.
 pub fn resolve_binary(node_binary: &str, client_binary: &str) -> String {
     if !node_binary.is_empty() {
@@ -1150,6 +1184,39 @@ device\tnode-b\tMic B\tdevice:node-b
 device\tnode-c\t\tdevice:node-c
 app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
 "
+        );
+    }
+
+    #[test]
+    fn listed_sinks_keep_playback_targets_and_drop_ours() {
+        let own = OwnClient {
+            client_id: 7,
+            pid: 42,
+        };
+        let mut speakers = catalog("speakers", "Audio/Sink");
+        speakers.description = "Speakers".into();
+        let duplex = catalog("combo", "Audio/Duplex");
+        let source = catalog("node-a", "Audio/Source");
+        let mut owned = catalog("ours", "Audio/Sink");
+        owned.omamix_owned = true;
+        let monitor = catalog("omamix.monitor", "Audio/Sink");
+        let phones = catalog("omamix.headphone.1", "Audio/Sink");
+        let listed = listed_sinks(
+            &[speakers, duplex, source, owned, monitor, phones],
+            Some(&own),
+        );
+        assert_eq!(
+            listed,
+            vec![
+                ListedSink {
+                    node_name: "speakers".into(),
+                    description: "Speakers".into(),
+                },
+                ListedSink {
+                    node_name: "combo".into(),
+                    description: String::new(),
+                },
+            ]
         );
     }
 

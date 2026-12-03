@@ -431,6 +431,60 @@ pub struct StripBlockInput<'a> {
     pub right: &'a [f32],
 }
 
+pub const CUE_FRAME_CAP: usize = 2048;
+
+#[derive(Debug)]
+pub struct CueScratch {
+    mask: u64,
+    frames: usize,
+    left: Box<[f32]>,
+    right: Box<[f32]>,
+}
+
+impl Default for CueScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CueScratch {
+    pub fn new() -> Self {
+        let n = STRIP_SLOT_COUNT.saturating_mul(CUE_FRAME_CAP);
+        Self {
+            mask: 0,
+            frames: 0,
+            left: vec![0.0; n].into_boxed_slice(),
+            right: vec![0.0; n].into_boxed_slice(),
+        }
+    }
+
+    pub fn set_mask(&mut self, mask: u64) {
+        self.mask = mask;
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    fn store(&mut self, slot: usize, frame: usize, left: f32, right: f32) {
+        if slot >= STRIP_SLOT_COUNT || frame >= CUE_FRAME_CAP || self.mask & (1_u64 << slot) == 0 {
+            return;
+        }
+        let index = slot * CUE_FRAME_CAP + frame;
+        self.left[index] = left;
+        self.right[index] = right;
+    }
+
+    pub fn block(&self, slot: usize) -> Option<(&[f32], &[f32])> {
+        if slot >= STRIP_SLOT_COUNT || self.frames == 0 || self.mask & (1_u64 << slot) == 0 {
+            return None;
+        }
+        let start = slot * CUE_FRAME_CAP;
+        let end = start + self.frames.min(CUE_FRAME_CAP);
+        Some((&self.left[start..end], &self.right[start..end]))
+    }
+}
+
 /// Realtime smoother for every slot.
 ///
 /// Only the thread that calls [`Self::process`] may touch this value.
@@ -451,6 +505,7 @@ pub struct StripMixer {
     /// Last chain snapshot. The standard chain is compressor then limiter.
     chain: ChainSnap,
     sample_rate: u32,
+    cue: Option<CueScratch>,
 }
 
 impl StripMixer {
@@ -468,7 +523,24 @@ impl StripMixer {
             limit: LimitRuntime::new(),
             chain: ChainSnap::standard(),
             sample_rate,
+            cue: None,
         }
+    }
+
+    pub fn arm_cues(&mut self) {
+        if self.cue.is_none() {
+            self.cue = Some(CueScratch::new());
+        }
+    }
+
+    pub fn set_cue_mask(&mut self, mask: u64) {
+        if let Some(cue) = &mut self.cue {
+            cue.set_mask(mask);
+        }
+    }
+
+    pub fn cue_block(&self, slot: usize) -> Option<(&[f32], &[f32])> {
+        self.cue.as_ref().and_then(|cue| cue.block(slot))
     }
 
     /// Copy a published chain. No allocation.
@@ -507,6 +579,14 @@ impl StripMixer {
         self.pan_key[slot] = f32::NAN;
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
+        if let Some(cue) = &mut self.cue
+            && slot < STRIP_SLOT_COUNT
+        {
+            let start = slot * CUE_FRAME_CAP;
+            let end = start + CUE_FRAME_CAP;
+            cue.left[start..end].fill(0.0);
+            cue.right[start..end].fill(0.0);
+        }
     }
 
     pub fn smoothed_gain(&self, slot: usize) -> f32 {
@@ -580,6 +660,8 @@ impl StripMixer {
         for (slot, kept) in scope_kept.iter_mut().enumerate().take(slots) {
             *kept = scopes.reserve(slot, frames);
         }
+        let cue_mask = self.cue.as_ref().map(|cue| cue.mask).unwrap_or(0);
+        let cue_keep = frames.min(CUE_FRAME_CAP);
 
         self.eq.begin(eq, slots, frames, sample_rate);
         self.comp.begin(comp, slots, frames, sample_rate);
@@ -617,9 +699,18 @@ impl StripMixer {
                 if frame < scope_kept[slot] {
                     scopes.write_at(slot, frame, y_l, y_r);
                 }
+                if cue_mask & (1_u64 << slot) != 0
+                    && frame < cue_keep
+                    && let Some(cue) = &mut self.cue
+                {
+                    cue.store(slot, frame, y_l, y_r);
+                }
             }
             out_left[frame] = finite_or(left, 0.0);
             out_right[frame] = finite_or(right, 0.0);
+        }
+        if let Some(cue) = &mut self.cue {
+            cue.frames = cue_keep;
         }
 
         self.comp.publish_strips(comp, slots);
@@ -2104,5 +2195,68 @@ mod tests {
                 1.0e-4,
             );
         }
+    }
+
+    #[test]
+    fn headphone_cue_is_that_strips_post_fader_not_the_sum() {
+        let bank = StripParamBank::new();
+        let mut mixer = StripMixer::new(48_000);
+        mixer.arm_cues();
+        mixer.set_cue_mask(1_u64 << 1);
+        let mic = vec![0.5_f32; 8];
+        let music = vec![0.25_f32; 8];
+        let inputs = [
+            Some(StripBlockInput {
+                left: mic.as_slice(),
+                right: mic.as_slice(),
+            }),
+            Some(StripBlockInput {
+                left: music.as_slice(),
+                right: music.as_slice(),
+            }),
+        ];
+        let mut left = vec![0.0; 8];
+        let mut right = vec![0.0; 8];
+        let meters = StripMeterBank::new();
+        let mut scopes = ScopeBank::with_capacity(4);
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut limit = LimitReader::bypassed();
+        mixer.process(
+            &bank,
+            &mut eq,
+            &mut comp,
+            &mut limit,
+            &meters,
+            &mut scopes,
+            &inputs,
+            &mut left,
+            &mut right,
+            48_000,
+        );
+        assert!(mixer.cue_block(0).is_none());
+        let (cue_l, cue_r) = mixer.cue_block(1).unwrap();
+        assert_eq!(cue_l.len(), 8);
+        for (sample, music) in cue_l.iter().zip(music.iter()) {
+            near(*sample, *music, 1.0e-5);
+        }
+        for (sample, music) in cue_r.iter().zip(music.iter()) {
+            near(*sample, *music, 1.0e-5);
+        }
+        assert!((cue_l[7] - left[7]).abs() > 0.1);
+        mixer.set_cue_mask(0);
+        mixer.process(
+            &bank,
+            &mut eq,
+            &mut comp,
+            &mut limit,
+            &meters,
+            &mut scopes,
+            &inputs,
+            &mut left,
+            &mut right,
+            48_000,
+        );
+        assert!(mixer.cue_block(1).is_none());
     }
 }

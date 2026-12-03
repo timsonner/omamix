@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
-use omamix_core::graph::{Scene, Strip};
+use omamix_core::graph::{Scene, Strip, assign_monitor_sink_on_enable};
 use omamix_core::params::StripParamUpdate;
-use omamix_core::route::{CatalogNode, ListedKind, ListedNode, SourceKind};
+use omamix_core::route::{CatalogNode, ListedKind, ListedNode, ListedSink, SourceKind};
 
 /// Result of one picker edit.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +46,7 @@ pub enum PickerChoice {
 pub struct Picker {
     scene: Scene,
     catalog: Vec<ListedNode>,
+    sinks: Vec<ListedSink>,
     default_source: Option<String>,
     selected: PickerChoice,
     dirty_at: Option<Instant>,
@@ -57,6 +58,7 @@ impl Picker {
         Self {
             scene,
             catalog: Vec::new(),
+            sinks: Vec::new(),
             default_source: None,
             selected: PickerChoice::Default,
             dirty_at: None,
@@ -66,6 +68,14 @@ impl Picker {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    pub fn sinks(&self) -> &[ListedSink] {
+        &self.sinks
+    }
+
+    pub fn set_sinks(&mut self, sinks: Vec<ListedSink>) {
+        self.sinks = sinks;
     }
 
     pub fn catalog(&self) -> &[ListedNode] {
@@ -170,6 +180,43 @@ impl Picker {
                 true
             }
         })
+    }
+
+    pub fn set_headphones(&mut self, id: u64, on: bool, now: Instant) -> bool {
+        let changed = self.edit_strip(id, now, |strip| {
+            if strip.monitor_headphones == on {
+                false
+            } else {
+                strip.monitor_headphones = on;
+                true
+            }
+        });
+        if changed && on {
+            assign_monitor_sink_on_enable(&mut self.scene.master);
+        }
+        changed
+    }
+
+    pub fn set_monitor_mix(&mut self, on: bool, now: Instant) -> bool {
+        if self.scene.master.monitor_mix == on {
+            return false;
+        }
+        self.scene.master.monitor_mix = on;
+        if on {
+            assign_monitor_sink_on_enable(&mut self.scene.master);
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_monitor_sink(&mut self, sink: &str, now: Instant) -> bool {
+        let sink = sink.trim();
+        if self.scene.master.monitor_sink == sink {
+            return false;
+        }
+        self.scene.master.monitor_sink = sink.to_string();
+        self.touch(now);
+        true
     }
 
     pub fn set_solo(&mut self, id: u64, solo: bool, now: Instant) -> bool {
@@ -1119,5 +1166,25 @@ mod tests {
         let loaded = omamix_core::load_scene_file(&path).unwrap();
         assert!((loaded.strips[0].pan - 0.0).abs() < 1.0e-6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabling_monitor_or_headphones_picks_the_default_sink_once() {
+        let (mut picker, id, now) = one_strip();
+        assert!(picker.scene().master.monitor_sink.is_empty());
+        assert!(picker.set_monitor_mix(true, now));
+        assert!(picker.scene().master.monitor_mix);
+        assert_eq!(picker.scene().master.monitor_sink, "default");
+        assert!(picker.set_monitor_sink("desk", now));
+        assert_eq!(picker.scene().master.monitor_sink, "desk");
+        assert!(picker.set_headphones(id, true, now));
+        assert!(picker.scene().strips[0].monitor_headphones);
+        assert_eq!(picker.scene().master.monitor_sink, "desk");
+        assert!(picker.set_monitor_sink("", now));
+        assert!(picker.scene().master.monitor_sink.is_empty());
+        assert!(picker.set_headphones(id, false, now));
+        assert!(picker.set_headphones(id, true, now));
+        assert_eq!(picker.scene().master.monitor_sink, "default");
+        assert!(picker.is_dirty());
     }
 }

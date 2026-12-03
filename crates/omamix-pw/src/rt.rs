@@ -228,6 +228,43 @@ impl Default for MixSlot {
 
 unsafe impl Sync for MixSlot {}
 
+pub struct TapSlots {
+    slots: Box<[MixSlot]>,
+}
+
+impl TapSlots {
+    pub fn new() -> Self {
+        let mut slots = Vec::with_capacity(omamix_core::params::STRIP_SLOT_COUNT);
+        for _ in 0..omamix_core::params::STRIP_SLOT_COUNT {
+            slots.push(MixSlot::new());
+        }
+        Self {
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    pub fn write(&self, slot: usize, left: &[f32], right: &[f32]) {
+        if let Some(cell) = self.slots.get(slot) {
+            cell.write(left, right);
+        }
+    }
+
+    pub fn read(&self, slot: usize, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.slots
+            .get(slot)
+            .map(|cell| cell.read(left, right))
+            .unwrap_or(0)
+    }
+}
+
+impl Default for TapSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+unsafe impl Sync for TapSlots {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +308,18 @@ mod tests {
         assert_eq!(left[0], 0.25);
         assert_eq!(left[1], -0.5);
         assert_eq!(right[1], 1.0);
+    }
+
+    #[test]
+    fn tap_slot_roundtrip_is_one_strip() {
+        assert_eq!(MIX_SLOT_CAP, omamix_core::params::CUE_FRAME_CAP);
+        let taps = TapSlots::new();
+        taps.write(1, &[0.2, 0.2], &[-0.2, -0.2]);
+        let mut left = [0.0; 4];
+        let mut right = [0.0; 4];
+        assert_eq!(taps.read(0, &mut left, &mut right), 0);
+        assert_eq!(taps.read(1, &mut left, &mut right), 2);
+        assert_eq!(left[0], 0.2);
+        assert_eq!(right[1], -0.2);
     }
 }

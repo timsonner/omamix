@@ -45,6 +45,7 @@ struct LevelSnap {
     sample_rate: u32,
     quantum: u32,
     catalog: Vec<omamix_core::route::ListedNode>,
+    sinks: Vec<omamix_core::route::ListedSink>,
     default_source: Option<String>,
     catalog_ready: bool,
 }
@@ -103,6 +104,7 @@ impl WindowHost {
         let levels = self.audio.levels();
         if levels.catalog_ready {
             self.picker.refresh(levels.catalog, levels.default_source);
+            self.picker.set_sinks(levels.sinks);
             if self.picker.retarget_missing_once() {
                 self.retarget_note =
                     "a saved device is not on this machine; that strip uses the default source"
@@ -432,6 +434,7 @@ impl Audio {
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
+                    sinks: snap.sinks,
                     default_source: snap.default_source,
                     catalog_ready: snap.catalog_ready,
                 }
@@ -447,6 +450,7 @@ impl Audio {
                 sample_rate: 0,
                 quantum: 0,
                 catalog: Vec::new(),
+                sinks: Vec::new(),
                 default_source: None,
                 catalog_ready: false,
             },
@@ -508,6 +512,9 @@ impl eframe::App for WindowHost {
             reduction_db: self.master_gr,
             latency_ms,
             sample_rate,
+            monitor_mix: self.picker.scene().master.monitor_mix,
+            monitor_sink: &self.picker.scene().master.monitor_sink,
+            sinks: self.picker.sinks(),
         };
         let expand_strips = std::env::var("OMAMIX_EXPAND_STRIPS").ok().as_deref() == Some("1");
         let scroll_bottom = std::env::var("OMAMIX_SCROLL_LEFT").ok().as_deref() == Some("bottom");
@@ -531,6 +538,19 @@ impl eframe::App for WindowHost {
         if self
             .picker
             .set_master_fader(master_edit.inner.fader_db, now)
+        {
+            changed = true;
+        }
+        if self
+            .picker
+            .set_monitor_mix(master_edit.inner.monitor_mix, now)
+        {
+            changed = true;
+        }
+        if master_edit.inner.monitor_sink != self.picker.scene().master.monitor_sink
+            && self
+                .picker
+                .set_monitor_sink(&master_edit.inner.monitor_sink, now)
         {
             changed = true;
         }
@@ -660,6 +680,9 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_solo(id, edit.solo, now) {
+                                changed = true;
+                            }
+                            if self.picker.set_headphones(id, edit.headphones, now) {
                                 changed = true;
                             }
                             if let Some(update) = self.picker.set_pan(id, edit.pan, now) {

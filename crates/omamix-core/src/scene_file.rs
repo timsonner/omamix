@@ -200,6 +200,8 @@ struct MasterDocument {
     #[serde(default)]
     monitor_mix: bool,
     #[serde(default)]
+    monitor_sink: String,
+    #[serde(default)]
     eq: EqDocument,
     #[serde(default)]
     compressor: CompDocument,
@@ -219,6 +221,7 @@ impl Default for MasterDocument {
             limiter_enabled: true,
             limiter_ceiling_dbtp: LIMIT_CEILING_DEFAULT_DB,
             monitor_mix: false,
+            monitor_sink: String::new(),
             eq: EqDocument::default(),
             compressor: CompDocument::default(),
             limiter: LimitDocument::default(),
@@ -435,6 +438,7 @@ impl MasterDocument {
             limiter_enabled: master.limiter_enabled,
             limiter_ceiling_dbtp: master.limiter_ceiling_dbtp,
             monitor_mix: master.monitor_mix,
+            monitor_sink: master.monitor_sink.clone(),
             eq: EqDocument::from_settings(master.eq),
             compressor: CompDocument::from_settings(master.comp),
             limiter: LimitDocument::from_settings(master.limit),
@@ -450,6 +454,7 @@ impl MasterDocument {
         master.limiter_enabled = self.limiter_enabled;
         master.limiter_ceiling_dbtp = self.limiter_ceiling_dbtp;
         master.monitor_mix = self.monitor_mix;
+        master.monitor_sink = self.monitor_sink;
         master.eq = self.eq.into_settings();
         master.comp = self.compressor.into_settings();
         master.limit = self.limiter.into_settings();
@@ -640,6 +645,7 @@ mod tests {
         scene.master.limiter_enabled = true;
         scene.master.limiter_ceiling_dbtp = -2.0;
         scene.master.monitor_mix = true;
+        scene.master.monitor_sink = "default".to_string();
         scene.master.eq.set_hpf_enabled(true);
         scene.master.eq.set_hpf_hz(100.0);
         assert!(scene.master.eq.set_band(4, 3.0));
@@ -803,6 +809,44 @@ role = "other"
         assert_eq!(scene.master.comp, CompSettings::bypass(48_000));
         assert_eq!(scene.master.chain, MasterChain::standard());
         assert_eq!(scene.master.limit, LimitSettings::master(48_000));
+        assert!(scene.master.monitor_sink.is_empty());
+        assert!(!scene.master.monitor_mix);
+    }
+
+    #[test]
+    fn monitor_sink_round_trips_and_an_empty_sink_does_not_link() {
+        use crate::graph::{MonitorLink, MonitorSinkLock};
+
+        let mut scene = Scene::empty("desk");
+        scene.master.monitor_mix = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("monitor_mix = true"));
+        assert!(text.contains("monitor_sink = \"\""));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.master.monitor_sink.is_empty());
+        let mut lock = MonitorSinkLock::new();
+        assert_eq!(
+            lock.target(&loaded.master.monitor_sink, Some("speakers")),
+            MonitorLink::None
+        );
+
+        scene.master.monitor_sink = "default".into();
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("monitor_sink = \"default\""));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert_eq!(loaded.master.monitor_sink, "default");
+        assert_eq!(
+            lock.target(&loaded.master.monitor_sink, Some("speakers")),
+            MonitorLink::Node("speakers".into())
+        );
+
+        scene.master.monitor_sink = "desk-sink".into();
+        let loaded = scene_from_toml(&scene_to_toml(&scene).unwrap()).unwrap();
+        assert_eq!(loaded.master.monitor_sink, "desk-sink");
+        assert_eq!(
+            lock.target(&loaded.master.monitor_sink, Some("speakers")),
+            MonitorLink::Node("desk-sink".into())
+        );
     }
 
     #[test]

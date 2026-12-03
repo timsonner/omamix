@@ -30,7 +30,7 @@ use pipewire as pw;
 use pw::properties::PropertiesBox;
 use pw::sys as pw_sys;
 
-use crate::rt::{AtomicMeter, AtomicParams, MIX_SLOT_CAP, MixSlot};
+use crate::rt::{AtomicMeter, AtomicParams, MIX_SLOT_CAP, MixSlot, TapSlots};
 
 const PW_FILTER_FLAG_RT_PROCESS: u32 = 1 << 2;
 const PW_FILTER_FLAG_CUSTOM_LATENCY: u32 = 1 << 3;
@@ -362,6 +362,8 @@ pub struct ProcessShared {
     /// Post-fader strip rings and the master ring. The writer drops when full.
     scopes: RtScopes,
     pub slot: MixSlot,
+    pub cue_mask: AtomicU64,
+    pub taps: TapSlots,
     pub filter: AtomicPtr<c_void>,
     pub node_id: AtomicU32,
     pub state: AtomicI32,
@@ -470,6 +472,8 @@ impl ProcessShared {
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
                 slot: MixSlot::new(),
+                cue_mask: AtomicU64::new(0),
+                taps: TapSlots::new(),
                 filter: AtomicPtr::new(ptr::null_mut()),
                 node_id: AtomicU32::new(u32::MAX),
                 state: AtomicI32::new(0),
@@ -651,6 +655,7 @@ impl MixFilter {
     ) -> Result<Self, pw::Error> {
         let name = CString::new("omamix mix engine").expect("name");
         let (shared, eq, comp, limit, chain) = ProcessShared::pair();
+        unsafe { (*shared.mixer.get()).arm_cues() };
         let shared = Arc::new(shared);
         shared.tone.store(tone, Ordering::Release);
         let raw = unsafe { pw_filter_new(core.as_raw_ptr(), name.as_ptr(), props.into_raw()) };
@@ -1544,6 +1549,8 @@ fn mix_resolved_strips(
     let limit = unsafe { &mut *shared.limit.reader_ptr() };
     let chain = unsafe { &mut *shared.chain.reader_ptr() };
     mixer.load_chain(chain);
+    let cue_mask = shared.cue_mask.load(Ordering::Acquire);
+    mixer.set_cue_mask(cue_mask);
     mixer.process(
         &shared.strips,
         eq,
@@ -1556,6 +1563,16 @@ fn mix_resolved_strips(
         out_r,
         rate,
     );
+    if cue_mask != 0 {
+        let mut bits = cue_mask;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some((left, right)) = mixer.cue_block(slot) {
+                shared.taps.write(slot, left, right);
+            }
+        }
+    }
 
     if shared.tone.load(Ordering::Acquire) {
         write_tone(shared, n, num, denom, out_l, out_r);

@@ -44,7 +44,9 @@ use std::time::{Duration, Instant};
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectKind, MasterChain};
 use omamix_core::eq::EqUpdate;
-use omamix_core::graph::{MasterBus, Scene, Strip};
+use omamix_core::graph::{
+    self, MONITOR_NODE_NAME, MasterBus, MonitorLink, MonitorSinkLock, Scene, Strip,
+};
 use omamix_core::limit::{
     LIMIT_CEILING_DEFAULT_DB, LIMIT_LOOKAHEAD_DEFAULT_MS, LIMIT_LOOKAHEAD_MAX_MS,
     LIMIT_LOOKAHEAD_MIN_MS, LimitSettings, LimitUpdate,
@@ -64,7 +66,7 @@ use pw::spa::pod::Pod;
 use crate::EngineError;
 use crate::contract;
 use crate::filter::{MixFilter, ProcessShared};
-use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP};
+use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP, TapSlots};
 
 const INSTANCE_KEY: &str = "omamix.instance";
 
@@ -130,6 +132,7 @@ enum Boot {
 
 pub struct WindowSnapshot {
     pub catalog: Vec<route::ListedNode>,
+    pub sinks: Vec<route::ListedSink>,
     pub default_source: Option<String>,
     pub catalog_ready: bool,
     pub published: bool,
@@ -153,6 +156,7 @@ pub struct WindowSnapshot {
 
 struct WindowView {
     catalog: Mutex<Vec<route::ListedNode>>,
+    sinks: Mutex<Vec<route::ListedSink>>,
     default_source: Mutex<Option<String>>,
     catalog_ready: AtomicBool,
     published: AtomicBool,
@@ -172,6 +176,7 @@ impl WindowView {
     fn new() -> Self {
         Self {
             catalog: Mutex::new(Vec::new()),
+            sinks: Mutex::new(Vec::new()),
             default_source: Mutex::new(None),
             catalog_ready: AtomicBool::new(false),
             published: AtomicBool::new(false),
@@ -197,6 +202,7 @@ impl WindowView {
 
     fn publish(&self, snap: WindowSnapshot) {
         *lock_mutex(&self.catalog) = snap.catalog;
+        *lock_mutex(&self.sinks) = snap.sinks;
         *lock_mutex(&self.default_source) = snap.default_source;
         self.catalog_ready
             .store(snap.catalog_ready, Ordering::Relaxed);
@@ -228,6 +234,7 @@ impl WindowEngine {
     pub fn snapshot(&self) -> WindowSnapshot {
         WindowSnapshot {
             catalog: lock_mutex(&self.view.catalog).clone(),
+            sinks: lock_mutex(&self.view.sinks).clone(),
             default_source: lock_mutex(&self.view.default_source).clone(),
             catalog_ready: self.view.catalog_ready.load(Ordering::Relaxed),
             published: self.view.published.load(Ordering::Relaxed),
@@ -660,7 +667,7 @@ fn pw_thread(
     };
 
     let filter: Rc<RefCell<Option<MixFilter>>> = Rc::new(RefCell::new(None));
-    let monitor_keep: Rc<RefCell<Option<MonitorKeep>>> = Rc::new(RefCell::new(None));
+    let monitor_keep: Rc<RefCell<CueKeep>> = Rc::new(RefCell::new(CueKeep::new()));
 
     let strips_checked = !scene_needs_device_check(&options.scene);
     let shared_loop = Rc::new(LoopShared {
@@ -820,6 +827,7 @@ fn apply_loop_msg(
         }
         LoopMsg::SetMonitorMix(on) => {
             monitor_on.store(*on, Ordering::Relaxed);
+            shared.inner.borrow_mut().scene.master.monitor_mix = *on;
             false
         }
         LoopMsg::SetStripParam { slot, update } => {
@@ -880,30 +888,43 @@ fn apply_loop_msg(
     }
 }
 
-fn connect_monitor(
-    core: &pw::core::Core,
+fn connect_cue<'a>(
+    core: &'a pw::core::Core,
+    node_name: &str,
+    stream_name: &str,
+    monitor: bool,
     shared: Arc<ProcessShared>,
-    monitor_on: Arc<AtomicBool>,
+    slots: Arc<AtomicU64>,
 ) -> Result<
     (
-        pw::stream::StreamBox<'_>,
-        pw::stream::StreamListener<MonitorData>,
+        pw::stream::StreamBox<'a>,
+        pw::stream::StreamListener<CueData>,
     ),
     pw::Error,
 > {
     let mut props = PropertiesBox::new();
-    for (key, value) in contract::monitor_mix_properties("omamix.monitor") {
+    let bag = if monitor {
+        contract::monitor_mix_properties(node_name)
+    } else {
+        contract::headphone_send_properties(node_name)
+    };
+    for (key, value) in bag {
         props.insert(key, value);
     }
-    let stream = pw::stream::StreamBox::new(core, "omamix monitor", props)?;
-    let data = MonitorData {
-        slot: shared,
-        on: monitor_on,
+    props.insert(
+        "adapter.auto-port-config",
+        "{ mode = dsp monitor = false control = false position = preserve }",
+    );
+    let stream = pw::stream::StreamBox::new(core, stream_name, props)?;
+    let data = CueData {
+        monitor,
+        shared,
+        slots,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
         .process(|stream, data| {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| fill_monitor(stream, data)));
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| fill_cue(stream, data)));
         })
         .register()?;
     let bytes = crate::backend::stereo_f32_format(48_000);
@@ -918,12 +939,13 @@ fn connect_monitor(
     Ok((stream, listener))
 }
 
-struct MonitorData {
-    slot: Arc<ProcessShared>,
-    on: Arc<AtomicBool>,
+struct CueData {
+    monitor: bool,
+    shared: Arc<ProcessShared>,
+    slots: Arc<AtomicU64>,
 }
 
-fn fill_monitor(stream: &pw::stream::Stream, data: &MonitorData) {
+fn fill_cue(stream: &pw::stream::Stream, data: &CueData) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
@@ -933,16 +955,83 @@ fn fill_monitor(stream: &pw::stream::Stream, data: &MonitorData) {
     }
     let mut left = [0.0f32; MIX_SLOT_CAP];
     let mut right = [0.0f32; MIX_SLOT_CAP];
-    let copied = if data.on.load(Ordering::Relaxed) {
-        data.slot.slot.read(&mut left, &mut right)
+    let copied = if data.monitor {
+        data.shared.slot.read(&mut left, &mut right)
     } else {
-        0
+        sum_cue_slots(
+            &data.shared.taps,
+            data.slots.load(Ordering::Acquire),
+            &mut left,
+            &mut right,
+        )
     };
     if datas.len() >= 2 {
         write_planar(&mut datas[0], &left, copied);
         write_planar(&mut datas[1], &right, copied);
     } else {
         write_interleaved(&mut datas[0], &left, &right, copied);
+    }
+}
+
+fn sum_cue_slots(taps: &TapSlots, mask: u64, left: &mut [f32], right: &mut [f32]) -> usize {
+    let mut tmp_l = [0.0f32; MIX_SLOT_CAP];
+    let mut tmp_r = [0.0f32; MIX_SLOT_CAP];
+    let mut copied = 0usize;
+    let mut any = false;
+    let mut bits = mask;
+    while bits != 0 {
+        let slot = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let got = taps
+            .read(slot, &mut tmp_l, &mut tmp_r)
+            .min(left.len())
+            .min(right.len());
+        if got == 0 {
+            continue;
+        }
+        if !any {
+            left[..got].copy_from_slice(&tmp_l[..got]);
+            right[..got].copy_from_slice(&tmp_r[..got]);
+            any = true;
+            copied = got;
+        } else {
+            for index in 0..got {
+                left[index] += tmp_l[index];
+                right[index] += tmp_r[index];
+            }
+            copied = copied.max(got);
+        }
+    }
+    if any { copied } else { 0 }
+}
+
+fn spawn_cue(
+    core: &pw::core::Core,
+    node_name: &str,
+    monitor: bool,
+    shared: Arc<ProcessShared>,
+) -> Option<CueStream> {
+    let slots = Arc::new(AtomicU64::new(0));
+    match connect_cue(
+        core,
+        node_name,
+        node_name,
+        monitor,
+        shared,
+        Arc::clone(&slots),
+    ) {
+        Ok((stream, listener)) => {
+            let stream: pw::stream::StreamBox<'static> = unsafe { std::mem::transmute(stream) };
+            Some(CueStream {
+                _listener: listener,
+                _stream: stream,
+                slots,
+            })
+        }
+        Err(err) => {
+            eprintln!("omamix: cue stream: {err}");
+            None
+        }
     }
 }
 
@@ -1189,17 +1278,40 @@ enum ProxyListener {
     Metadata(pw::metadata::MetadataListener),
 }
 
-/// Monitor stream stored with a `'static` lifetime. `pw_thread` drops this
-/// before the core it was created from.
-struct MonitorKeep {
-    _listener: pw::stream::StreamListener<MonitorData>,
+struct CueStream {
+    _listener: pw::stream::StreamListener<CueData>,
     _stream: pw::stream::StreamBox<'static>,
+    slots: Arc<AtomicU64>,
+}
+
+struct CueKeep {
+    monitor: Option<CueStream>,
+    headphones: HashMap<u64, CueStream>,
+    lock: MonitorSinkLock,
+    sink_id: Option<u32>,
+    sink_name: Option<String>,
+    linked: HashSet<u32>,
+    link_keys: Vec<u64>,
+}
+
+impl CueKeep {
+    fn new() -> Self {
+        Self {
+            monitor: None,
+            headphones: HashMap::new(),
+            lock: MonitorSinkLock::new(),
+            sink_id: None,
+            sink_name: None,
+            linked: HashSet::new(),
+            link_keys: Vec::new(),
+        }
+    }
 }
 
 fn tick(
     shared: &Rc<LoopShared>,
     filter: &Rc<RefCell<Option<MixFilter>>>,
-    monitor_keep: &Rc<RefCell<Option<MonitorKeep>>>,
+    monitor_keep: &Rc<RefCell<CueKeep>>,
     monitor_on: &Arc<AtomicBool>,
 ) -> bool {
     let quit = drain_commands(shared, filter, monitor_on);
@@ -1235,7 +1347,8 @@ fn tick(
     if shared.inner.borrow().quit {
         return true;
     }
-    ensure_published(shared, filter, monitor_keep, monitor_on);
+    ensure_published(shared, filter);
+    sync_cues(shared, filter, monitor_keep);
     if shared.inner.borrow().quit {
         return true;
     }
@@ -1259,6 +1372,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     };
     let inner = shared.inner.borrow();
     let catalog = listed_nodes(&inner);
+    let sinks = route::listed_sinks(&catalog_nodes(&inner), inner.own.as_ref());
     let default_source = resolved_default_name(&inner);
     let ready = inner.settle_round >= 3;
     let published = inner.published;
@@ -1333,6 +1447,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     drop(inner);
     view.publish(WindowSnapshot {
         catalog,
+        sinks,
         default_source,
         catalog_ready: ready,
         published,
@@ -3279,12 +3394,7 @@ fn fail_closed(shared: &LoopShared, message: &str) {
     }
 }
 
-fn ensure_published(
-    shared: &Rc<LoopShared>,
-    filter: &Rc<RefCell<Option<MixFilter>>>,
-    monitor_keep: &Rc<RefCell<Option<MonitorKeep>>>,
-    monitor_on: &Arc<AtomicBool>,
-) {
+fn ensure_published(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilter>>>) {
     let ready = {
         let inner = shared.inner.borrow();
         inner.list_tx.is_none()
@@ -3314,7 +3424,6 @@ fn ensure_published(
     let master = shared.inner.borrow().scene.master.clone();
     apply_saved_master(&mut engine, &master);
     let _ = engine.events_version();
-    let shared_audio = engine.shared();
     let filter_id = engine.node_id();
     *filter.borrow_mut() = Some(engine);
     if let Some(id) = filter_id {
@@ -3332,20 +3441,213 @@ fn ensure_published(
         Err(err) => {
             eprintln!("omamix: mix mic: {err}");
             fail_closed(shared, "Mix Mic was not created");
-            return;
         }
     }
+}
 
-    if monitor_on.load(Ordering::Relaxed) && monitor_keep.borrow().is_none() {
-        match connect_monitor(core, shared_audio, Arc::clone(monitor_on)) {
-            Ok((stream, listener)) => {
-                let stream: pw::stream::StreamBox<'static> = unsafe { std::mem::transmute(stream) };
-                *monitor_keep.borrow_mut() = Some(MonitorKeep {
-                    _listener: listener,
-                    _stream: stream,
-                });
+fn sync_cues(
+    shared: &Rc<LoopShared>,
+    filter: &Rc<RefCell<Option<MixFilter>>>,
+    cues: &Rc<RefCell<CueKeep>>,
+) {
+    if !shared.inner.borrow().published || filter.borrow().is_none() {
+        return;
+    }
+    let audio = filter.borrow().as_ref().map(|engine| engine.shared());
+    let Some(audio) = audio else {
+        return;
+    };
+    let (monitor_mix, sink_setting, wanted, default_sink) = {
+        let inner = shared.inner.borrow();
+        let mut wanted: HashMap<u64, u64> = HashMap::new();
+        for strip in &inner.scene.strips {
+            if strip.monitor_headphones {
+                wanted.insert(strip.id.0, 0);
             }
-            Err(err) => eprintln!("omamix: monitor stream: {err}"),
+        }
+        for (peer, tap) in &inner.taps {
+            let Some(slot) = tap.slot else {
+                continue;
+            };
+            if slot >= 64 {
+                continue;
+            }
+            let Some(strip) = strip_for_peer(&inner, *peer) else {
+                continue;
+            };
+            if let Some(bits) = wanted.get_mut(&strip.id.0) {
+                *bits |= 1_u64 << slot;
+            }
+        }
+        (
+            inner.scene.master.monitor_mix,
+            inner.scene.master.monitor_sink.clone(),
+            wanted,
+            inner.default_sink.clone(),
+        )
+    };
+    let mut mask = 0_u64;
+    for bits in wanted.values() {
+        mask |= *bits;
+    }
+    audio.cue_mask.store(mask, Ordering::Release);
+
+    let core_ptr = shared.inner.borrow().core;
+    let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
+    {
+        let mut keep = cues.borrow_mut();
+        let have_ids: HashSet<u64> = keep.headphones.keys().copied().collect();
+        let want_ids: HashSet<u64> = wanted.keys().copied().collect();
+        let changed = keep.monitor.is_some() != monitor_mix || have_ids != want_ids;
+        if changed {
+            let mut inner = shared.inner.borrow_mut();
+            drop_cue_links(&mut keep, &mut inner);
+        }
+        if monitor_mix && keep.monitor.is_none() {
+            keep.monitor = spawn_cue(core, MONITOR_NODE_NAME, true, Arc::clone(&audio));
+        } else if !monitor_mix {
+            keep.monitor = None;
+        }
+        keep.headphones.retain(|id, _| wanted.contains_key(id));
+        for id in wanted.keys() {
+            if keep.headphones.contains_key(id) {
+                continue;
+            }
+            let name = graph::headphone_node_name(*id);
+            if let Some(stream) = spawn_cue(core, &name, false, Arc::clone(&audio)) {
+                keep.headphones.insert(*id, stream);
+            }
+        }
+        for (id, stream) in &keep.headphones {
+            let bits = wanted.get(id).copied().unwrap_or(0);
+            stream.slots.store(bits, Ordering::Release);
+        }
+    }
+    reconcile_cue_links(shared, cues, &sink_setting, default_sink.as_deref());
+}
+
+fn drop_cue_links(keep: &mut CueKeep, inner: &mut LoopInner) {
+    let keys = std::mem::take(&mut keep.link_keys);
+    for key in keys {
+        inner.links.remove(&key);
+    }
+    keep.linked.clear();
+    keep.sink_id = None;
+    keep.sink_name = None;
+}
+
+fn find_playback_sink(inner: &LoopInner, name: &str) -> Option<u32> {
+    if graph::cue_node_is_ours(name) {
+        return None;
+    }
+    inner.nodes.iter().find_map(|(id, node)| {
+        let class = node.identity.media_class.as_str();
+        (route::is_playback_sink_class(class)
+            && node.identity.node_name == name
+            && !node.identity.omamix_owned)
+            .then_some(*id)
+    })
+}
+
+fn cue_output_ids(shared: &LoopShared, cues: &Rc<RefCell<CueKeep>>) -> Vec<u32> {
+    let names = {
+        let keep = cues.borrow();
+        let mut names = Vec::new();
+        if keep.monitor.is_some() {
+            names.push(MONITOR_NODE_NAME.to_string());
+        }
+        for id in keep.headphones.keys() {
+            names.push(graph::headphone_node_name(*id));
+        }
+        names
+    };
+    let inner = shared.inner.borrow();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            inner
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (node.identity.node_name == name).then_some(*id))
+        })
+        .collect()
+}
+
+fn reconcile_cue_links(
+    shared: &Rc<LoopShared>,
+    cues: &Rc<RefCell<CueKeep>>,
+    setting: &str,
+    default_sink: Option<&str>,
+) {
+    let target = {
+        let mut keep = cues.borrow_mut();
+        keep.lock.target(setting, default_sink)
+    };
+    let want_name = match target {
+        MonitorLink::None => None,
+        MonitorLink::Node(name) => Some(name),
+    };
+    let sink_id = {
+        let inner = shared.inner.borrow();
+        want_name
+            .as_deref()
+            .and_then(|name| find_playback_sink(&inner, name))
+    };
+    let outputs = cue_output_ids(shared, cues);
+    {
+        let mut keep = cues.borrow_mut();
+        let same = keep.sink_id == sink_id && keep.sink_name == want_name;
+        if !same {
+            let mut inner = shared.inner.borrow_mut();
+            drop_cue_links(&mut keep, &mut inner);
+            keep.sink_id = sink_id;
+            keep.sink_name = want_name;
+        }
+    }
+    let Some(sink_id) = sink_id else {
+        return;
+    };
+    let pending: Vec<u32> = {
+        let keep = cues.borrow();
+        outputs
+            .into_iter()
+            .filter(|id| !keep.linked.contains(id))
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let endpoints = {
+        let inner = shared.inner.borrow();
+        port_endpoints(&inner)
+    };
+    let Some((in_fl, in_fr)) = link::stereo_input_ports(&endpoints, sink_id) else {
+        return;
+    };
+    for node in pending {
+        let Some((out_fl, out_fr)) = link::stereo_output_ports(&endpoints, node) else {
+            continue;
+        };
+        let mut created = Vec::new();
+        let mut ok = true;
+        for (output_port, input_port) in [(out_fl, in_fl), (out_fr, in_fr)] {
+            match create_link(shared, node, sink_id, output_port, input_port) {
+                Ok(key) => created.push(key),
+                Err(()) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut keep = cues.borrow_mut();
+            keep.link_keys.extend(created);
+            keep.linked.insert(node);
+        } else {
+            let mut inner = shared.inner.borrow_mut();
+            for key in created {
+                inner.links.remove(&key);
+            }
         }
     }
 }

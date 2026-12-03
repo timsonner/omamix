@@ -13,7 +13,7 @@ use omamix_core::eq::{
 use omamix_core::fader::{self, FADER_MAX_DB, FADER_MIN_DB};
 use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
-use omamix_core::route::SourceKind;
+use omamix_core::route::{ListedSink, SourceKind};
 
 /// Minimum width of one strip column in the mixer row.
 pub const STRIP_PANEL_MIN_WIDTH: f32 = 168.0;
@@ -87,6 +87,7 @@ pub struct StripEdit {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    pub headphones: bool,
     pub remove: bool,
     pub eq: EqEdit,
     pub comp: CompEdit,
@@ -94,6 +95,8 @@ pub struct StripEdit {
 
 pub struct MasterEdit {
     pub fader_db: f32,
+    pub monitor_mix: bool,
+    pub monitor_sink: String,
     pub eq: EqEdit,
     pub comp: CompEdit,
     pub chain: ChainEdit,
@@ -109,6 +112,9 @@ pub struct MasterView<'a> {
     pub reduction_db: f32,
     pub latency_ms: f32,
     pub sample_rate: u32,
+    pub monitor_mix: bool,
+    pub monitor_sink: &'a str,
+    pub sinks: &'a [ListedSink],
 }
 
 pub fn strip_panel(
@@ -126,6 +132,7 @@ pub fn strip_panel(
         pan: strip.pan,
         mute: strip.mute,
         solo: strip.solo,
+        headphones: strip.monitor_headphones,
         remove: false,
         eq: eq_edit(strip.eq_enabled, strip.eq),
         comp: comp_edit(strip.comp),
@@ -170,6 +177,7 @@ pub fn strip_panel(
                     edit.remove = true;
                 }
             });
+            ui.checkbox(&mut edit.headphones, "Headphones");
             let effects =
                 egui::CollapsingHeader::new("Effects").id_salt(("strip-effects", strip.id.0));
             let effects = if expand_effects {
@@ -186,6 +194,50 @@ pub fn strip_panel(
         });
     });
     edit
+}
+
+fn sink_picker(ui: &mut egui::Ui, sink: &mut String, sinks: &[ListedSink]) {
+    let caption = if sink.is_empty() {
+        "None".to_string()
+    } else if sink == "default" {
+        "Default sink".to_string()
+    } else {
+        sinks
+            .iter()
+            .find(|item| item.node_name == *sink)
+            .map(sink_label)
+            .unwrap_or_else(|| sink.clone())
+    };
+    egui::ComboBox::from_id_salt("monitor-sink")
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(sink.is_empty(), "None").clicked() {
+                sink.clear();
+            }
+            if ui
+                .selectable_label(sink == "default", "Default sink")
+                .clicked()
+            {
+                *sink = "default".to_string();
+            }
+            for item in sinks {
+                let label = sink_label(item);
+                if ui
+                    .selectable_label(sink == &item.node_name, label)
+                    .clicked()
+                {
+                    *sink = item.node_name.clone();
+                }
+            }
+        });
+}
+
+fn sink_label(sink: &ListedSink) -> String {
+    if sink.description.is_empty() {
+        sink.node_name.clone()
+    } else {
+        format!("{} ({})", sink.description, sink.node_name)
+    }
 }
 
 fn strip_header(ui: &mut egui::Ui, name: &str, source_muted: bool) {
@@ -219,6 +271,8 @@ fn paint_muted_badge(ui: &egui::Ui, rect: egui::Rect) {
 pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
     let mut edit = MasterEdit {
         fader_db: view.fader_db,
+        monitor_mix: view.monitor_mix,
+        monitor_sink: view.monitor_sink.to_string(),
         eq: eq_edit(view.eq_enabled, view.eq),
         comp: comp_edit(view.comp),
         chain: ChainEdit {
@@ -238,6 +292,12 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         ui.vertical(|ui| {
             ui.set_width(width);
             ui.strong("Master");
+            let was_monitor = edit.monitor_mix;
+            ui.checkbox(&mut edit.monitor_mix, "Monitor mix");
+            if edit.monitor_mix && !was_monitor && edit.monitor_sink.trim().is_empty() {
+                edit.monitor_sink = "default".to_string();
+            }
+            sink_picker(ui, &mut edit.monitor_sink, view.sinks);
             ui.label("mix");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
