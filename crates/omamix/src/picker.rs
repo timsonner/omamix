@@ -4,6 +4,7 @@ use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
 use omamix_core::graph::{Scene, Strip, assign_monitor_sink_on_enable};
+use omamix_core::nr::scene_delay_samples;
 use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{CatalogNode, ListedKind, ListedNode, ListedSink, SourceKind};
 
@@ -344,9 +345,36 @@ impl Picker {
             sample_rate
         };
         let frames = if quantum == 0 { 256 } else { quantum };
-        let samples = self.scene.master.chain.latency_samples(rate, frames);
+        let samples = self
+            .scene
+            .master
+            .chain
+            .latency_samples(rate, frames)
+            .saturating_add(scene_delay_samples(
+                self.scene.strips.iter().map(|strip| strip.nr_enabled),
+                rate,
+            ));
         let ms = samples as f32 * 1000.0 / rate as f32;
         if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 }
+    }
+
+    pub fn set_strip_nr_enabled(&mut self, id: u64, enabled: bool, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            if strip.nr_enabled == enabled {
+                false
+            } else {
+                strip.nr_enabled = enabled;
+                true
+            }
+        })
+    }
+
+    pub fn set_strip_nr_mix(&mut self, id: u64, mix: f32, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            let previous = strip.nr_mix;
+            strip.set_nr_mix(mix);
+            strip.nr_mix != previous
+        })
     }
 
     pub fn set_strip_eq_enabled(&mut self, id: u64, enabled: bool, now: Instant) -> EditResult {
@@ -1119,8 +1147,25 @@ mod tests {
         assert!(picker.is_dirty());
     }
 
+    fn noise_reduction_persists_and_adds_latency_only_while_enabled() {
+        let (mut picker, id, now) = one_strip();
+        assert!(!picker.scene().strips[0].nr_enabled);
+        assert!((picker.scene().strips[0].nr_mix - 1.0).abs() < 1.0e-6);
+        assert!((picker.latency_ms(48_000, 256) - 5.0).abs() < 1.0e-4);
+        assert!(picker.set_strip_nr_mix(id, 0.25, now));
+        assert!((picker.scene().strips[0].nr_mix - 0.25).abs() < 1.0e-6);
+        assert!((picker.latency_ms(48_000, 256) - 5.0).abs() < 1.0e-4);
+        assert!(picker.set_strip_nr_enabled(id, true, now));
+        let extra = omamix_core::nr::delay_samples(48_000) as f32 / 48.0;
+        assert!((picker.latency_ms(48_000, 256) - (5.0 + extra)).abs() < 1.0e-3);
+        assert!(!picker.set_strip_nr_enabled(id, true, now));
+        assert!(picker.set_strip_nr_enabled(id, false, now));
+        assert!((picker.latency_ms(48_000, 256) - 5.0).abs() < 1.0e-4);
+    }
+
     #[test]
     fn chain_reorder_keeps_the_limiter_last_and_bypass_clears_latency() {
+        noise_reduction_persists_and_adds_latency_only_while_enabled();
         let (mut picker, _id, now) = one_strip();
         assert!((picker.latency_ms(48_000, 256) - 5.0).abs() < 1.0e-4);
         assert!((picker.latency_ms(0, 0) - 5.0).abs() < 1.0e-4);

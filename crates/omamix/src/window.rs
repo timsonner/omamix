@@ -902,6 +902,12 @@ impl eframe::App for WindowHost {
                             if self.picker.set_duck_exclude(id, edit.duck_exclude, now) {
                                 changed = true;
                             }
+                            if self.picker.set_strip_nr_enabled(id, edit.nr.enabled, now) {
+                                changed = true;
+                            }
+                            if self.picker.set_strip_nr_mix(id, edit.nr.mix, now) {
+                                changed = true;
+                            }
                             if let Some(update) = self.picker.set_pan(id, edit.pan, now) {
                                 changed = true;
                                 if let Some(slot) = self.slot_for(id) {

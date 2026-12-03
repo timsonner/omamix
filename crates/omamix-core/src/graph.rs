@@ -42,6 +42,8 @@ pub struct Strip {
     pub eq: EqSettings,
     pub comp: CompSettings,
     pub duck_exclude: bool,
+    pub nr_enabled: bool,
+    pub nr_mix: f32,
 }
 
 impl Strip {
@@ -61,7 +63,17 @@ impl Strip {
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
             duck_exclude: false,
+            nr_enabled: false,
+            nr_mix: 1.0,
         }
+    }
+
+    pub fn set_nr_mix(&mut self, mix: f32) {
+        self.nr_mix = if mix.is_finite() {
+            mix.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
     }
 
     pub fn set_input_gain_db(&mut self, db: f32) {

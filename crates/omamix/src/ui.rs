@@ -86,6 +86,11 @@ pub struct ChainEdit {
     pub move_down: Option<usize>,
 }
 
+pub struct NrEdit {
+    pub enabled: bool,
+    pub mix: f32,
+}
+
 pub struct StripEdit {
     pub fader_db: f32,
     pub trim_db: f32,
@@ -95,6 +100,7 @@ pub struct StripEdit {
     pub headphones: bool,
     pub duck_exclude: bool,
     pub remove: bool,
+    pub nr: NrEdit,
     pub eq: EqEdit,
     pub comp: CompEdit,
 }
@@ -159,6 +165,10 @@ pub fn strip_panel(
         headphones: strip.monitor_headphones,
         duck_exclude: strip.duck_exclude,
         remove: false,
+        nr: NrEdit {
+            enabled: strip.nr_enabled,
+            mix: strip.nr_mix,
+        },
         eq: eq_edit(strip.eq_enabled, strip.eq),
         comp: comp_edit(strip.comp),
     };
@@ -213,6 +223,15 @@ pub fn strip_panel(
             };
             effects.show(ui, |ui| {
                 ui.set_min_width(420.0);
+                ui.checkbox(&mut edit.nr.enabled, "Noise reduction");
+                ui.horizontal(|ui| {
+                    ui.label("mix");
+                    ui.add(
+                        egui::Slider::new(&mut edit.nr.mix, 0.0..=1.0)
+                            .step_by(0.05)
+                            .fixed_decimals(2),
+                    );
+                });
                 eq_controls(ui, strip.id.0, &mut edit.eq, sample_rate, EqLayout::Strip);
                 comp_controls(ui, strip.id.0, &mut edit.comp);
                 ui.label(format!("gain reduction {}", format_db(reduction_db)));

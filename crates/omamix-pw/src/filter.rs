@@ -21,6 +21,7 @@ use omamix_core::limit::{
     LIMIT_LOOKAHEAD_DEFAULT_MS, LimitReader, LimitSettings, LimitUpdate, LimitWriter,
     open as open_limit,
 };
+use omamix_core::nr::NrBank;
 use omamix_core::params::{
     STRIP_SLOT_COUNT, StripBlockInput, StripMeterBank, StripMixer, StripParamBank,
 };
@@ -81,6 +82,11 @@ struct ClearJob {
     slot: usize,
     fl: *mut c_void,
     fr: *mut c_void,
+}
+
+struct NrJob {
+    shared: *const ProcessShared,
+    slot: usize,
 }
 
 pub const MAX_TAP_PORTS: usize = omamix_core::params::STRIP_SLOT_COUNT;
@@ -342,6 +348,7 @@ pub struct ProcessShared {
     pub params: AtomicParams,
     /// Per-strip trim, fader, pan, mute, solo, and enable. The loop thread writes.
     pub strips: StripParamBank,
+    nr: NrBank,
     /// High-pass and graphic EQ publications. `process` only loads them.
     eq: RtEq,
     /// Compressor publications. `process` loads them through `&mut CompReader`
@@ -456,6 +463,7 @@ impl ProcessShared {
             Self {
                 params: AtomicParams::new(),
                 strips: StripParamBank::new(),
+                nr: NrBank::new(),
                 eq: RtEq {
                     reader: UnsafeCell::new(eq_reader),
                 },
@@ -1052,7 +1060,71 @@ impl MixFilter {
     /// This is the sum of the published chain. The default chain is the
     /// limiter delay. A chain-bypassed limiter counts as 0.
     pub fn reported_latency_samples(&self) -> u32 {
-        self.chain.reported_with_limiter(&self.limit)
+        let chain = self.chain.reported_with_limiter(&self.limit);
+        let rate = self.limit.sample_rate();
+        chain.saturating_add(self.shared.nr.delay_samples(rate))
+    }
+
+    pub(crate) fn set_strip_nr(&mut self, slot: u16, enabled: bool, mix: f32) {
+        let slot = usize::from(slot);
+        let (was_on, _) = self.shared.nr.load(slot);
+        if enabled && !self.prepare_nr_slot(slot, !was_on) {
+            eprintln!(
+                "omamix: noise reduction on slot {slot} stays bypassed; the data loop did not prepare it"
+            );
+            return;
+        }
+        if self.shared.nr.store(slot, enabled, mix) {
+            self.note_process_latency();
+        }
+    }
+
+    fn prepare_nr_slot(&mut self, slot: usize, reset_line: bool) -> bool {
+        if !self.live {
+            unsafe { (*self.shared.mixer.get()).prepare_nr(slot, reset_line) };
+            return true;
+        }
+        let mut job = NrJob {
+            shared: Arc::as_ptr(&self.shared),
+            slot,
+        };
+        self.prepare_nr_on_data_loop(&mut job, reset_line)
+    }
+
+    fn prepare_nr_on_data_loop(&self, job: &mut NrJob, reset_line: bool) -> bool {
+        let data_loop = unsafe { pw_filter_get_data_loop(self.raw.as_ptr()) };
+        if data_loop.is_null() {
+            return false;
+        }
+        let spa_loop = unsafe { (*data_loop).spa_loop };
+        if spa_loop.is_null() {
+            return false;
+        }
+        let funcs = unsafe { (*spa_loop).funcs };
+        if funcs.is_null() {
+            return false;
+        }
+        let Some(invoke) = (unsafe { (*funcs).invoke }) else {
+            return false;
+        };
+        let data = unsafe { (*spa_loop).data };
+        let callback = if reset_line {
+            prepare_nr_slot_reset
+        } else {
+            prepare_nr_slot_keep
+        };
+        let rc = unsafe {
+            invoke(
+                data,
+                Some(callback),
+                0,
+                ptr::null(),
+                0,
+                true,
+                job as *mut NrJob as *mut c_void,
+            )
+        };
+        rc == 0
     }
 
     pub fn node_id(&self) -> Option<u32> {
@@ -1139,6 +1211,7 @@ impl MixFilter {
         }
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
+        self.shared.nr.reset_slot(slot);
         self.shared.clear_upstream_slot(slot);
         self.note_process_latency();
         if !self.live {
@@ -1335,6 +1408,41 @@ impl Drop for MixFilter {
     }
 }
 
+unsafe extern "C" fn prepare_nr_slot_reset(
+    _loop: *mut SpaLoopHead,
+    _async: bool,
+    _seq: u32,
+    _data: *const c_void,
+    _size: usize,
+    user: *mut c_void,
+) -> i32 {
+    prepare_nr_user(user, true)
+}
+
+unsafe extern "C" fn prepare_nr_slot_keep(
+    _loop: *mut SpaLoopHead,
+    _async: bool,
+    _seq: u32,
+    _data: *const c_void,
+    _size: usize,
+    user: *mut c_void,
+) -> i32 {
+    prepare_nr_user(user, false)
+}
+
+fn prepare_nr_user(user: *mut c_void, reset_line: bool) -> i32 {
+    if user.is_null() {
+        return -1;
+    }
+    let job = unsafe { &*(user as *const NrJob) };
+    if job.shared.is_null() || job.slot >= MAX_TAP_PORTS {
+        return -1;
+    }
+    let shared = unsafe { &*job.shared };
+    unsafe { (*shared.mixer.get()).prepare_nr(job.slot, reset_line) };
+    0
+}
+
 unsafe extern "C" fn clear_tap_slot(
     _loop: *mut SpaLoopHead,
     _async: bool,
@@ -1386,6 +1494,7 @@ fn prepare_tap_slot(shared: &ProcessShared, eq: &mut EqWriter, comp: &mut CompWr
 /// Atomics only. Safe on the data loop: no coefficient design.
 fn reset_slot_atomics(shared: &ProcessShared, slot: usize) {
     shared.strips.reset_slot(slot);
+    shared.nr.reset_slot(slot);
     shared.strip_meters.reset_slot(slot);
     shared.scopes.request_discard(slot);
 }
@@ -1557,6 +1666,7 @@ fn mix_resolved_strips(
     let chain = unsafe { &mut *shared.chain.reader_ptr() };
     mixer.load_chain(chain);
     mixer.load_duck(&shared.duck);
+    mixer.adopt_nr(&shared.nr);
     let cue_mask = shared.cue_mask.load(Ordering::Acquire);
     mixer.set_cue_mask(cue_mask);
     mixer.process(
@@ -2450,6 +2560,29 @@ mod tests {
             filter.reported_latency_samples(),
             omamix_core::limit::lookahead_samples(48_000, 5.0)
         );
+        noise_reduction_adds_its_delay_and_clears_it();
+    }
+
+    fn noise_reduction_adds_its_delay_and_clears_it() {
+        let mut filter = MixFilter::without_filter();
+        let base = filter.reported_latency_samples();
+        filter.set_strip_nr(0, true, 1.0);
+        assert_eq!(
+            filter.reported_latency_samples(),
+            base + omamix_core::nr::delay_samples(48_000)
+        );
+        filter.set_strip_nr(1, true, 0.5);
+        assert_eq!(
+            filter.reported_latency_samples(),
+            base + omamix_core::nr::delay_samples(48_000)
+        );
+        filter.set_strip_nr(0, false, 1.0);
+        assert_eq!(
+            filter.reported_latency_samples(),
+            base + omamix_core::nr::delay_samples(48_000)
+        );
+        filter.set_strip_nr(1, false, 1.0);
+        assert_eq!(filter.reported_latency_samples(), base);
     }
 
     #[test]

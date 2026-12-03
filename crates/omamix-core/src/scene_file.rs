@@ -195,9 +195,30 @@ pub fn scene_to_toml(scene: &Scene) -> Result<String, SceneFileError> {
 }
 
 pub fn scene_from_toml(text: &str) -> Result<Scene, SceneFileError> {
-    let document: SceneDocument =
+    let mut value: toml::Value =
         toml::from_str(text).map_err(|err| SceneFileError::Format(err.to_string()))?;
+    supply_nr_defaults(&mut value);
+    let document =
+        SceneDocument::deserialize(value).map_err(|err| SceneFileError::Format(err.to_string()))?;
     document.into_scene()
+}
+
+fn supply_nr_defaults(value: &mut toml::Value) {
+    let toml::Value::Table(root) = value else {
+        return;
+    };
+    let Some(toml::Value::Array(strips)) = root.get_mut("strips") else {
+        return;
+    };
+    for strip in strips {
+        let toml::Value::Table(table) = strip else {
+            continue;
+        };
+        table
+            .entry("nr_enabled")
+            .or_insert(toml::Value::Boolean(false));
+        table.entry("nr_mix").or_insert(toml::Value::Float(1.0));
+    }
 }
 
 fn write_atomic(path: &Path, body: &str) -> Result<(), SceneFileError> {
@@ -385,6 +406,8 @@ struct StripDocument {
     compressor: CompDocument,
     #[serde(default)]
     duck_exclude: bool,
+    nr_enabled: bool,
+    nr_mix: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -752,6 +775,8 @@ impl StripDocument {
             eq: EqDocument::from_settings(strip.eq),
             compressor: CompDocument::from_settings(strip.comp),
             duck_exclude: strip.duck_exclude,
+            nr_enabled: strip.nr_enabled,
+            nr_mix: strip.nr_mix,
         }
     }
 
@@ -774,6 +799,8 @@ impl StripDocument {
         strip.eq = self.eq.into_settings();
         strip.comp = self.compressor.into_settings();
         strip.duck_exclude = self.duck_exclude;
+        strip.nr_enabled = self.nr_enabled;
+        strip.set_nr_mix(self.nr_mix);
         Ok(strip)
     }
 }
@@ -893,6 +920,48 @@ mod tests {
         assert_eq!(loaded, scene);
         let again = scene_from_toml(&scene_to_toml(&loaded).unwrap()).unwrap();
         assert_eq!(again, scene);
+        noise_reduction_keys_round_trip_and_stay_off_when_omitted();
+    }
+
+    fn noise_reduction_keys_round_trip_and_stay_off_when_omitted() {
+        let mut scene = Scene::empty("voice");
+        let mut mic = Strip::new(
+            3,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        );
+        mic.nr_enabled = true;
+        mic.set_nr_mix(0.35);
+        scene.strips.push(mic);
+        let mut player = Strip::new(
+            4,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        );
+        player.nr_enabled = false;
+        player.set_nr_mix(f32::NAN);
+        scene.strips.push(player);
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("nr_enabled = true"));
+        assert!(text.contains("nr_mix = 0.35"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.strips[0].nr_enabled);
+        assert_eq!(loaded.strips[0].nr_mix, 0.35);
+        assert!(!loaded.strips[1].nr_enabled);
+        assert_eq!(loaded.strips[1].nr_mix, 1.0);
+        let bare = "\
+version = 1
+name = \"voice\"
+
+[[strips]]
+role = \"app:player:player-bin\"
+";
+        let bare = scene_from_toml(bare).unwrap();
+        assert!(!bare.strips[0].nr_enabled);
+        assert_eq!(bare.strips[0].nr_mix, 1.0);
+        assert!(matches!(bare.strips[0].source, SourceKind::Application(_)));
     }
 
     #[test]
@@ -994,6 +1063,9 @@ role = "other"
         assert!(!scene.ducking.enabled());
         assert_eq!(scene.ducking.threshold_db(), DUCK_THRESHOLD_DEFAULT_DB);
         assert!(!scene.strips[0].duck_exclude);
+        assert!(!scene.strips[0].nr_enabled);
+        assert_eq!(scene.strips[0].nr_mix, 1.0);
+        assert!(!scene.strips[2].nr_enabled);
         assert!(scene.master.monitor_sink.is_empty());
         assert!(!scene.master.monitor_mix);
     }

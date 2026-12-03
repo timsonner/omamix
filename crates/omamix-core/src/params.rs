@@ -75,6 +75,7 @@ use crate::fader;
 use crate::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB};
 use crate::limit::{LimitReader, LimitRuntime};
 use crate::meter::{self, BlockMeter};
+use crate::nr::{NrBank, NrRuntime};
 use crate::scope::ScopeBank;
 
 /// One-pole time constant. About 10 ms.
@@ -505,6 +506,7 @@ pub struct StripMixer {
     limit: LimitRuntime,
     /// Last chain snapshot. The standard chain is compressor then limiter.
     chain: ChainSnap,
+    nr: NrRuntime,
     sample_rate: u32,
     cue: Option<CueScratch>,
     duck: DuckFollow,
@@ -524,6 +526,7 @@ impl StripMixer {
             comp: CompRuntime::new(),
             limit: LimitRuntime::new(),
             chain: ChainSnap::standard(),
+            nr: NrRuntime::new(sample_rate),
             sample_rate,
             cue: None,
             duck: DuckFollow::new(),
@@ -586,6 +589,7 @@ impl StripMixer {
         self.pan_key[slot] = f32::NAN;
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
+        self.nr.reset_slot(slot);
         if let Some(cue) = &mut self.cue
             && slot < STRIP_SLOT_COUNT
         {
@@ -594,6 +598,18 @@ impl StripMixer {
             cue.left[start..end].fill(0.0);
             cue.right[start..end].fill(0.0);
         }
+    }
+
+    pub fn set_nr(&mut self, slot: usize, enabled: bool, mix: f32) {
+        self.nr.set(slot, enabled, mix);
+    }
+
+    pub fn prepare_nr(&mut self, slot: usize, reset_line: bool) {
+        self.nr.prepare(slot, reset_line);
+    }
+
+    pub fn adopt_nr(&mut self, bank: &NrBank) {
+        self.nr.adopt(bank, self.sample_rate);
     }
 
     pub fn smoothed_gain(&self, slot: usize) -> f32 {
@@ -691,6 +707,7 @@ impl StripMixer {
                     Some(input) => (sample_at(input.left, frame), sample_at(input.right, frame)),
                     None => (0.0, 0.0),
                 };
+                let (in_l, in_r) = self.nr.tick(slot, in_l, in_r);
                 let (in_l, in_r) = self.eq.tick(slot, frame, in_l, in_r);
                 let (in_l, in_r) = self.comp.tick(slot, in_l, in_r);
                 let mut y_l = in_l * gain * pan_l;
@@ -777,6 +794,7 @@ impl StripMixer {
         let coeff = one_pole_coeff(sample_rate, SMOOTH_TAU_SECS);
         self.sample_rate = sample_rate;
         self.duck.note_rate(sample_rate);
+        self.nr.set_rate(sample_rate);
         for pole in self.gains.iter_mut() {
             pole.set_coeff(coeff);
         }
@@ -1289,6 +1307,7 @@ mod tests {
                 "EQ and compressor ramp process allocated {ramp_alloc} times at {rate}"
             );
         }
+        noise_reduction_suite();
     }
 
     #[test]
@@ -2288,5 +2307,276 @@ mod tests {
             48_000,
         );
         assert!(mixer.cue_block(1).is_none());
+    }
+
+    fn noise_reduction_suite() {
+        use crate::nr::{
+            NR_FRAME, NrBank, NrRuntime, clamp_mix, delay_samples, scene_delay_samples,
+        };
+        use crate::scope::ScopeBank;
+        fn lcg(state: &mut u32) -> f32 {
+            *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (*state >> 8) as f32 / (1u32 << 24) as f32;
+            unit * 2.0 - 1.0
+        }
+        fn rms(samples: &[f32]) -> f32 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            let sum: f64 = samples
+                .iter()
+                .map(|sample| f64::from(*sample).powi(2))
+                .sum();
+            (sum / samples.len() as f64).sqrt() as f32
+        }
+        fn best_lag(reference: &[f32], delayed: &[f32], max_lag: usize) -> usize {
+            let mut best = 0usize;
+            let mut best_score = f64::MIN;
+            for lag in 0..=max_lag {
+                if lag >= delayed.len() {
+                    break;
+                }
+                let n = reference.len().min(delayed.len() - lag);
+                if n < 64 {
+                    continue;
+                }
+                let mut score = 0.0f64;
+                for index in 0..n {
+                    score += f64::from(reference[index]) * f64::from(delayed[index + lag]);
+                }
+                if score > best_score {
+                    best_score = score;
+                    best = lag;
+                }
+            }
+            best
+        }
+        fn render(enabled: bool, mix: f32, input: &[f32], rate: u32) -> Vec<f32> {
+            let mut runtime = NrRuntime::new(rate);
+            runtime.set(0, enabled, mix);
+            let mut out = Vec::with_capacity(input.len());
+            for sample in input {
+                let (left, right) = runtime.tick(0, *sample, *sample);
+                assert_eq!(left.to_bits(), right.to_bits());
+                out.push(left);
+            }
+            out
+        }
+        assert_eq!(clamp_mix(1.0), 1.0);
+        assert_eq!(clamp_mix(-0.2), 0.0);
+        assert_eq!(clamp_mix(1.4), 1.0);
+        assert_eq!(clamp_mix(f32::NAN), 1.0);
+        assert_eq!(clamp_mix(f32::INFINITY), 1.0);
+        assert_eq!(delay_samples(48_000), 960);
+        assert_eq!(delay_samples(44_100), 882);
+        assert_eq!(delay_samples(96_000), 1_920);
+        assert_eq!(delay_samples(0), 960);
+        let bank = NrBank::new();
+        assert_eq!(bank.delay_samples(48_000), 0);
+        assert!(bank.store(0, true, 0.25));
+        assert_eq!(bank.load(0), (true, 0.25));
+        assert_eq!(bank.delay_samples(48_000), 960);
+        assert!(!bank.store(0, true, 0.25));
+        bank.reset_slot(0);
+        assert_eq!(bank.load(0), (false, 1.0));
+        assert_eq!(scene_delay_samples(std::iter::once(false), 48_000), 0);
+        assert_eq!(
+            scene_delay_samples([false, true].into_iter(), 96_000),
+            delay_samples(96_000)
+        );
+        let mut runtime = NrRuntime::new(48_000);
+        let mut state = 0x1234_5678u32;
+        for _ in 0..512 {
+            let sample = lcg(&mut state);
+            let (left, right) = runtime.tick(0, sample, -sample);
+            assert_eq!(left.to_bits(), sample.to_bits());
+            assert_eq!(right.to_bits(), (-sample).to_bits());
+        }
+        runtime.set(0, false, 0.0);
+        let sample = 0.25f32;
+        let (left, _) = runtime.tick(0, sample, sample);
+        assert_eq!(left.to_bits(), sample.to_bits());
+        let rate = 48_000u32;
+        let delay = delay_samples(rate) as usize;
+        let mut input = vec![0.0f32; delay + 64];
+        for (index, sample) in input.iter_mut().enumerate() {
+            *sample = ((index * 17) % 23) as f32 / 23.0 - 0.4;
+        }
+        let out = render(true, 0.0, &input, rate);
+        assert!(out[..delay].iter().all(|sample| *sample == 0.0));
+        for index in delay..input.len() {
+            assert_eq!(out[index].to_bits(), input[index - delay].to_bits());
+        }
+        let frames = delay + rate as usize;
+        let mut noise_state = 0x1234_5678u32;
+        let noise: Vec<f32> = (0..frames).map(|_| lcg(&mut noise_state) * 0.08).collect();
+        let wet = render(true, 1.0, &noise, rate);
+        let in_rms = rms(&noise[..noise.len() - delay]);
+        let out_rms = rms(&wet[delay..]);
+        assert!(in_rms > 0.02, "noise rms {in_rms}");
+        assert!(
+            out_rms < in_rms * 0.85,
+            "denoised rms {out_rms} vs noise {in_rms}"
+        );
+        let lag = best_lag(&noise[..noise.len() - 2_000], &wet, delay + NR_FRAME);
+        assert_eq!(lag, delay, "denoised lag {lag}");
+        let mut runtime = NrRuntime::new(rate);
+        runtime.set(0, true, 1.0);
+        for sample in &noise {
+            runtime.tick(0, *sample, *sample);
+        }
+        assert_eq!(runtime.misses(0), 0, "wet underrun");
+        let off = render(false, 1.0, &noise, rate);
+        assert!(
+            off.iter()
+                .zip(&noise)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        for rate in [44_100u32, 96_000] {
+            let delay = delay_samples(rate) as usize;
+            let frames = delay + 4_096;
+            let mut state = 99u32;
+            let input: Vec<f32> = (0..frames).map(|_| lcg(&mut state) * 0.08).collect();
+            let out = render(true, 1.0, &input, rate);
+            assert!(out.iter().all(|sample| sample.is_finite()));
+            assert!(out[..delay].iter().all(|sample| sample.abs() <= 1.0e-6));
+            let lag = best_lag(&input[..input.len() - 1_000], &out, delay + NR_FRAME);
+            assert_eq!(lag, delay, "rate {rate} lag {lag}");
+            let mut runtime = NrRuntime::new(rate);
+            runtime.set(0, true, 1.0);
+            for sample in &input {
+                runtime.tick(0, *sample, *sample);
+            }
+            assert_eq!(runtime.misses(0), 0, "rate {rate}");
+        }
+        let frames = 256usize;
+        let rate = 48_000u32;
+        let mut state = 7u32;
+        let input: Vec<f32> = (0..frames).map(|_| lcg(&mut state) * 0.2).collect();
+        let bank = StripParamBank::new();
+        let render_strip = |mixer: &mut StripMixer| {
+            let mut limit = LimitReader::bypassed();
+            let inputs = [Some(StripBlockInput {
+                left: input.as_slice(),
+                right: input.as_slice(),
+            })];
+            let mut left = vec![0.0; frames];
+            let mut right = vec![0.0; frames];
+            let meters = StripMeterBank::new();
+            let mut scopes = ScopeBank::with_capacity(4);
+            let mut eq = EqReader::flat();
+            let mut comp = CompReader::bypassed();
+            mixer.process(
+                &bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &inputs,
+                &mut left,
+                &mut right,
+                rate,
+            );
+            (left, right)
+        };
+        let mut plain = StripMixer::new(rate);
+        let mut named = StripMixer::new(rate);
+        named.set_nr(0, false, 1.0);
+        let (plain_l, plain_r) = render_strip(&mut plain);
+        let (named_l, named_r) = render_strip(&mut named);
+        let tol = 1.0e-6f32;
+        assert!(
+            plain_l
+                .iter()
+                .zip(&named_l)
+                .all(|(a, b)| (a - b).abs() <= tol)
+        );
+        assert!(
+            plain_r
+                .iter()
+                .zip(&named_r)
+                .all(|(a, b)| (a - b).abs() <= tol)
+        );
+        let mut nudged = named_l.clone();
+        nudged[10] += 1.0e-3;
+        assert!(
+            plain_l
+                .iter()
+                .zip(&nudged)
+                .any(|(a, b)| (a - b).abs() > tol)
+        );
+        let mut enabled = StripMixer::new(rate);
+        enabled.set_nr(0, true, 1.0);
+        let (on_l, _) = render_strip(&mut enabled);
+        assert!(plain_l.iter().zip(&on_l).any(|(a, b)| (a - b).abs() > tol));
+        let frames = NR_FRAME;
+        let input = vec![0.05f32; frames];
+        let bank = StripParamBank::new();
+        let mut mixer = StripMixer::new(rate);
+        mixer.set_nr(0, true, 1.0);
+        let mut pass = |armed: bool| {
+            let mut limit = LimitReader::bypassed();
+            let inputs = [Some(StripBlockInput {
+                left: input.as_slice(),
+                right: input.as_slice(),
+            })];
+            let mut left = vec![0.0; frames];
+            let mut right = vec![0.0; frames];
+            let meters = StripMeterBank::new();
+            let mut scopes = ScopeBank::with_capacity(4);
+            let mut eq = EqReader::flat();
+            let mut comp = CompReader::bypassed();
+            if armed {
+                crate::test_alloc::arm();
+            }
+            mixer.process(
+                &bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &inputs,
+                &mut left,
+                &mut right,
+                rate,
+            );
+            let count = if armed {
+                crate::test_alloc::disarm()
+            } else {
+                0
+            };
+            std::hint::black_box((&left, &right));
+            count
+        };
+        let _ = pass(false);
+        let _ = pass(false);
+        assert_eq!(pass(true), 0);
+        let mut runtime = NrRuntime::new(rate);
+        runtime.set(0, true, 1.0);
+        let mut state = 3u32;
+        let block: Vec<f32> = (0..frames).map(|_| lcg(&mut state) * 0.05).collect();
+        for sample in &block {
+            runtime.tick(0, *sample, *sample);
+        }
+        let reps = 200u32;
+        let start = std::time::Instant::now();
+        for _ in 0..reps {
+            for sample in &block {
+                runtime.tick(0, *sample, *sample);
+            }
+        }
+        let per = start.elapsed() / reps;
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let machine = std::env::var("OMAMIX_MACHINE").unwrap_or_else(|_| "unset".to_string());
+        eprintln!(
+            "MEASURED nr block: {per:?} for {frames} stereo frames, profile={profile}, OMAMIX_MACHINE={machine}"
+        );
+        std::hint::black_box(per);
     }
 }
