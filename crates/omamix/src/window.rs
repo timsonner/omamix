@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use omamix_core::graph::Scene;
-use omamix_core::loudness::LoudnessReader;
+use omamix_core::loudness::{LoudnessReader, LoudnessReading};
 use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
 
@@ -31,10 +31,12 @@ pub struct WindowHost {
     preset_names: Vec<String>,
     preset_note: String,
     loudness: LoudnessReader,
+    remote_reading: Option<LoudnessReading>,
     master_wave: Waveform,
     strip_waves: Vec<(u64, Waveform)>,
     shot_path: Option<String>,
     shot_frames: u32,
+    shot_started: Option<Instant>,
     shot_requested: bool,
     tone_seeded: bool,
 }
@@ -55,6 +57,8 @@ struct ScopePull {
     master_l: Vec<f32>,
     master_r: Vec<f32>,
     strips: Vec<(u64, Vec<f32>, Vec<f32>)>,
+    from_service: bool,
+    reading: LoudnessReading,
 }
 
 struct LevelSnap {
@@ -117,12 +121,14 @@ impl WindowHost {
             preset_names: Vec::new(),
             preset_note: String::new(),
             loudness: LoudnessReader::new(),
+            remote_reading: None,
             master_wave: Waveform::new(),
             strip_waves: Vec::new(),
             shot_path: std::env::var("OMAMIX_SCREENSHOT")
                 .ok()
                 .filter(|path| !path.is_empty()),
             shot_frames: 0,
+            shot_started: None,
             shot_requested: false,
             tone_seeded: false,
         }
@@ -242,12 +248,22 @@ impl WindowHost {
     fn sync_levels(&mut self, dt: f32) {
         let show_lufs = self.picker.scene().master.show_lufs;
         let show_scope = self.picker.scene().master.show_scope;
+        let strip_ids: Vec<u64> = self
+            .picker
+            .scene()
+            .strips
+            .iter()
+            .map(|strip| strip.id.0)
+            .collect();
+        self.audio.set_display(show_lufs, show_scope, strip_ids);
         let mut pull = ScopePull {
             take_master: show_lufs || show_scope,
             take_strips: show_scope,
             master_l: Vec::with_capacity(SCOPE_FRAMES),
             master_r: Vec::with_capacity(SCOPE_FRAMES),
             strips: Vec::new(),
+            from_service: false,
+            reading: LoudnessReading::silence(),
         };
         let levels = self.audio.levels(Some(&mut pull));
         if levels.catalog_ready {
@@ -298,6 +314,11 @@ impl WindowHost {
     }
 
     fn apply_pull(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
+        if pull.from_service {
+            self.apply_service(show_lufs, show_scope, pull);
+            return;
+        }
+        self.remote_reading = None;
         if !show_lufs && !show_scope {
             self.loudness.reset();
             self.master_wave.clear();
@@ -339,8 +360,47 @@ impl WindowHost {
         }
     }
 
+    fn apply_service(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
+        if show_lufs {
+            self.remote_reading = Some(pull.reading);
+        } else {
+            self.remote_reading = None;
+            self.loudness.reset();
+        }
+        if show_scope {
+            if !pull.master_l.is_empty() {
+                self.master_wave.replace(&pull.master_l, &pull.master_r);
+            }
+            for (id, left, right) in pull.strips {
+                if left.is_empty() {
+                    continue;
+                }
+                if let Some((_, wave)) = self.strip_waves.iter_mut().find(|(have, _)| *have == id) {
+                    wave.replace(&left, &right);
+                } else {
+                    let mut wave = Waveform::new();
+                    wave.replace(&left, &right);
+                    self.strip_waves.push((id, wave));
+                }
+            }
+            let ids: Vec<u64> = self
+                .picker
+                .scene()
+                .strips
+                .iter()
+                .map(|strip| strip.id.0)
+                .collect();
+            self.strip_waves.retain(|(id, _)| ids.contains(id));
+        } else {
+            self.master_wave.clear();
+            self.strip_waves.clear();
+        }
+    }
+
     fn seed_screenshot_tone(&mut self) {
-        if self.tone_seeded || std::env::var("OMAMIX_SCREENSHOT_TONE").ok().as_deref() != Some("1")
+        if self.attached
+            || self.tone_seeded
+            || std::env::var("OMAMIX_SCREENSHOT_TONE").ok().as_deref() != Some("1")
         {
             return;
         }
@@ -630,7 +690,20 @@ impl WindowHost {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
         }
-        if !self.shot_requested && self.shot_frames >= 24 {
+        let sine = std::env::var("OMAMIX_ATTACH_SINE").ok().as_deref() == Some("1");
+        if sine && self.shot_started.is_none() {
+            self.shot_started = Some(Instant::now());
+        }
+        let waited = self
+            .shot_started
+            .map(|start| start.elapsed() >= Duration::from_secs(8))
+            .unwrap_or(false);
+        let ready = if sine {
+            self.shot_frames >= 24 && (self.displays_live() || waited)
+        } else {
+            self.shot_frames >= 24
+        };
+        if !self.shot_requested && ready {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(0u8)));
             self.shot_requested = true;
@@ -646,6 +719,22 @@ impl WindowHost {
             let _ = write_ppm(&path, image.width(), image.height(), image.as_raw());
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn displays_live(&self) -> bool {
+        let reading = match &self.remote_reading {
+            Some(reading) => LoudnessReading {
+                momentary_lufs: reading.momentary_lufs,
+                short_term_lufs: reading.short_term_lufs,
+                peak_db: reading.peak_db,
+            },
+            None => self.loudness.reading(),
+        };
+        let strip_ready = self.strip_waves.iter().any(|(_, wave)| !wave.is_empty());
+        reading.short_term_lufs.is_finite()
+            && reading.momentary_lufs.is_finite()
+            && !self.master_wave.is_empty()
+            && strip_ready
     }
 }
 
@@ -733,10 +822,18 @@ impl Audio {
                 }
             }
             Audio::Remote(session) => {
-                if let Some(pull) = pull {
-                    let _ = (pull.take_master, pull.take_strips);
-                }
                 let snap = session.levels();
+                if let Some(pull) = pull {
+                    pull.from_service = true;
+                    pull.reading = LoudnessReading {
+                        momentary_lufs: snap.momentary_lufs,
+                        short_term_lufs: snap.short_term_lufs,
+                        peak_db: snap.sample_peak,
+                    };
+                    pull.master_l = snap.master_scope_l.clone();
+                    pull.master_r = snap.master_scope_r.clone();
+                    pull.strips = snap.strip_scopes.clone();
+                }
                 LevelSnap {
                     master_peak: snap.master_peak,
                     master_rms: snap.master_rms,
@@ -773,6 +870,16 @@ impl Audio {
                     catalog_ready: false,
                 }
             }
+        }
+    }
+
+    fn set_display(&self, lufs: bool, scope: bool, strips: Vec<u64>) {
+        if let Audio::Remote(session) = self {
+            session.set_display(omamix_pw::DisplayAsk {
+                lufs,
+                scope,
+                strips,
+            });
         }
     }
 
@@ -852,7 +959,14 @@ impl eframe::App for WindowHost {
             sidechains: &sidechains,
             show_lufs: self.picker.scene().master.show_lufs,
             show_scope: self.picker.scene().master.show_scope,
-            loudness: self.loudness.reading(),
+            loudness: match &self.remote_reading {
+                Some(reading) => LoudnessReading {
+                    momentary_lufs: reading.momentary_lufs,
+                    short_term_lufs: reading.short_term_lufs,
+                    peak_db: reading.peak_db,
+                },
+                None => self.loudness.reading(),
+            },
             scope: &self.master_wave,
         };
         let expand_strips = std::env::var("OMAMIX_EXPAND_STRIPS").ok().as_deref() == Some("1");
@@ -915,6 +1029,15 @@ impl eframe::App for WindowHost {
         if self.picker.set_duck_sidechain(&duck.sidechain, now) {
             changed = true;
         }
+        if self.picker.set_show_lufs(master_edit.inner.show_lufs, now) {
+            changed = true;
+        }
+        if self
+            .picker
+            .set_show_scope(master_edit.inner.show_scope, now)
+        {
+            changed = true;
+        }
         self.note_eq(
             None,
             &master_edit.inner.eq,
@@ -943,20 +1066,6 @@ impl eframe::App for WindowHost {
                         }
                         ui.separator();
                         ui.label(self.audio.detail());
-                    });
-                    let mut show_lufs = self.picker.scene().master.show_lufs;
-                    let mut show_scope = self.picker.scene().master.show_scope;
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut show_lufs, "LUFS").changed()
-                            && self.picker.set_show_lufs(show_lufs, now)
-                        {
-                            changed = true;
-                        }
-                        if ui.checkbox(&mut show_scope, "Scope").changed()
-                            && self.picker.set_show_scope(show_scope, now)
-                        {
-                            changed = true;
-                        }
                     });
                     if !self.retarget_note.is_empty() {
                         ui.label(&self.retarget_note);

@@ -128,14 +128,40 @@ pub fn default_scene_preset_path(name: &str) -> Result<PathBuf, SceneFileError> 
 }
 
 pub fn save_scene_preset(name: &str, scene: &Scene) -> Result<(), SceneFileError> {
-    let path = default_scene_preset_path(name)?;
+    save_scene_preset_at(
+        name,
+        scene,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub fn save_scene_preset_at(
+    name: &str,
+    scene: &Scene,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<(), SceneFileError> {
+    let path = scene_preset_path(name, xdg_config_home, home)?;
     let mut copy = scene.clone();
     copy.name = sanitize_preset_name(name)?;
     save_scene_file(&path, &copy)
 }
 
 pub fn load_scene_preset(name: &str) -> Result<Scene, SceneFileError> {
-    let path = default_scene_preset_path(name)?;
+    load_scene_preset_at(
+        name,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub fn load_scene_preset_at(
+    name: &str,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<Scene, SceneFileError> {
+    let path = scene_preset_path(name, xdg_config_home, home)?;
     load_scene_file(&path)
 }
 

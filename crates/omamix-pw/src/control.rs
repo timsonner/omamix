@@ -3,10 +3,16 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::display::{self, SCOPE_SNAPSHOT_POINTS};
+
+use omamix_core::scope::SCOPE_FRAMES;
+
+pub use crate::display::DisplayAsk;
 
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::MasterChain;
@@ -65,6 +71,28 @@ pub fn default_socket_path() -> Result<PathBuf, ControlError> {
     socket_path_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
 }
 
+pub fn bind_sine_demo(path: &Path) -> Result<(ControlServer, Scene), ControlError> {
+    let mut scene = Scene::empty("sine");
+    scene.master.show_lufs = true;
+    scene.master.show_scope = true;
+    scene.strips.push(omamix_core::Strip::new(
+        1,
+        "tone",
+        omamix_core::route::SourceKind::DefaultSource,
+    ));
+    let queue = crate::rt::CommandQueue::new();
+    let state = ControlState::new(scene.clone(), queue.sender());
+    state.attach_feed(Arc::new(display::SineFeed::new(48_000)));
+    let mut levels = Levels::silent();
+    levels.published = true;
+    levels.catalog_ready = true;
+    levels.sample_rate = 48_000;
+    levels.strip_slots.push((1, 0));
+    state.publish(scene.clone(), levels);
+    let server = ControlServer::bind(path, state)?;
+    Ok((server, scene))
+}
+
 pub struct Levels {
     pub catalog: Vec<ListedNode>,
     pub sinks: Vec<ListedSink>,
@@ -81,6 +109,12 @@ pub struct Levels {
     pub quantum: u32,
     pub strip_slots: Vec<(u64, u16)>,
     pub strip_muted: Vec<(u64, bool)>,
+    pub momentary_lufs: f32,
+    pub short_term_lufs: f32,
+    pub sample_peak: f32,
+    pub master_scope_l: Vec<f32>,
+    pub master_scope_r: Vec<f32>,
+    pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
 }
 
 impl Levels {
@@ -101,6 +135,12 @@ impl Levels {
             quantum: 0,
             strip_slots: Vec::new(),
             strip_muted: Vec::new(),
+            momentary_lufs: f32::NEG_INFINITY,
+            short_term_lufs: f32::NEG_INFINITY,
+            sample_peak: f32::NEG_INFINITY,
+            master_scope_l: Vec::new(),
+            master_scope_r: Vec::new(),
+            strip_scopes: Vec::new(),
         }
     }
 }
@@ -123,6 +163,12 @@ impl Clone for Levels {
             quantum: self.quantum,
             strip_slots: self.strip_slots.clone(),
             strip_muted: self.strip_muted.clone(),
+            momentary_lufs: self.momentary_lufs,
+            short_term_lufs: self.short_term_lufs,
+            sample_peak: self.sample_peak,
+            master_scope_l: self.master_scope_l.clone(),
+            master_scope_r: self.master_scope_r.clone(),
+            strip_scopes: self.strip_scopes.clone(),
         }
     }
 }
@@ -131,6 +177,7 @@ pub struct ControlState {
     scene: Mutex<Scene>,
     levels: Mutex<Levels>,
     commands: CommandSender,
+    displays: Arc<display::Displays>,
 }
 
 impl ControlState {
@@ -139,7 +186,51 @@ impl ControlState {
             scene: Mutex::new(scene),
             levels: Mutex::new(Levels::silent()),
             commands,
+            displays: display::Displays::new(),
         })
+    }
+
+    pub fn attach_feed(&self, feed: Arc<dyn display::ScopeFeed>) {
+        self.displays.attach_feed(feed);
+    }
+
+    pub fn set_display_ask(&self, client: u64, ask: DisplayAsk) {
+        self.displays.set_ask(client, ask);
+    }
+
+    pub fn end_client(&self, client: u64) {
+        self.displays.clear_ask(client);
+    }
+
+    pub fn levels_for_ask(&self, ask: &DisplayAsk) -> Levels {
+        let mut levels = self.levels();
+        if !ask.wants() {
+            return levels;
+        }
+        let snap = self.displays.snap();
+        if ask.lufs {
+            levels.momentary_lufs = snap.momentary;
+            levels.short_term_lufs = snap.short_term;
+            levels.sample_peak = snap.peak;
+        }
+        if ask.scope {
+            levels.master_scope_l = snap.master_l;
+            levels.master_scope_r = snap.master_r;
+            levels.strip_scopes = snap
+                .strips
+                .into_iter()
+                .filter(|(id, _, _)| ask.strips.contains(id))
+                .collect();
+        }
+        levels
+    }
+
+    fn consumer_running(&self) -> bool {
+        self.displays.consumer_running()
+    }
+
+    pub fn discard_if_idle(&self) {
+        self.displays.discard_if_idle();
     }
 
     pub fn scene(&self) -> Scene {
@@ -151,6 +242,7 @@ impl ControlState {
     }
 
     pub fn publish(&self, scene: Scene, levels: Levels) {
+        self.displays.set_slots(levels.strip_slots.clone());
         *lock(&self.scene) = scene;
         *lock(&self.levels) = levels;
     }
@@ -182,7 +274,7 @@ pub struct ControlServer {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
-    live: Arc<Mutex<Option<UnixStream>>>,
+    live: Arc<Mutex<Vec<(u64, UnixStream)>>>,
     lock_file: fs::File,
 }
 
@@ -196,7 +288,7 @@ impl ControlServer {
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let live = Arc::new(Mutex::new(None));
+        let live = Arc::new(Mutex::new(Vec::new()));
         let live_flag = Arc::clone(&live);
         let thread = match thread::Builder::new()
             .name("omamix-ctl".into())
@@ -221,7 +313,7 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(stream) = lock(&self.live).take() {
+        for (_, stream) in lock(&self.live).drain(..) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         if let Ok(stream) = UnixStream::connect(&self.path) {
@@ -278,6 +370,26 @@ impl ControlClient {
         decode_levels(body)
     }
 
+    pub fn levels_v2(&mut self, ask: &DisplayAsk) -> Result<Levels, ControlError> {
+        let mut strips = String::new();
+        for (index, id) in ask.strips.iter().enumerate() {
+            if index > 0 {
+                strips.push(',');
+            }
+            strips.push_str(&id.to_string());
+        }
+        let frame = format!(
+            "levels\nv=2\nlufs={}\nscope={}\nstrips={strips}",
+            flag(ask.lufs),
+            flag(ask.scope)
+        );
+        let reply = self.roundtrip(&frame)?;
+        let Some(body) = reply.strip_prefix("levels\n") else {
+            return Err(unexpected(&reply));
+        };
+        decode_levels(body)
+    }
+
     pub fn submit(&mut self, command: EngineCommand) -> Result<(), ControlError> {
         if matches!(command, EngineCommand::Shutdown) {
             return Err(ControlError::new(
@@ -301,8 +413,11 @@ pub struct ControlSession {
     client: Arc<Mutex<ControlClient>>,
     levels: Arc<Mutex<Levels>>,
     failure: Arc<Mutex<Option<String>>>,
+    ask: Arc<Mutex<DisplayAsk>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    server: Option<ControlServer>,
+    cleanup: Option<PathBuf>,
 }
 
 impl ControlSession {
@@ -310,22 +425,47 @@ impl ControlSession {
         let client = Arc::new(Mutex::new(client));
         let levels = Arc::new(Mutex::new(Levels::silent()));
         let failure = Arc::new(Mutex::new(None));
+        let ask = Arc::new(Mutex::new(DisplayAsk::off()));
         let stop = Arc::new(AtomicBool::new(false));
         let client_thread = Arc::clone(&client);
         let levels_thread = Arc::clone(&levels);
         let failure_thread = Arc::clone(&failure);
+        let ask_thread = Arc::clone(&ask);
         let stop_thread = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("omamix-attach".into())
-            .spawn(move || poll_levels(client_thread, levels_thread, failure_thread, stop_thread))
+            .spawn(move || {
+                poll_levels(
+                    client_thread,
+                    levels_thread,
+                    failure_thread,
+                    ask_thread,
+                    stop_thread,
+                )
+            })
             .ok();
         Self {
             client,
             levels,
             failure,
+            ask,
             stop,
             thread,
+            server: None,
+            cleanup: None,
         }
+    }
+
+    pub fn set_display(&self, ask: DisplayAsk) {
+        *lock(&self.ask) = ask;
+    }
+
+    pub fn keep_server(&mut self, server: ControlServer) {
+        self.server = Some(server);
+    }
+
+    pub fn cleanup_dir(&mut self, path: PathBuf) {
+        self.cleanup = Some(path);
     }
 
     pub fn submit(&self, command: EngineCommand) -> Result<(), ControlError> {
@@ -355,6 +495,10 @@ impl ControlSession {
 impl Drop for ControlSession {
     fn drop(&mut self) {
         self.disconnect();
+        self.server.take();
+        if let Some(path) = self.cleanup.take() {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -362,10 +506,22 @@ fn poll_levels(
     client: Arc<Mutex<ControlClient>>,
     levels: Arc<Mutex<Levels>>,
     failure: Arc<Mutex<Option<String>>>,
+    ask: Arc<Mutex<DisplayAsk>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let read = lock(&client).levels();
+        let wanted = lock(&ask).clone();
+        let read = if wanted.wants() {
+            let first = lock(&client).levels_v2(&wanted);
+            match first {
+                Err(err) if err.to_string().contains("unknown control request") => {
+                    lock(&client).levels()
+                }
+                other => other,
+            }
+        } else {
+            lock(&client).levels()
+        };
         match read {
             Ok(next) => *lock(&levels) = next,
             Err(err) => {
@@ -390,8 +546,10 @@ fn accept_loop(
     listener: UnixListener,
     state: Arc<ControlState>,
     stop: Arc<AtomicBool>,
-    live: Arc<Mutex<Option<UnixStream>>>,
+    live: Arc<Mutex<Vec<(u64, UnixStream)>>>,
 ) {
+    let mut workers = Vec::new();
+    let mut next_id = 1u64;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -405,12 +563,20 @@ fn accept_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                let id = next_id;
+                next_id = next_id.wrapping_add(1);
                 if let Ok(cloned) = stream.try_clone() {
-                    *lock(&live) = Some(cloned);
+                    lock(&live).push((id, cloned));
                 }
                 eprintln!("omamix: control client attached");
-                serve_client(stream, &state, &stop);
-                *lock(&live) = None;
+                let state_client = Arc::clone(&state);
+                let stop_client = Arc::clone(&stop);
+                let live_client = Arc::clone(&live);
+                workers.push(thread::spawn(move || {
+                    serve_client(stream, &state_client, &stop_client, id);
+                    lock(&live_client).retain(|(have, _)| *have != id);
+                }));
+                workers.retain(|worker| !worker.is_finished());
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -418,6 +584,9 @@ fn accept_loop(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
+    }
+    for worker in workers {
+        let _ = worker.join();
     }
 }
 
@@ -435,7 +604,8 @@ fn peer_uid_allowed(peer: Option<rustix::process::Uid>) -> bool {
     }
 }
 
-fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool) {
+fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool, client: u64) {
+    let _end = ClientEnd { state, client };
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -453,7 +623,7 @@ fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool)
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let reply = dispatch(&frame, state);
+        let reply = dispatch(&frame, state, client);
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -463,7 +633,18 @@ fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool)
     }
 }
 
-fn dispatch(frame: &str, state: &ControlState) -> String {
+struct ClientEnd<'a> {
+    state: &'a ControlState,
+    client: u64,
+}
+
+impl Drop for ClientEnd<'_> {
+    fn drop(&mut self) {
+        self.state.end_client(self.client);
+    }
+}
+
+fn dispatch(frame: &str, state: &ControlState, client: u64) -> String {
     if frame == "hello" {
         return match scene_to_toml(&state.scene()) {
             Ok(text) => format!("hello\n{text}"),
@@ -471,7 +652,18 @@ fn dispatch(frame: &str, state: &ControlState) -> String {
         };
     }
     if frame == "levels" {
+        state.set_display_ask(client, DisplayAsk::off());
         return format!("levels\n{}", encode_levels(&state.levels()));
+    }
+    if let Some(body) = frame.strip_prefix("levels\n") {
+        return match parse_display_ask(body) {
+            Ok(ask) => {
+                state.set_display_ask(client, ask.clone());
+                let levels = state.levels_for_ask(&ask);
+                format!("levels\n{}", encode_levels_for(&levels, &ask))
+            }
+            Err(err) => format!("err\n{err}"),
+        };
     }
     if let Some(body) = frame.strip_prefix("command\n") {
         return match decode_command(body) {
@@ -995,6 +1187,90 @@ fn encode_levels(levels: &Levels) -> String {
     lines.join("\n")
 }
 
+fn encode_levels_for(levels: &Levels, ask: &DisplayAsk) -> String {
+    let mut body = encode_levels(levels);
+    if ask.lufs {
+        body.push('\n');
+        body.push_str(&format!("momentary={}", hex_f32(levels.momentary_lufs)));
+        body.push('\n');
+        body.push_str(&format!("short={}", hex_f32(levels.short_term_lufs)));
+        body.push('\n');
+        body.push_str(&format!("sample_peak={}", hex_f32(levels.sample_peak)));
+    }
+    if ask.scope {
+        body.push('\n');
+        body.push_str(&encode_scope(
+            "master",
+            &levels.master_scope_l,
+            &levels.master_scope_r,
+        ));
+        for (id, left, right) in levels
+            .strip_scopes
+            .iter()
+            .take(omamix_core::params::STRIP_SLOT_COUNT)
+        {
+            body.push('\n');
+            body.push_str(&encode_scope(&id.to_string(), left, right));
+        }
+    }
+    body
+}
+
+fn encode_scope(label: &str, left: &[f32], right: &[f32]) -> String {
+    let count = left.len().min(right.len()).min(SCOPE_SNAPSHOT_POINTS);
+    let mut line = format!("scope\t{label}\t{count}");
+    for index in 0..count {
+        line.push('\t');
+        line.push_str(&hex_f32(left[index]));
+        line.push('\t');
+        line.push_str(&hex_f32(right[index]));
+    }
+    line
+}
+
+fn parse_display_ask(body: &str) -> Result<DisplayAsk, ControlError> {
+    let mut version = None;
+    let mut lufs = false;
+    let mut scope = false;
+    let mut strips = Vec::new();
+    for line in body.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("v=") {
+            version = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("lufs=") {
+            lufs = parse_flag(rest)?;
+        } else if let Some(rest) = line.strip_prefix("scope=") {
+            scope = parse_flag(rest)?;
+        } else if let Some(rest) = line.strip_prefix("strips=") {
+            strips = parse_strip_ids(rest)?;
+        } else {
+            return Err(ControlError::new(format!("bad levels line {line}")));
+        }
+    }
+    if version.as_deref() != Some("2") {
+        return Err(ControlError::new("unknown levels version"));
+    }
+    Ok(DisplayAsk {
+        lufs,
+        scope,
+        strips: display::cap_strip_ids(strips),
+    })
+}
+
+fn parse_strip_ids(text: &str) -> Result<Vec<u64>, ControlError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for part in text.split(',') {
+        ids.push(parse_u64(part.trim())?);
+    }
+    Ok(ids)
+}
+
 fn one_line(value: &str) -> String {
     value.replace(['\n', '\r', '\t'], " ")
 }
@@ -1061,11 +1337,47 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
                 node_name: name.to_string(),
                 description: description.to_string(),
             });
+        } else if let Some(rest) = line.strip_prefix("momentary=") {
+            levels.momentary_lufs = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("short=") {
+            levels.short_term_lufs = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("sample_peak=") {
+            levels.sample_peak = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("scope\t") {
+            decode_scope_line(rest, &mut levels)?;
         } else {
             return Err(ControlError::new(format!("bad levels line {line}")));
         }
     }
     Ok(levels)
+}
+
+fn decode_scope_line(rest: &str, levels: &mut Levels) -> Result<(), ControlError> {
+    let mut parts = rest.split('\t');
+    let label = parts.next().unwrap_or("");
+    let count = parse_usize(parts.next().unwrap_or(""))?;
+    if count > SCOPE_SNAPSHOT_POINTS {
+        return Err(ControlError::new("scope snapshot is too large"));
+    }
+    let mut left = Vec::with_capacity(count);
+    let mut right = Vec::with_capacity(count);
+    for _ in 0..count {
+        left.push(parse_f32(parts.next().unwrap_or(""))?);
+        right.push(parse_f32(parts.next().unwrap_or(""))?);
+    }
+    if label == "master" {
+        levels.master_scope_l = left;
+        levels.master_scope_r = right;
+    } else {
+        let id = parse_u64(label)?;
+        levels.strip_scopes.push((id, left, right));
+    }
+    Ok(())
+}
+
+fn parse_usize(text: &str) -> Result<usize, ControlError> {
+    text.parse()
+        .map_err(|_| ControlError::new(format!("bad number {text}")))
 }
 
 fn parse_u32(text: &str) -> Result<u32, ControlError> {
@@ -1114,6 +1426,7 @@ pub fn exercise_control_protocol() {
     exercise_socket_mode(&dir);
     exercise_one_listener(&dir);
     exercise_shutdown_bound(&dir);
+    exercise_displays(&dir);
     drop(guard);
 }
 
@@ -1299,6 +1612,232 @@ fn exercise_levels(
     ));
     session.disconnect();
     assert!(queue.try_recv().is_none());
+}
+
+struct BurstFeed {
+    pops: AtomicU64,
+    discards: AtomicU64,
+}
+
+impl BurstFeed {
+    fn new() -> Self {
+        Self {
+            pops: AtomicU64::new(0),
+            discards: AtomicU64::new(0),
+        }
+    }
+
+    fn pops(&self) -> u64 {
+        self.pops.load(Ordering::Relaxed)
+    }
+
+    fn discards(&self) -> u64 {
+        self.discards.load(Ordering::Relaxed)
+    }
+
+    fn fill(left: &mut [f32], right: &mut [f32]) -> usize {
+        let count = left.len().min(right.len());
+        for index in 0..count {
+            left[index] = 0.1;
+            right[index] = -0.1;
+        }
+        count
+    }
+}
+
+impl display::ScopeFeed for BurstFeed {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn pop_master(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.pops.fetch_add(1, Ordering::Relaxed);
+        Self::fill(left, right)
+    }
+
+    fn pop_strip(&self, _slot: u16, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.pops.fetch_add(1, Ordering::Relaxed);
+        Self::fill(left, right)
+    }
+
+    fn discard_master(&self) {
+        self.discards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn discard_strips(&self) {
+        self.discards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn discard_strip(&self, _slot: u16) {
+        self.discards.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn legacy_levels_body(body: &str) -> bool {
+    for line in body.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let ok = line.starts_with("published=")
+            || line.starts_with("ready=")
+            || line.starts_with("failure=")
+            || line.starts_with("master_peak=")
+            || line.starts_with("master_rms=")
+            || line.starts_with("master_gr=")
+            || line.starts_with("rate=")
+            || line.starts_with("quantum=")
+            || line.starts_with("default=")
+            || line.starts_with("strip\t")
+            || line.starts_with("gr\t")
+            || line.starts_with("slot\t")
+            || line.starts_with("muted\t")
+            || line.starts_with("node\t")
+            || line.starts_with("sink\t");
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn exercise_displays(dir: &Path) {
+    let path = dir.join("disp.sock");
+    let state = ControlState::new(
+        Scene::empty("disp"),
+        crate::rt::CommandQueue::new().sender(),
+    );
+    let feed = Arc::new(BurstFeed::new());
+    state.attach_feed(Arc::clone(&feed) as Arc<dyn display::ScopeFeed>);
+    let mut levels = sample_levels(-20.0);
+    levels.momentary_lufs = -12.0;
+    levels.short_term_lufs = -14.0;
+    levels.sample_peak = -6.0;
+    levels.master_scope_l = vec![0.5; SCOPE_FRAMES];
+    levels.strip_slots = (0..omamix_core::params::STRIP_SLOT_COUNT)
+        .map(|index| ((index as u64) + 1, index as u16))
+        .collect();
+    state.publish(Scene::empty("disp"), levels);
+    assert!(!state.consumer_running());
+    state.discard_if_idle();
+    assert!(feed.discards() >= 2, "idle discard {}", feed.discards());
+    assert_eq!(feed.pops(), 0);
+    let plain = encode_levels(&state.levels());
+    assert!(legacy_levels_body(&plain), "{plain}");
+    assert!(!plain.contains("momentary"));
+    assert!(!plain.contains("sample_peak"));
+    assert!(!plain.contains("scope\t"));
+    let decoded = decode_levels(&plain).unwrap();
+    assert!(decoded.momentary_lufs.is_infinite());
+    assert!(decoded.short_term_lufs.is_infinite());
+    assert!(decoded.sample_peak.is_infinite());
+    assert!(decoded.master_scope_l.is_empty());
+    assert!(decoded.strip_scopes.is_empty());
+    let wide = wide_snapshot();
+    let encoded = encode_levels_for(
+        &wide,
+        &DisplayAsk {
+            lufs: true,
+            scope: true,
+            strips: (1..=80).collect(),
+        },
+    );
+    assert!(encoded.len() < MAX_FRAME, "frame {}", encoded.len());
+    assert!(!legacy_levels_body(&encoded));
+    let wide_decoded = decode_levels(&encoded).unwrap();
+    assert_eq!(wide_decoded.master_scope_l.len(), SCOPE_SNAPSHOT_POINTS);
+    assert_eq!(wide_decoded.master_scope_r.len(), SCOPE_SNAPSHOT_POINTS);
+    assert!(wide_decoded.strip_scopes.len() <= omamix_core::params::STRIP_SLOT_COUNT);
+    assert!(
+        wide_decoded
+            .strip_scopes
+            .iter()
+            .all(|(_, left, right)| left.len() <= SCOPE_SNAPSHOT_POINTS
+                && right.len() <= SCOPE_SNAPSHOT_POINTS)
+    );
+    const _: () = assert!(SCOPE_SNAPSHOT_POINTS <= SCOPE_FRAMES);
+    let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
+    let mut old = ControlClient::connect(&path).unwrap();
+    let raw = old.roundtrip("levels").unwrap();
+    let body = raw.strip_prefix("levels\n").unwrap();
+    assert!(legacy_levels_body(body), "{body}");
+    assert!(!state.consumer_running());
+    assert_eq!(feed.pops(), 0);
+    let ask = DisplayAsk {
+        lufs: true,
+        scope: true,
+        strips: (1..=80).collect(),
+    };
+    let mut client = ControlClient::connect(&path).unwrap();
+    let mut saw = false;
+    let mut got_len = 0;
+    for _ in 0..40 {
+        let got = client.levels_v2(&ask).unwrap();
+        got_len = got.master_scope_l.len();
+        if got_len == SCOPE_SNAPSHOT_POINTS {
+            assert_eq!(got.master_scope_r.len(), SCOPE_SNAPSHOT_POINTS);
+            assert!(!got.strip_scopes.is_empty());
+            assert!(got.strip_scopes.len() <= omamix_core::params::STRIP_SLOT_COUNT);
+            assert!(got.strip_scopes.iter().all(|(_, left, right)| {
+                left.len() <= SCOPE_SNAPSHOT_POINTS && right.len() <= SCOPE_SNAPSHOT_POINTS
+            }));
+            saw = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw, "snapshot len {got_len}");
+    assert!(state.consumer_running());
+    assert!(feed.pops() > 0);
+    let raw_old = old.roundtrip("levels").unwrap();
+    let old_body = raw_old.strip_prefix("levels\n").unwrap();
+    assert!(legacy_levels_body(old_body), "{old_body}");
+    assert!(!old_body.contains("momentary"));
+    assert!(state.consumer_running());
+    let mut second = ControlClient::connect(&path).unwrap();
+    second.levels_v2(&ask).unwrap();
+    client.levels_v2(&ask).unwrap();
+    assert!(state.consumer_running());
+    client.levels_v2(&DisplayAsk::off()).unwrap();
+    assert!(
+        state.consumer_running(),
+        "one subscriber should keep the thread"
+    );
+    drop(second);
+    let mut stopped = false;
+    for _ in 0..40 {
+        if !state.consumer_running() {
+            stopped = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        stopped,
+        "the thread stayed up after the last subscriber left"
+    );
+    let pops = feed.pops();
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(feed.pops(), pops);
+    drop(client);
+    drop(old);
+    drop(server);
+}
+
+fn wide_snapshot() -> Levels {
+    let mut levels = sample_levels(-20.0);
+    levels.momentary_lufs = -20.0;
+    levels.short_term_lufs = -20.0;
+    levels.sample_peak = -20.0;
+    levels.master_scope_l = vec![0.1; SCOPE_FRAMES];
+    levels.master_scope_r = vec![0.1; SCOPE_FRAMES];
+    for index in 0..omamix_core::params::STRIP_SLOT_COUNT {
+        levels.strip_scopes.push((
+            (index as u64) + 1,
+            vec![0.1; SCOPE_FRAMES],
+            vec![-0.1; SCOPE_FRAMES],
+        ));
+    }
+    levels
 }
 
 fn sample_levels(before: f32) -> Levels {

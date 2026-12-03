@@ -56,7 +56,7 @@ pub use graph::{MasterBus, Scene, Strip, StripId, capture_sidechain_role};
 pub use route::{PlaybackStream, RouteKey, SourceKind};
 pub use scene_file::{
     SceneFileError, default_scene_path, default_scene_preset_path, list_scene_presets,
-    load_scene_file, load_scene_preset, omamix_config_dir, sanitize_preset_name, save_scene_file,
-    save_scene_preset, scene_config_path, scene_from_toml, scene_preset_path, scene_to_toml,
-    scenes_config_dir,
+    load_scene_file, load_scene_preset, load_scene_preset_at, omamix_config_dir,
+    sanitize_preset_name, save_scene_file, save_scene_preset, save_scene_preset_at,
+    scene_config_path, scene_from_toml, scene_preset_path, scene_to_toml, scenes_config_dir,
 };

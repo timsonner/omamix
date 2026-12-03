@@ -53,6 +53,15 @@ impl Waveform {
         self.right.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    pub fn replace(&mut self, left: &[f32], right: &[f32]) {
+        self.clear();
+        self.push(left, right);
+    }
+
     pub fn push(&mut self, left: &[f32], right: &[f32]) {
         let count = left.len().min(right.len());
         if count == 0 {
@@ -179,6 +188,8 @@ pub struct MasterEdit {
     pub comp: CompEdit,
     pub chain: ChainEdit,
     pub duck: DuckEdit,
+    pub show_lufs: bool,
+    pub show_scope: bool,
 }
 
 pub struct MasterView<'a> {
@@ -399,13 +410,19 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             move_down: None,
         },
         duck: duck_edit(view.ducking),
+        show_lufs: view.show_lufs,
+        show_scope: view.show_scope,
     };
     ui.group(|ui| {
         let width = ui.available_width();
         ui.set_width(width);
         ui.vertical(|ui| {
             ui.set_width(width);
-            ui.strong("Master");
+            ui.horizontal(|ui| {
+                ui.strong("Master");
+                ui.checkbox(&mut edit.show_lufs, "LUFS");
+                ui.checkbox(&mut edit.show_scope, "Scope");
+            });
             duck_controls(ui, &mut edit.duck, view.sidechains);
             let was_monitor = edit.monitor_mix;
             ui.checkbox(&mut edit.monitor_mix, "Monitor mix");
@@ -434,7 +451,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             if view.show_scope {
                 ui.label("scope");
                 let width = ui.available_width();
-                scope_plot(ui, view.scope, width, 72.0);
+                scope_plot(ui, view.scope, width, 48.0);
             }
             egui::CollapsingHeader::new("EQ")
                 .id_salt("master-eq")
@@ -743,15 +760,17 @@ fn chain_rows(ui: &mut egui::Ui, chain: &MasterChain, edit: &mut ChainEdit) {
 }
 
 fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) {
-    ui.label(format!(
-        "M {} LUFS",
-        loudness::format_lufs(reading.momentary_lufs)
-    ));
-    ui.label(format!(
-        "S {} LUFS",
-        loudness::format_lufs(reading.short_term_lufs)
-    ));
-    ui.label(format!("peak {}", format_db(reading.peak_db)));
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "M {} LUFS",
+            loudness::format_lufs(reading.momentary_lufs)
+        ));
+        ui.label(format!(
+            "S {} LUFS",
+            loudness::format_lufs(reading.short_term_lufs)
+        ));
+        ui.label(format!("peak {}", format_db(reading.peak_db)));
+    });
 }
 
 fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) {

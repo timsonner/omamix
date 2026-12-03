@@ -66,6 +66,7 @@ use pw::spa::pod::Pod;
 use crate::EngineError;
 use crate::contract;
 use crate::control::{ControlState, Levels};
+use crate::display::ScopeFeed;
 use crate::filter::{MixFilter, ProcessShared};
 use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP, TapSlots};
 
@@ -228,6 +229,36 @@ impl WindowView {
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+struct ServiceFeed {
+    audio: Arc<ProcessShared>,
+}
+
+impl ScopeFeed for ServiceFeed {
+    fn sample_rate(&self) -> u32 {
+        self.audio.observed_rate.load(Ordering::Relaxed)
+    }
+
+    fn pop_master(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.audio.pop_master_scope(left, right)
+    }
+
+    fn pop_strip(&self, slot: u16, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.audio.pop_strip_scope(slot as usize, left, right)
+    }
+
+    fn discard_master(&self) {
+        self.audio.discard_master_scope();
+    }
+
+    fn discard_strips(&self) {
+        self.audio.discard_strip_scopes();
+    }
+
+    fn discard_strip(&self, slot: u16) {
+        self.audio.discard_strip_scope(slot as usize);
+    }
 }
 
 pub struct WindowEngine {
@@ -1544,8 +1575,15 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 quantum,
                 strip_slots: strip_slots.clone(),
                 strip_muted: strip_muted.clone(),
+                momentary_lufs: f32::NEG_INFINITY,
+                short_term_lufs: f32::NEG_INFINITY,
+                sample_peak: f32::NEG_INFINITY,
+                master_scope_l: Vec::new(),
+                master_scope_r: Vec::new(),
+                strip_scopes: Vec::new(),
             },
         );
+        control.discard_if_idle();
     }
     let Some(view) = &shared.view else {
         return;
@@ -3555,6 +3593,11 @@ fn ensure_published(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilte
     let master = shared.inner.borrow().scene.master.clone();
     if let Some(view) = &shared.view {
         view.set_audio(engine.shared());
+    }
+    if let Some(control) = &shared.control {
+        control.attach_feed(Arc::new(ServiceFeed {
+            audio: engine.shared(),
+        }));
     }
     apply_saved_master(&mut engine, &master);
     let _ = engine.events_version();
