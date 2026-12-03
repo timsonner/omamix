@@ -200,6 +200,7 @@ pub struct MasterEdit {
     pub duck: DuckEdit,
     pub show_lufs: bool,
     pub show_scope: bool,
+    pub reset_integrated: bool,
 }
 
 pub struct MasterView<'a> {
@@ -430,6 +431,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         duck: duck_edit(view.ducking),
         show_lufs: view.show_lufs,
         show_scope: view.show_scope,
+        reset_integrated: false,
     };
     ui.group(|ui| {
         let width = ui.available_width();
@@ -463,8 +465,8 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 format_db(view.meters.peak.peak_db()),
                 format_db(view.meters.rms_db)
             ));
-            if view.show_lufs {
-                lufs_readout(ui, view.loudness);
+            if view.show_lufs && lufs_readout(ui, view.loudness) {
+                edit.reset_integrated = true;
             }
             if view.show_scope {
                 ui.label("scope");
@@ -815,7 +817,12 @@ fn chain_rows(ui: &mut egui::Ui, chain: &MasterChain, edit: &mut ChainEdit) {
     }
 }
 
-fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) {
+fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) -> bool {
+    let integrated = match reading.integrated_lufs {
+        Some(value) => loudness::format_lufs(value),
+        None => loudness::format_lufs(f32::NEG_INFINITY),
+    };
+    let mut reset = false;
     ui.horizontal(|ui| {
         ui.label(format!(
             "M {} LUFS",
@@ -825,8 +832,15 @@ fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) {
             "S {} LUFS",
             loudness::format_lufs(reading.short_term_lufs)
         ));
-        ui.label(format!("peak {}", format_db(reading.peak_db)));
+        ui.label(format!("I {integrated} LUFS"));
     });
+    ui.horizontal(|ui| {
+        ui.label(format!("peak {}", format_db(reading.peak_db)));
+        if ui.small_button("Reset I").clicked() {
+            reset = true;
+        }
+    });
+    reset
 }
 
 fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) {

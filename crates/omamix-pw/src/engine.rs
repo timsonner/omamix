@@ -1604,6 +1604,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 momentary_lufs: f32::NEG_INFINITY,
                 short_term_lufs: f32::NEG_INFINITY,
                 sample_peak: f32::NEG_INFINITY,
+                integrated_lufs: None,
                 master_scope_l: Vec::new(),
                 master_scope_r: Vec::new(),
                 strip_scopes: Vec::new(),

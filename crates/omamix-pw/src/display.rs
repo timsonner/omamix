@@ -52,6 +52,7 @@ impl Clone for DisplayAsk {
 pub struct DisplaySnap {
     pub momentary: f32,
     pub short_term: f32,
+    pub integrated: Option<f32>,
     pub peak: f32,
     pub master_l: Vec<f32>,
     pub master_r: Vec<f32>,
@@ -64,6 +65,7 @@ impl DisplaySnap {
         Self {
             momentary: reading.momentary_lufs,
             short_term: reading.short_term_lufs,
+            integrated: reading.integrated_lufs,
             peak: reading.peak_db,
             master_l: Vec::new(),
             master_r: Vec::new(),
@@ -77,6 +79,7 @@ impl Clone for DisplaySnap {
         Self {
             momentary: self.momentary,
             short_term: self.short_term,
+            integrated: self.integrated,
             peak: self.peak,
             master_l: self.master_l.clone(),
             master_r: self.master_r.clone(),
@@ -91,6 +94,7 @@ pub struct Displays {
     slots: Mutex<Vec<(u64, u16)>>,
     snap: Mutex<DisplaySnap>,
     stop: AtomicBool,
+    reset_integrated: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -102,6 +106,7 @@ impl Displays {
             slots: Mutex::new(Vec::new()),
             snap: Mutex::new(DisplaySnap::silence()),
             stop: AtomicBool::new(false),
+            reset_integrated: AtomicBool::new(false),
             thread: Mutex::new(None),
         })
     }
@@ -138,6 +143,10 @@ impl Displays {
         lock(&self.thread)
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
+    }
+
+    pub fn request_integrated_reset(&self) {
+        self.reset_integrated.store(true, Ordering::Relaxed);
     }
 
     pub fn discard_if_idle(&self) {
@@ -183,6 +192,9 @@ fn run(displays: Arc<Displays>) {
     let mut master_r = Vec::new();
     let mut strips: Vec<(u64, Vec<f32>, Vec<f32>)> = Vec::new();
     while !displays.stop.load(Ordering::Relaxed) {
+        if displays.reset_integrated.swap(false, Ordering::Relaxed) {
+            reader.reset_integrated();
+        }
         let asks: Vec<DisplayAsk> = lock(&displays.asks).values().cloned().collect();
         let want_lufs = asks.iter().any(|ask| ask.lufs);
         let want_scope = asks.iter().any(|ask| ask.scope);
@@ -258,6 +270,7 @@ fn run(displays: Arc<Displays>) {
         *lock(&displays.snap) = DisplaySnap {
             momentary: reading.momentary_lufs,
             short_term: reading.short_term_lufs,
+            integrated: reading.integrated_lufs,
             peak: reading.peak_db,
             master_l: if want_scope {
                 master_l.clone()
@@ -370,4 +383,114 @@ pub fn cap_strip_ids(ids: Vec<u64>) -> Vec<u64> {
     let mut out = ids;
     out.truncate(STRIP_SLOT_COUNT);
     out
+}
+
+#[cfg(test)]
+mod integrated_off_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct ToneFeed {
+        rate: u32,
+        cursor: AtomicU64,
+        limit: u64,
+    }
+
+    impl ToneFeed {
+        fn new(rate: u32, seconds: f32) -> Self {
+            Self {
+                rate,
+                cursor: AtomicU64::new(0),
+                limit: (rate as f32 * seconds).round() as u64,
+            }
+        }
+    }
+
+    impl ScopeFeed for ToneFeed {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+
+        fn pop_master(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+            let start = self.cursor.load(Ordering::Relaxed);
+            if start >= self.limit {
+                return 0;
+            }
+            let count = left
+                .len()
+                .min(right.len())
+                .min((self.limit - start) as usize);
+            let step = 1000.0 / self.rate.max(1) as f32;
+            for index in 0..count {
+                let phase = (start as f32 + index as f32) * step;
+                let sample = (phase * std::f32::consts::TAU).sin() * 0.1;
+                left[index] = sample;
+                right[index] = sample;
+            }
+            self.cursor.store(start + count as u64, Ordering::Relaxed);
+            count
+        }
+
+        fn pop_strip(&self, _slot: u16, _left: &mut [f32], _right: &mut [f32]) -> usize {
+            0
+        }
+
+        fn discard_master(&self) {}
+
+        fn discard_strips(&self) {}
+
+        fn discard_strip(&self, _slot: u16) {}
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+        for _ in 0..80 {
+            if ready() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn lufs_off_does_not_integrate_and_reset_clears_i() {
+        let off = Displays::new();
+        off.attach_feed(Arc::new(ToneFeed::new(48_000, 0.5)));
+        off.set_ask(
+            1,
+            DisplayAsk {
+                lufs: false,
+                scope: true,
+                strips: Vec::new(),
+            },
+        );
+        assert!(wait_until(|| !off.snap().master_l.is_empty()));
+        let snap = off.snap();
+        assert!(snap.integrated.is_none());
+        assert!(snap.momentary.is_infinite());
+        off.clear_ask(1);
+
+        let on = Displays::new();
+        on.attach_feed(Arc::new(ToneFeed::new(48_000, 0.5)));
+        on.set_ask(
+            1,
+            DisplayAsk {
+                lufs: true,
+                scope: false,
+                strips: Vec::new(),
+            },
+        );
+        assert!(wait_until(|| on.snap().integrated.is_some()));
+        let snap = on.snap();
+        let value = snap.integrated.expect("integrated");
+        assert!((value - (-20.0)).abs() < 1.0, "service reader {value}");
+        assert!(snap.momentary.is_finite());
+        on.request_integrated_reset();
+        assert!(wait_until(|| {
+            let snap = on.snap();
+            snap.integrated.is_none() && snap.momentary.is_finite()
+        }));
+        on.clear_ask(1);
+        assert!(!on.consumer_running());
+    }
 }

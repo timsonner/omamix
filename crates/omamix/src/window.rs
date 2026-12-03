@@ -755,6 +755,7 @@ impl WindowHost {
             Some(reading) => LoudnessReading {
                 momentary_lufs: reading.momentary_lufs,
                 short_term_lufs: reading.short_term_lufs,
+                integrated_lufs: reading.integrated_lufs,
                 peak_db: reading.peak_db,
             },
             None => self.loudness.reading(),
@@ -859,6 +860,7 @@ impl Audio {
                     pull.reading = LoudnessReading {
                         momentary_lufs: snap.momentary_lufs,
                         short_term_lufs: snap.short_term_lufs,
+                        integrated_lufs: snap.integrated_lufs,
                         peak_db: snap.sample_peak,
                     };
                     pull.master_l = snap.master_scope_l.clone();
@@ -905,6 +907,12 @@ impl Audio {
                     catalog_ready: false,
                 }
             }
+        }
+    }
+
+    fn reset_integrated(&self) {
+        if let Audio::Remote(session) = self {
+            let _ = session.reset_integrated();
         }
     }
 
@@ -1002,6 +1010,7 @@ impl eframe::App for WindowHost {
                 Some(reading) => LoudnessReading {
                     momentary_lufs: reading.momentary_lufs,
                     short_term_lufs: reading.short_term_lufs,
+                    integrated_lufs: reading.integrated_lufs,
                     peak_db: reading.peak_db,
                 },
                 None => self.loudness.reading(),
@@ -1070,6 +1079,10 @@ impl eframe::App for WindowHost {
         }
         if self.picker.set_show_lufs(master_edit.inner.show_lufs, now) {
             changed = true;
+        }
+        if master_edit.inner.reset_integrated {
+            self.loudness.reset_integrated();
+            self.audio.reset_integrated();
         }
         if self
             .picker
