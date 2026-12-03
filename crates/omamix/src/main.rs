@@ -672,6 +672,7 @@ mod cli_tests {
     fn a_headless_start_without_strips_loads_the_scene_file() {
         let dir = std::env::temp_dir().join(format!("omamix-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scene.toml");
         let mut stored = Scene::empty("stored");
         stored.strips.push(omamix_core::Strip::new(

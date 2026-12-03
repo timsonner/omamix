@@ -924,8 +924,16 @@ impl MixFilter {
         self.comp.gain_reduction_db(slot)
     }
 
-    pub(crate) fn master_reduction(&self) -> f32 {
+    pub(crate) fn master_comp_reduction(&self) -> f32 {
         self.comp.master_gain_reduction_db()
+    }
+
+    pub(crate) fn master_limit_reduction(&self) -> f32 {
+        self.limit.master_gain_reduction_db()
+    }
+
+    pub(crate) fn callback_over(&self) -> u64 {
+        self.shared.callback_summary().4
     }
 
     pub(crate) fn graph_quantum(&self) -> u32 {
@@ -2354,6 +2362,19 @@ mod tests {
         assert!(!stored_comp.enabled());
         assert_eq!(stored_comp.makeup_db(), 0.0);
         assert_eq!(comp.gain_reduction_db(3), 0.0);
+    }
+
+    #[test]
+    fn master_limit_reduction_reads_the_limiter_writer() {
+        let filter = MixFilter::without_filter();
+        assert_eq!(
+            filter.master_limit_reduction(),
+            filter.limit.master_gain_reduction_db()
+        );
+        assert_eq!(
+            filter.master_comp_reduction(),
+            filter.comp.master_gain_reduction_db()
+        );
     }
 
     #[test]

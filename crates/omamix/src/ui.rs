@@ -17,6 +17,10 @@ use omamix_core::eq::{
 };
 use omamix_core::fader::{self, FADER_MAX_DB, FADER_MIN_DB};
 use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB, capture_sidechain_role};
+use omamix_core::limit::{
+    LIMIT_CEILING_DEFAULT_DB, LIMIT_CEILING_MAX_DB, LIMIT_CEILING_MIN_DB,
+    LIMIT_LOOKAHEAD_DEFAULT_MS, LIMIT_LOOKAHEAD_MAX_MS, LIMIT_LOOKAHEAD_MIN_MS,
+};
 use omamix_core::loudness::{self, LoudnessReading};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
 use omamix_core::route::{ListedSink, SourceKind};
@@ -140,6 +144,11 @@ pub struct CompEdit {
     pub makeup_db: f32,
 }
 
+pub struct LimitEdit {
+    pub ceiling_db: f32,
+    pub lookahead_ms: f32,
+}
+
 pub struct ChainEdit {
     pub bypass: Vec<bool>,
     pub move_up: Option<usize>,
@@ -186,6 +195,7 @@ pub struct MasterEdit {
     pub monitor_sink: String,
     pub eq: EqEdit,
     pub comp: CompEdit,
+    pub limit: LimitEdit,
     pub chain: ChainEdit,
     pub duck: DuckEdit,
     pub show_lufs: bool,
@@ -199,7 +209,11 @@ pub struct MasterView<'a> {
     pub eq: EqSettings,
     pub comp: CompSettings,
     pub chain: &'a MasterChain,
-    pub reduction_db: f32,
+    pub comp_reduction_db: f32,
+    pub limit_reduction_db: f32,
+    pub limit_ceiling_db: f32,
+    pub limit_lookahead_ms: f32,
+    pub xruns: u64,
     pub latency_ms: f32,
     pub sample_rate: u32,
     pub monitor_mix: bool,
@@ -402,6 +416,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         monitor_sink: view.monitor_sink.to_string(),
         eq: eq_edit(view.eq_enabled, view.eq),
         comp: comp_edit(view.comp),
+        limit: limit_edit(view.limit_ceiling_db, view.limit_lookahead_ms),
         chain: ChainEdit {
             bypass: view
                 .chain
@@ -472,7 +487,13 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             chain_rows(ui, view.chain, &mut edit.chain);
             ui.label(format!("latency {:.1} ms", view.latency_ms));
             comp_controls(ui, u64::MAX - 1, &mut edit.comp);
-            ui.label(format!("gain reduction {}", format_db(view.reduction_db)));
+            ui.label(format!(
+                "gain reduction {} / {}",
+                format_db(view.comp_reduction_db),
+                format_db(view.limit_reduction_db)
+            ));
+            limit_controls(ui, u64::MAX - 2, &mut edit.limit);
+            ui.label(format!("xruns {}", view.xruns));
         });
     });
     edit
@@ -576,6 +597,13 @@ fn duck_controls(ui: &mut egui::Ui, edit: &mut DuckEdit, choices: &[DuckChoice])
             " ms",
         );
     });
+}
+
+fn limit_edit(ceiling_db: f32, lookahead_ms: f32) -> LimitEdit {
+    LimitEdit {
+        ceiling_db,
+        lookahead_ms,
+    }
 }
 
 fn comp_edit(settings: CompSettings) -> CompEdit {
@@ -684,6 +712,35 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) -> egui
     let focused = active && response.has_focus();
     paint_fader(ui, rect, *db, EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB, focused);
     response.on_hover_text(FADER_INPUT_HINT)
+}
+
+fn limit_controls(ui: &mut egui::Ui, salt: u64, edit: &mut LimitEdit) {
+    ui.push_id(("limit", salt), |ui| {
+        ui.label("Limiter");
+        range_slider(
+            ui,
+            "ceiling",
+            &mut edit.ceiling_db,
+            LIMIT_CEILING_MIN_DB..=LIMIT_CEILING_MAX_DB,
+            " dBTP",
+        );
+        range_slider(
+            ui,
+            "lookahead",
+            &mut edit.lookahead_ms,
+            LIMIT_LOOKAHEAD_MIN_MS..=LIMIT_LOOKAHEAD_MAX_MS,
+            " ms",
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("ceiling default").clicked() {
+                edit.ceiling_db = LIMIT_CEILING_DEFAULT_DB;
+            }
+            if ui.button("lookahead default").clicked() {
+                edit.lookahead_ms = LIMIT_LOOKAHEAD_DEFAULT_MS;
+            }
+        });
+    });
 }
 
 fn comp_controls(ui: &mut egui::Ui, salt: u64, edit: &mut CompEdit) {
