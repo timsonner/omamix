@@ -8,6 +8,10 @@ use crate::comp::{
     COMP_ATTACK_DEFAULT_MS, COMP_KNEE_DEFAULT_DB, COMP_MAKEUP_DEFAULT_DB, COMP_RATIO_DEFAULT,
     COMP_RELEASE_DEFAULT_MS, COMP_THRESHOLD_DEFAULT_DB, CompSettings,
 };
+use crate::duck::{
+    DUCK_ATTACK_DEFAULT_MS, DUCK_DEPTH_DEFAULT_DB, DUCK_HOLD_DEFAULT_MS, DUCK_RELEASE_DEFAULT_MS,
+    DUCK_THRESHOLD_DEFAULT_DB, Ducking,
+};
 use crate::effect::{EffectBlock, EffectKind, EffectParams, MasterChain};
 use crate::eq::{EQ_BANDS, EqSettings, HPF_DEFAULT_HZ};
 use crate::fader;
@@ -273,6 +277,26 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_duck_threshold() -> f32 {
+    DUCK_THRESHOLD_DEFAULT_DB
+}
+
+fn default_duck_depth() -> f32 {
+    DUCK_DEPTH_DEFAULT_DB
+}
+
+fn default_duck_attack() -> f32 {
+    DUCK_ATTACK_DEFAULT_MS
+}
+
+fn default_duck_release() -> f32 {
+    DUCK_RELEASE_DEFAULT_MS
+}
+
+fn default_duck_hold() -> f32 {
+    DUCK_HOLD_DEFAULT_MS
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SceneDocument {
     #[serde(default = "default_version")]
@@ -283,6 +307,8 @@ struct SceneDocument {
     master: MasterDocument,
     #[serde(default)]
     strips: Vec<StripDocument>,
+    #[serde(default)]
+    ducking: DuckDocument,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -357,6 +383,8 @@ struct StripDocument {
     eq: EqDocument,
     #[serde(default)]
     compressor: CompDocument,
+    #[serde(default)]
+    duck_exclude: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -509,6 +537,56 @@ impl Default for GainParamDocument {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct DuckDocument {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_duck_threshold")]
+    threshold_db: f32,
+    #[serde(default = "default_duck_depth")]
+    depth_db: f32,
+    #[serde(default = "default_duck_attack")]
+    attack_ms: f32,
+    #[serde(default = "default_duck_release")]
+    release_ms: f32,
+    #[serde(default = "default_duck_hold")]
+    hold_ms: f32,
+    #[serde(default)]
+    sidechain: String,
+}
+
+impl Default for DuckDocument {
+    fn default() -> Self {
+        Self::from_ducking(&Ducking::off())
+    }
+}
+
+impl DuckDocument {
+    fn from_ducking(ducking: &Ducking) -> Self {
+        Self {
+            enabled: ducking.enabled(),
+            threshold_db: ducking.threshold_db(),
+            depth_db: ducking.depth_db(),
+            attack_ms: ducking.attack_ms(),
+            release_ms: ducking.release_ms(),
+            hold_ms: ducking.hold_ms(),
+            sidechain: ducking.sidechain().to_string(),
+        }
+    }
+
+    fn into_ducking(self) -> Ducking {
+        let mut ducking = Ducking::off();
+        ducking.set_enabled(self.enabled);
+        ducking.set_threshold_db(self.threshold_db);
+        ducking.set_depth_db(self.depth_db);
+        ducking.set_attack_ms(self.attack_ms);
+        ducking.set_release_ms(self.release_ms);
+        ducking.set_hold_ms(self.hold_ms);
+        ducking.set_sidechain(&self.sidechain);
+        ducking
+    }
+}
+
 impl SceneDocument {
     fn from_scene(scene: &Scene) -> Self {
         Self {
@@ -516,12 +594,14 @@ impl SceneDocument {
             name: scene.name.clone(),
             master: MasterDocument::from_master(&scene.master),
             strips: scene.strips.iter().map(StripDocument::from_strip).collect(),
+            ducking: DuckDocument::from_ducking(&scene.ducking),
         }
     }
 
     fn into_scene(self) -> Result<Scene, SceneFileError> {
         let mut scene = Scene::empty(self.name);
         scene.master = self.master.into_master()?;
+        scene.ducking = self.ducking.into_ducking();
         for (index, strip) in self.strips.into_iter().enumerate() {
             scene.strips.push(strip.into_strip(index)?);
         }
@@ -671,6 +751,7 @@ impl StripDocument {
             eq_enabled: strip.eq_enabled,
             eq: EqDocument::from_settings(strip.eq),
             compressor: CompDocument::from_settings(strip.comp),
+            duck_exclude: strip.duck_exclude,
         }
     }
 
@@ -692,6 +773,7 @@ impl StripDocument {
         strip.eq_enabled = self.eq_enabled;
         strip.eq = self.eq.into_settings();
         strip.comp = self.compressor.into_settings();
+        strip.duck_exclude = self.duck_exclude;
         Ok(strip)
     }
 }
@@ -909,6 +991,9 @@ role = "other"
         assert_eq!(scene.master.comp, CompSettings::bypass(48_000));
         assert_eq!(scene.master.chain, MasterChain::standard());
         assert_eq!(scene.master.limit, LimitSettings::master(48_000));
+        assert!(!scene.ducking.enabled());
+        assert_eq!(scene.ducking.threshold_db(), DUCK_THRESHOLD_DEFAULT_DB);
+        assert!(!scene.strips[0].duck_exclude);
         assert!(scene.master.monitor_sink.is_empty());
         assert!(!scene.master.monitor_mix);
     }
@@ -987,6 +1072,50 @@ role = "other"
         assert!(load_scene_file(&path).is_err());
         let missing = dir.join("absent.toml");
         assert!(load_scene_file(&missing).unwrap_err().is_missing());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_without_ducking_loads_disabled_generic_numbers() {
+        let scene = scene_from_toml("version = 1\nname = \"old\"\n").unwrap();
+        assert!(!scene.ducking.enabled());
+        assert_eq!(scene.ducking.threshold_db(), -24.0);
+        assert_eq!(scene.ducking.depth_db(), 10.0);
+        assert_eq!(scene.ducking.attack_ms(), 10.0);
+        assert_eq!(scene.ducking.release_ms(), 200.0);
+        assert_eq!(scene.ducking.hold_ms(), 250.0);
+        assert!(scene.ducking.sidechain().is_empty());
+        let mut scene = sample_scene();
+        scene.ducking.set_enabled(true);
+        scene.ducking.set_threshold_db(-30.0);
+        scene.ducking.set_depth_db(8.0);
+        scene.ducking.set_attack_ms(12.0);
+        scene.ducking.set_release_ms(180.0);
+        scene.ducking.set_hold_ms(90.0);
+        scene.ducking.set_sidechain("default");
+        scene.strips[2].duck_exclude = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("[ducking]"));
+        assert!(text.contains("enabled = true"));
+        assert!(text.contains("threshold_db = -30.0"));
+        assert!(text.contains("depth_db = 8.0"));
+        assert!(text.contains("attack_ms = 12.0"));
+        assert!(text.contains("release_ms = 180.0"));
+        assert!(text.contains("hold_ms = 90.0"));
+        assert!(text.contains("sidechain = \"default\""));
+        assert!(text.contains("duck_exclude = true"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert_eq!(loaded.ducking, scene.ducking);
+        assert!(loaded.strips[2].duck_exclude);
+        assert!(!loaded.strips[0].duck_exclude);
+        let dir = std::env::temp_dir().join(format!("omamix-duck-preset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path =
+            scene_preset_path("Voice", Some(std::ffi::OsStr::new(dir.as_os_str())), None).unwrap();
+        save_scene_file(&path, &scene).unwrap();
+        let preset = load_scene_file(&path).unwrap();
+        assert_eq!(preset.ducking, scene.ducking);
+        assert!(preset.strips[2].duck_exclude);
         let _ = fs::remove_dir_all(&dir);
     }
 

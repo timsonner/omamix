@@ -219,6 +219,86 @@ impl Picker {
         true
     }
 
+    pub fn set_duck_enabled(&mut self, enabled: bool, now: Instant) -> bool {
+        if self.scene.ducking.enabled() == enabled {
+            return false;
+        }
+        self.scene.ducking.set_enabled(enabled);
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_threshold(&mut self, db: f32, now: Instant) -> bool {
+        let previous = self.scene.ducking.threshold_db();
+        self.scene.ducking.set_threshold_db(db);
+        if self.scene.ducking.threshold_db() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_depth(&mut self, db: f32, now: Instant) -> bool {
+        let previous = self.scene.ducking.depth_db();
+        self.scene.ducking.set_depth_db(db);
+        if self.scene.ducking.depth_db() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_attack(&mut self, ms: f32, now: Instant) -> bool {
+        let previous = self.scene.ducking.attack_ms();
+        self.scene.ducking.set_attack_ms(ms);
+        if self.scene.ducking.attack_ms() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_release(&mut self, ms: f32, now: Instant) -> bool {
+        let previous = self.scene.ducking.release_ms();
+        self.scene.ducking.set_release_ms(ms);
+        if self.scene.ducking.release_ms() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_hold(&mut self, ms: f32, now: Instant) -> bool {
+        let previous = self.scene.ducking.hold_ms();
+        self.scene.ducking.set_hold_ms(ms);
+        if self.scene.ducking.hold_ms() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_sidechain(&mut self, role: &str, now: Instant) -> bool {
+        let previous = self.scene.ducking.sidechain().to_string();
+        self.scene.ducking.set_sidechain(role);
+        if self.scene.ducking.sidechain() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn set_duck_exclude(&mut self, id: u64, exclude: bool, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            if strip.duck_exclude == exclude {
+                false
+            } else {
+                strip.duck_exclude = exclude;
+                true
+            }
+        })
+    }
+
     pub fn set_solo(&mut self, id: u64, solo: bool, now: Instant) -> bool {
         self.edit_strip(id, now, |strip| {
             if strip.solo == solo {
@@ -1193,5 +1273,30 @@ mod tests {
         assert!(picker.set_headphones(id, true, now));
         assert_eq!(picker.scene().master.monitor_sink, "default");
         assert!(picker.is_dirty());
+    }
+
+    #[test]
+    fn ducking_edits_mark_the_scene_dirty_and_keep_latency() {
+        let (mut picker, id, now) = one_strip();
+        let before = picker.latency_ms(48_000, 256);
+        assert!(!picker.scene().ducking.enabled());
+        assert!(picker.set_duck_enabled(true, now));
+        assert!(picker.is_dirty());
+        assert!(picker.scene().ducking.enabled());
+        assert!(!picker.set_duck_enabled(true, now));
+        assert!(picker.set_duck_threshold(-18.0, now));
+        assert!(picker.set_duck_depth(12.0, now));
+        assert!(picker.set_duck_attack(15.0, now));
+        assert!(picker.set_duck_release(300.0, now));
+        assert!(picker.set_duck_hold(100.0, now));
+        assert!(picker.set_duck_sidechain("default", now));
+        assert!(picker.set_duck_exclude(id, true, now));
+        assert!((picker.scene().ducking.threshold_db() - (-18.0)).abs() < 1.0e-5);
+        assert!((picker.scene().ducking.depth_db() - 12.0).abs() < 1.0e-5);
+        assert_eq!(picker.scene().ducking.sidechain(), "default");
+        assert!(picker.scene().strips[0].duck_exclude);
+        assert!((picker.latency_ms(48_000, 256) - before).abs() < 1.0e-6);
+        picker.mark_saved();
+        assert!(!picker.is_dirty());
     }
 }

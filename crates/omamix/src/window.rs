@@ -578,6 +578,7 @@ impl eframe::App for WindowHost {
         let mut commands = Vec::new();
         let sample_rate = self.rate();
         let latency_ms = self.picker.latency_ms(self.sample_rate, self.quantum);
+        let sidechains = ui::duck_sidechain_choices(&self.picker.scene().strips);
         let master_view = ui::MasterView {
             fader_db: self.picker.scene().master.fader_db(),
             meters: &self.master,
@@ -591,6 +592,8 @@ impl eframe::App for WindowHost {
             monitor_mix: self.picker.scene().master.monitor_mix,
             monitor_sink: &self.picker.scene().master.monitor_sink,
             sinks: self.picker.sinks(),
+            ducking: &self.picker.scene().ducking,
+            sidechains: &sidechains,
         };
         let expand_strips = std::env::var("OMAMIX_EXPAND_STRIPS").ok().as_deref() == Some("1");
         let scroll_bottom = std::env::var("OMAMIX_SCROLL_LEFT").ok().as_deref() == Some("bottom");
@@ -628,6 +631,28 @@ impl eframe::App for WindowHost {
                 .picker
                 .set_monitor_sink(&master_edit.inner.monitor_sink, now)
         {
+            changed = true;
+        }
+        let duck = &master_edit.inner.duck;
+        if self.picker.set_duck_enabled(duck.enabled, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_threshold(duck.threshold_db, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_depth(duck.depth_db, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_attack(duck.attack_ms, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_release(duck.release_ms, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_hold(duck.hold_ms, now) {
+            changed = true;
+        }
+        if self.picker.set_duck_sidechain(&duck.sidechain, now) {
             changed = true;
         }
         self.note_eq(
@@ -794,6 +819,9 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_headphones(id, edit.headphones, now) {
+                                changed = true;
+                            }
+                            if self.picker.set_duck_exclude(id, edit.duck_exclude, now) {
                                 changed = true;
                             }
                             if let Some(update) = self.picker.set_pan(id, edit.pan, now) {

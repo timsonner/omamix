@@ -5,6 +5,7 @@
 
 use crate::comp::CompSettings;
 use crate::db::{self, BelowMin};
+use crate::duck::{self, DuckBlock, Ducking};
 use crate::effect::MasterChain;
 use crate::eq::EqSettings;
 use crate::fader;
@@ -40,6 +41,7 @@ pub struct Strip {
     pub eq_enabled: bool,
     pub eq: EqSettings,
     pub comp: CompSettings,
+    pub duck_exclude: bool,
 }
 
 impl Strip {
@@ -58,6 +60,7 @@ impl Strip {
             eq_enabled: false,
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
+            duck_exclude: false,
         }
     }
 
@@ -132,6 +135,7 @@ pub struct Scene {
     pub name: String,
     pub strips: Vec<Strip>,
     pub master: MasterBus,
+    pub ducking: Ducking,
 }
 
 impl Scene {
@@ -140,7 +144,28 @@ impl Scene {
             name: name.into(),
             strips: Vec::new(),
             master: MasterBus::default(),
+            ducking: Ducking::off(),
         }
+    }
+
+    pub fn duck_block(&self, slots: &[(u64, u32)]) -> DuckBlock {
+        let side_id = resolve_sidechain_id(&self.ducking, &self.strips);
+        let side_slot = side_id
+            .and_then(|id| slot_for(slots, id))
+            .unwrap_or(duck::DUCK_SIDECHAIN_NONE);
+        let mut mask = 0u64;
+        for strip in &self.strips {
+            if !strip.duck_exclude {
+                continue;
+            }
+            let Some(slot) = slot_for(slots, strip.id.0) else {
+                continue;
+            };
+            if slot < 64 {
+                mask |= 1_u64 << slot;
+            }
+        }
+        self.ducking.to_block(side_slot, mask)
     }
 
     pub fn ensure_default_capture_strip(&mut self) -> bool {
@@ -303,6 +328,42 @@ pub fn owned_output_feeds_mix_mic(output: &OwnedOutput) -> bool {
     !owned_output_properties(output)
         .iter()
         .any(|(key, value)| *key == OMAMIX_OWNED_KEY && *value == "true")
+}
+
+pub fn capture_sidechain_role(source: &SourceKind) -> Option<String> {
+    match source {
+        SourceKind::DefaultSource => Some("default".to_string()),
+        SourceKind::CaptureDevice { node_name } => Some(format!("device:{node_name}")),
+        _ => None,
+    }
+}
+
+fn resolve_sidechain_id(ducking: &Ducking, strips: &[Strip]) -> Option<u64> {
+    let wanted = ducking.sidechain();
+    if !wanted.is_empty()
+        && let Some(strip) = strips
+            .iter()
+            .find(|strip| capture_sidechain_role(&strip.source).as_deref() == Some(wanted))
+    {
+        return Some(strip.id.0);
+    }
+    strips
+        .iter()
+        .find(|strip| matches!(strip.source, SourceKind::DefaultSource))
+        .or_else(|| {
+            strips
+                .iter()
+                .find(|strip| matches!(strip.source, SourceKind::CaptureDevice { .. }))
+        })
+        .map(|strip| strip.id.0)
+}
+
+fn slot_for(slots: &[(u64, u32)], id: u64) -> Option<u32> {
+    slots
+        .iter()
+        .filter(|(strip_id, _)| *strip_id == id)
+        .map(|(_, slot)| *slot)
+        .min()
 }
 
 pub const MONITOR_SINK_DEFAULT: &str = "default";
