@@ -3,10 +3,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use omamix_core::graph::Scene;
+use omamix_core::loudness::LoudnessReader;
+use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
 
 use crate::picker::{self, EditResult, EffectCommand, Picker, PickerChoice, SCENE_SAVE_DEBOUNCE};
-use crate::ui::{self, CompEdit, EqEdit, StripMeters};
+use crate::ui::{self, CompEdit, EqEdit, StripMeters, Waveform};
 
 pub struct WindowHost {
     picker: Picker,
@@ -28,6 +30,13 @@ pub struct WindowHost {
     preset_pick: usize,
     preset_names: Vec<String>,
     preset_note: String,
+    loudness: LoudnessReader,
+    master_wave: Waveform,
+    strip_waves: Vec<(u64, Waveform)>,
+    shot_path: Option<String>,
+    shot_frames: u32,
+    shot_requested: bool,
+    tone_seeded: bool,
 }
 
 enum Audio {
@@ -38,6 +47,14 @@ enum Audio {
         engine: Box<NullEngine>,
         detail: String,
     },
+}
+
+struct ScopePull {
+    take_master: bool,
+    take_strips: bool,
+    master_l: Vec<f32>,
+    master_r: Vec<f32>,
+    strips: Vec<(u64, Vec<f32>, Vec<f32>)>,
 }
 
 struct LevelSnap {
@@ -99,6 +116,15 @@ impl WindowHost {
             preset_pick: 0,
             preset_names: Vec::new(),
             preset_note: String::new(),
+            loudness: LoudnessReader::new(),
+            master_wave: Waveform::new(),
+            strip_waves: Vec::new(),
+            shot_path: std::env::var("OMAMIX_SCREENSHOT")
+                .ok()
+                .filter(|path| !path.is_empty()),
+            shot_frames: 0,
+            shot_requested: false,
+            tone_seeded: false,
         }
     }
 
@@ -214,7 +240,16 @@ fn attach_default_if_enabled(scene: &mut Scene) {
 
 impl WindowHost {
     fn sync_levels(&mut self, dt: f32) {
-        let levels = self.audio.levels();
+        let show_lufs = self.picker.scene().master.show_lufs;
+        let show_scope = self.picker.scene().master.show_scope;
+        let mut pull = ScopePull {
+            take_master: show_lufs || show_scope,
+            take_strips: show_scope,
+            master_l: Vec::with_capacity(SCOPE_FRAMES),
+            master_r: Vec::with_capacity(SCOPE_FRAMES),
+            strips: Vec::new(),
+        };
+        let levels = self.audio.levels(Some(&mut pull));
         if levels.catalog_ready {
             self.picker.refresh(levels.catalog, levels.default_source);
             self.picker.set_sinks(levels.sinks);
@@ -257,6 +292,88 @@ impl WindowHost {
                 .unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
             display.peak.update(peak, rms, dt);
             display.rms_db = rms;
+        }
+        self.apply_pull(show_lufs, show_scope, pull);
+        self.seed_screenshot_tone();
+    }
+
+    fn apply_pull(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
+        if !show_lufs && !show_scope {
+            self.loudness.reset();
+            self.master_wave.clear();
+            self.strip_waves.clear();
+            return;
+        }
+        if show_lufs {
+            if !pull.master_l.is_empty() && self.sample_rate > 0 {
+                self.loudness
+                    .push(self.sample_rate, &pull.master_l, &pull.master_r);
+            }
+        } else {
+            self.loudness.reset();
+        }
+        if show_scope {
+            if !pull.master_l.is_empty() {
+                self.master_wave.push(&pull.master_l, &pull.master_r);
+            }
+            for (id, left, right) in pull.strips {
+                if let Some((_, wave)) = self.strip_waves.iter_mut().find(|(have, _)| *have == id) {
+                    wave.push(&left, &right);
+                } else {
+                    let mut wave = Waveform::new();
+                    wave.push(&left, &right);
+                    self.strip_waves.push((id, wave));
+                }
+            }
+            let ids: Vec<u64> = self
+                .picker
+                .scene()
+                .strips
+                .iter()
+                .map(|strip| strip.id.0)
+                .collect();
+            self.strip_waves.retain(|(id, _)| ids.contains(id));
+        } else {
+            self.master_wave.clear();
+            self.strip_waves.clear();
+        }
+    }
+
+    fn seed_screenshot_tone(&mut self) {
+        if self.tone_seeded || std::env::var("OMAMIX_SCREENSHOT_TONE").ok().as_deref() != Some("1")
+        {
+            return;
+        }
+        self.tone_seeded = true;
+        let rate = 48_000u32;
+        let frames = rate as usize * 4;
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        let step = 1000.0 / rate as f32;
+        let mut phase = 0.0f32;
+        for _ in 0..frames {
+            let sample = (phase * std::f32::consts::TAU).sin() * 0.1;
+            left.push(sample);
+            right.push(sample);
+            phase += step;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+        }
+        self.loudness.push(rate, &left, &right);
+        self.master_wave.push(&left, &right);
+        let ids: Vec<u64> = self
+            .picker
+            .scene()
+            .strips
+            .iter()
+            .map(|strip| strip.id.0)
+            .collect();
+        self.strip_waves.clear();
+        for id in ids {
+            let mut wave = Waveform::new();
+            wave.push(&left, &right);
+            self.strip_waves.push((id, wave));
         }
     }
 
@@ -504,6 +621,32 @@ impl WindowHost {
             }
         }
     }
+
+    fn capture_shot(&mut self, ui: &egui::Ui) {
+        let Some(path) = self.shot_path.clone() else {
+            return;
+        };
+        if self.shot_frames == 2 {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 720.0)));
+        }
+        if !self.shot_requested && self.shot_frames >= 24 {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(0u8)));
+            self.shot_requested = true;
+        }
+        self.shot_frames = self.shot_frames.saturating_add(1);
+        let image = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let _ = write_ppm(&path, image.width(), image.height(), image.as_raw());
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 }
 
 impl Audio {
@@ -541,11 +684,38 @@ impl Audio {
         }
     }
 
-    fn levels(&self) -> LevelSnap {
+    fn levels(&self, pull: Option<&mut ScopePull>) -> LevelSnap {
         match self {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => {
                 let snap = engine.snapshot();
+                if let Some(pull) = pull {
+                    let mut left = [0.0f32; SCOPE_FRAMES];
+                    let mut right = [0.0f32; SCOPE_FRAMES];
+                    if pull.take_master {
+                        let count = engine.pop_master_scope(&mut left, &mut right);
+                        pull.master_l.extend_from_slice(&left[..count]);
+                        pull.master_r.extend_from_slice(&right[..count]);
+                    } else {
+                        engine.discard_master_scope();
+                    }
+                    if pull.take_strips {
+                        for (id, slot) in &snap.strip_slots {
+                            let count =
+                                engine.pop_strip_scope(*slot as usize, &mut left, &mut right);
+                            if count == 0 {
+                                continue;
+                            }
+                            pull.strips.push((
+                                *id,
+                                left[..count].to_vec(),
+                                right[..count].to_vec(),
+                            ));
+                        }
+                    } else {
+                        engine.discard_strip_scopes();
+                    }
+                }
                 LevelSnap {
                     master_peak: snap.master_peak,
                     master_rms: snap.master_rms,
@@ -563,6 +733,9 @@ impl Audio {
                 }
             }
             Audio::Remote(session) => {
+                if let Some(pull) = pull {
+                    let _ = (pull.take_master, pull.take_strips);
+                }
                 let snap = session.levels();
                 LevelSnap {
                     master_peak: snap.master_peak,
@@ -580,21 +753,26 @@ impl Audio {
                     catalog_ready: snap.catalog_ready,
                 }
             }
-            Audio::Idle { .. } => LevelSnap {
-                master_peak: f32::NEG_INFINITY,
-                master_rms: f32::NEG_INFINITY,
-                strips: Vec::new(),
-                strip_gr: Vec::new(),
-                strip_slots: Vec::new(),
-                strip_muted: Vec::new(),
-                master_gr: 0.0,
-                sample_rate: 0,
-                quantum: 0,
-                catalog: Vec::new(),
-                sinks: Vec::new(),
-                default_source: None,
-                catalog_ready: false,
-            },
+            Audio::Idle { .. } => {
+                if let Some(pull) = pull {
+                    let _ = (pull.take_master, pull.take_strips);
+                }
+                LevelSnap {
+                    master_peak: f32::NEG_INFINITY,
+                    master_rms: f32::NEG_INFINITY,
+                    strips: Vec::new(),
+                    strip_gr: Vec::new(),
+                    strip_slots: Vec::new(),
+                    strip_muted: Vec::new(),
+                    master_gr: 0.0,
+                    sample_rate: 0,
+                    quantum: 0,
+                    catalog: Vec::new(),
+                    sinks: Vec::new(),
+                    default_source: None,
+                    catalog_ready: false,
+                }
+            }
         }
     }
 
@@ -641,6 +819,9 @@ impl eframe::App for WindowHost {
         if self.preset_names.is_empty() {
             self.refresh_preset_names();
         }
+        if self.shot_path.is_some() {
+            ui.ctx().set_pixels_per_point(1.0);
+        }
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -669,6 +850,10 @@ impl eframe::App for WindowHost {
             sinks: self.picker.sinks(),
             ducking: &self.picker.scene().ducking,
             sidechains: &sidechains,
+            show_lufs: self.picker.scene().master.show_lufs,
+            show_scope: self.picker.scene().master.show_scope,
+            loudness: self.loudness.reading(),
+            scope: &self.master_wave,
         };
         let expand_strips = std::env::var("OMAMIX_EXPAND_STRIPS").ok().as_deref() == Some("1");
         let scroll_bottom = std::env::var("OMAMIX_SCROLL_LEFT").ok().as_deref() == Some("bottom");
@@ -758,6 +943,20 @@ impl eframe::App for WindowHost {
                         }
                         ui.separator();
                         ui.label(self.audio.detail());
+                    });
+                    let mut show_lufs = self.picker.scene().master.show_lufs;
+                    let mut show_scope = self.picker.scene().master.show_scope;
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut show_lufs, "LUFS").changed()
+                            && self.picker.set_show_lufs(show_lufs, now)
+                        {
+                            changed = true;
+                        }
+                        if ui.checkbox(&mut show_scope, "Scope").changed()
+                            && self.picker.set_show_scope(show_scope, now)
+                        {
+                            changed = true;
+                        }
                     });
                     if !self.retarget_note.is_empty() {
                         ui.label(&self.retarget_note);
@@ -872,15 +1071,28 @@ impl eframe::App for WindowHost {
                             };
                             let id = strip.id.0;
                             let meters = self.meters_for(id);
-                            let edit = ui::strip_panel(
-                                ui,
-                                &strip,
-                                &meters,
-                                self.reduction_for(id),
-                                self.rate(),
-                                expand_strips,
-                                self.source_muted(id),
-                            );
+                            let show_scope = self.picker.scene().master.show_scope;
+                            let edit = {
+                                let empty = Waveform::new();
+                                let wave = self
+                                    .strip_waves
+                                    .iter()
+                                    .find(|(have, _)| *have == id)
+                                    .map(|(_, wave)| wave)
+                                    .unwrap_or(&empty);
+                                ui::strip_panel(
+                                    ui,
+                                    &strip,
+                                    &meters,
+                                    self.reduction_for(id),
+                                    self.rate(),
+                                    expand_strips,
+                                    ui::StripFace {
+                                        source_muted: self.source_muted(id),
+                                        scope: if show_scope { Some(wave) } else { None },
+                                    },
+                                )
+                            };
                             if edit.remove {
                                 remove_id = Some(id);
                             }
@@ -935,6 +1147,7 @@ impl eframe::App for WindowHost {
             }
             self.push_scene();
         }
+        self.capture_shot(ui);
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 
@@ -942,4 +1155,16 @@ impl eframe::App for WindowHost {
         self.save_now();
         self.audio.shutdown();
     }
+}
+
+fn write_ppm(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    let mut rgb = Vec::with_capacity(width.saturating_mul(height).saturating_mul(3));
+    for pixel in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    file.write_all(&rgb)?;
+    Ok(())
 }

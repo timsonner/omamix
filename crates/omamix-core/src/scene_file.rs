@@ -198,6 +198,7 @@ pub fn scene_from_toml(text: &str) -> Result<Scene, SceneFileError> {
     let mut value: toml::Value =
         toml::from_str(text).map_err(|err| SceneFileError::Format(err.to_string()))?;
     supply_nr_defaults(&mut value);
+    supply_display_defaults(&mut value);
     let document =
         SceneDocument::deserialize(value).map_err(|err| SceneFileError::Format(err.to_string()))?;
     document.into_scene()
@@ -219,6 +220,21 @@ fn supply_nr_defaults(value: &mut toml::Value) {
             .or_insert(toml::Value::Boolean(false));
         table.entry("nr_mix").or_insert(toml::Value::Float(1.0));
     }
+}
+
+fn supply_display_defaults(value: &mut toml::Value) {
+    let toml::Value::Table(root) = value else {
+        return;
+    };
+    let Some(toml::Value::Table(master)) = root.get_mut("master") else {
+        return;
+    };
+    master
+        .entry("show_lufs")
+        .or_insert(toml::Value::Boolean(false));
+    master
+        .entry("show_scope")
+        .or_insert(toml::Value::Boolean(false));
 }
 
 fn write_atomic(path: &Path, body: &str) -> Result<(), SceneFileError> {
@@ -348,6 +364,8 @@ struct MasterDocument {
     monitor_mix: bool,
     #[serde(default)]
     monitor_sink: String,
+    show_lufs: bool,
+    show_scope: bool,
     #[serde(default)]
     eq: EqDocument,
     #[serde(default)]
@@ -369,6 +387,8 @@ impl Default for MasterDocument {
             limiter_ceiling_dbtp: LIMIT_CEILING_DEFAULT_DB,
             monitor_mix: false,
             monitor_sink: String::new(),
+            show_lufs: false,
+            show_scope: false,
             eq: EqDocument::default(),
             compressor: CompDocument::default(),
             limiter: LimitDocument::default(),
@@ -642,6 +662,8 @@ impl MasterDocument {
             limiter_ceiling_dbtp: master.limiter_ceiling_dbtp,
             monitor_mix: master.monitor_mix,
             monitor_sink: master.monitor_sink.clone(),
+            show_lufs: master.show_lufs,
+            show_scope: master.show_scope,
             eq: EqDocument::from_settings(master.eq),
             compressor: CompDocument::from_settings(master.comp),
             limiter: LimitDocument::from_settings(master.limit),
@@ -658,6 +680,8 @@ impl MasterDocument {
         master.limiter_ceiling_dbtp = self.limiter_ceiling_dbtp;
         master.monitor_mix = self.monitor_mix;
         master.monitor_sink = self.monitor_sink;
+        master.show_lufs = self.show_lufs;
+        master.show_scope = self.show_scope;
         master.eq = self.eq.into_settings();
         master.comp = self.compressor.into_settings();
         master.limit = self.limiter.into_settings();
@@ -1068,6 +1092,29 @@ role = "other"
         assert!(!scene.strips[2].nr_enabled);
         assert!(scene.master.monitor_sink.is_empty());
         assert!(!scene.master.monitor_mix);
+        assert!(!scene.master.show_lufs);
+        assert!(!scene.master.show_scope);
+        let bare = "\
+version = 1
+name = \"old\"
+
+[master]
+fader_db = -3.0
+";
+        let scene = scene_from_toml(bare).unwrap();
+        assert!(!scene.master.show_lufs);
+        assert!(!scene.master.show_scope);
+        assert_eq!(scene.master.fader_db(), -3.0);
+        let mut scene = scene;
+        scene.master.show_lufs = true;
+        scene.master.show_scope = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("show_lufs = true"));
+        assert!(text.contains("show_scope = true"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.master.show_lufs);
+        assert!(loaded.master.show_scope);
+        assert_eq!(loaded.master.fader_db(), -3.0);
     }
 
     #[test]

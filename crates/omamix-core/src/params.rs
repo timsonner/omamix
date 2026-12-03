@@ -1347,6 +1347,139 @@ mod tests {
             .collect()
     }
 
+    fn within(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 0.2
+    }
+
+    fn stereo_sine(rate: u32, freq: f32, amp: f32, seconds: f32) -> (Vec<f32>, Vec<f32>) {
+        let frames = (rate as f32 * seconds).round() as usize;
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        let step = freq / rate as f32;
+        let mut phase = 0.0f32;
+        for _ in 0..frames {
+            let sample = (phase * std::f32::consts::TAU).sin() * amp;
+            left.push(sample);
+            right.push(sample);
+            phase += step;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+        }
+        (left, right)
+    }
+
+    fn feed(reader: &mut crate::loudness::LoudnessReader, rate: u32, left: &[f32], right: &[f32]) {
+        let mut index = 0;
+        while index < left.len() {
+            let end = (index + 480).min(left.len());
+            reader.push(rate, &left[index..end], &right[index..end]);
+            index = end;
+        }
+    }
+
+    fn exercise_known_sine() {
+        let (left, right) = stereo_sine(48_000, 1000.0, 0.1, 4.0);
+        let mut reader = crate::loudness::LoudnessReader::new();
+        feed(&mut reader, 48_000, &left, &right);
+        let reading = reader.reading();
+        assert!(
+            within(reading.momentary_lufs, -20.0),
+            "momentary {}",
+            reading.momentary_lufs
+        );
+        assert!(
+            within(reading.short_term_lufs, -20.0),
+            "short-term {}",
+            reading.short_term_lufs
+        );
+        assert!(
+            within(reading.peak_db, crate::db::linear_to_db(0.1)),
+            "peak {}",
+            reading.peak_db
+        );
+
+        let quiet_amp = 0.1 * 10f32.powf(-6.0 / 20.0);
+        let (q_left, q_right) = stereo_sine(48_000, 1000.0, quiet_amp, 4.0);
+        let mut quiet = crate::loudness::LoudnessReader::new();
+        feed(&mut quiet, 48_000, &q_left, &q_right);
+        let quiet = quiet.reading();
+        assert!(
+            !within(quiet.momentary_lufs, -20.0),
+            "quiet momentary {}",
+            quiet.momentary_lufs
+        );
+        assert!(
+            within(quiet.momentary_lufs, -26.0),
+            "quiet momentary {}",
+            quiet.momentary_lufs
+        );
+        assert!(
+            within(quiet.short_term_lufs, -26.0),
+            "quiet short-term {}",
+            quiet.short_term_lufs
+        );
+        assert!((quiet.peak_db - crate::db::linear_to_db(quiet_amp)).abs() < 0.05);
+
+        let (m_left, _) = stereo_sine(48_000, 1000.0, 0.1, 4.0);
+        let zeros = vec![0.0f32; m_left.len()];
+        let mut mono = crate::loudness::LoudnessReader::new();
+        feed(&mut mono, 48_000, &m_left, &zeros);
+        let mono = mono.reading();
+        assert!(
+            within(mono.momentary_lufs, -23.0),
+            "one channel {}",
+            mono.momentary_lufs
+        );
+
+        let (early_l, early_r) = stereo_sine(48_000, 1000.0, 0.1, 0.5);
+        let mut early = crate::loudness::LoudnessReader::new();
+        feed(&mut early, 48_000, &early_l, &early_r);
+        let early = early.reading();
+        assert!(within(early.momentary_lufs, -20.0));
+        assert!(early.short_term_lufs.is_infinite());
+
+        let (other_l, other_r) = stereo_sine(44_100, 1000.0, 0.1, 4.0);
+        let mut other = crate::loudness::LoudnessReader::new();
+        feed(&mut other, 44_100, &other_l, &other_r);
+        let other = other.reading();
+        assert!(
+            within(other.momentary_lufs, -20.0),
+            "44100 momentary {}",
+            other.momentary_lufs
+        );
+        assert!(
+            within(other.short_term_lufs, -20.0),
+            "44100 short-term {}",
+            other.short_term_lufs
+        );
+        a_rate_change_drops_the_previous_window();
+        non_finite_samples_do_not_move_the_reading();
+    }
+
+    fn a_rate_change_drops_the_previous_window() {
+        let (left, right) = stereo_sine(48_000, 1000.0, 0.1, 1.0);
+        let mut reader = crate::loudness::LoudnessReader::new();
+        feed(&mut reader, 48_000, &left, &right);
+        assert!(reader.reading().momentary_lufs.is_finite());
+        reader.push(44_100, &[0.1], &[0.1]);
+        assert!(reader.reading().momentary_lufs.is_infinite());
+        assert!(reader.reading().short_term_lufs.is_infinite());
+    }
+
+    fn non_finite_samples_do_not_move_the_reading() {
+        let mut reader = crate::loudness::LoudnessReader::new();
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        reader.push(48_000, &bad, &bad);
+        let reading = reader.reading();
+        assert!(reading.momentary_lufs.is_infinite());
+        assert!(reading.peak_db.is_infinite());
+        assert_eq!(crate::loudness::format_lufs(reading.momentary_lufs), "-inf");
+        assert_eq!(crate::loudness::format_lufs(0.0), "0.0");
+        assert_eq!(crate::loudness::format_lufs(-0.0), "0.0");
+        assert_eq!(crate::loudness::format_lufs(-20.04), "-20.0");
+    }
+
     #[test]
     fn minus_20_dbfs_sine_reads_minus_20_peak_and_about_minus_23_rms() {
         let mut limit = LimitReader::bypassed();
@@ -1384,6 +1517,7 @@ mod tests {
             let (master_peak, master_rms) = meter::block_peak_rms(&left, &right);
             assert_minus_20_sine(master_peak, master_rms);
         }
+        exercise_known_sine();
     }
 
     #[test]

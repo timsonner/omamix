@@ -202,12 +202,8 @@ unsafe impl Sync for RtMixer {}
 /// [`ScopeWatch`], which is an atomic and may be used from either thread.
 struct RtScopes {
     writers: UnsafeCell<ScopeBank>,
-    /// Kept so the strip reader is not dropped. The UI pop is not wired yet.
-    #[allow(dead_code)]
     readers: UnsafeCell<ScopeReadBank>,
     master_writer: UnsafeCell<ScopeProducer>,
-    /// Kept so the master reader is not dropped. The UI pop is not wired yet.
-    #[allow(dead_code)]
     master_reader: UnsafeCell<ScopeConsumer>,
     watches: [ScopeWatch; STRIP_SLOT_COUNT],
     /// Dropped-frame count for the UI. Nothing reads it on the audio thread.
@@ -244,7 +240,6 @@ impl RtScopes {
         unsafe { (*self.writers.get()).push(slot, left, right) }
     }
 
-    #[cfg(test)]
     fn pop_strip(&self, slot: usize, left: &mut [f32], right: &mut [f32]) -> usize {
         unsafe { (*self.readers.get()).pop(slot, left, right) }
     }
@@ -253,9 +248,18 @@ impl RtScopes {
         unsafe { (*self.master_writer.get()).push(left, right) }
     }
 
-    #[cfg(test)]
     fn pop_master(&self, left: &mut [f32], right: &mut [f32]) -> usize {
         unsafe { (*self.master_reader.get()).pop(left, right) }
+    }
+
+    fn discard_master(&self) {
+        self.master_watch.request_discard();
+    }
+
+    fn discard_strips(&self) {
+        for watch in &self.watches {
+            watch.request_discard();
+        }
     }
 
     #[cfg(test)]
@@ -432,6 +436,27 @@ impl ProcessShared {
         self.live_cap.store(cap, Ordering::Release);
         self.callback_index.store(0, Ordering::Relaxed);
         self.callback_over.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pop_master_scope(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+        self.scopes.pop_master(left, right)
+    }
+
+    pub(crate) fn pop_strip_scope(
+        &self,
+        slot: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> usize {
+        self.scopes.pop_strip(slot, left, right)
+    }
+
+    pub(crate) fn discard_master_scope(&self) {
+        self.scopes.discard_master();
+    }
+
+    pub(crate) fn discard_strip_scopes(&self) {
+        self.scopes.discard_strips();
     }
 
     pub(crate) fn callback_summary(&self) -> (u32, u32, u32, u64, u64) {

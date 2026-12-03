@@ -17,6 +17,7 @@ use omamix_core::eq::{
 };
 use omamix_core::fader::{self, FADER_MAX_DB, FADER_MIN_DB};
 use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB, capture_sidechain_role};
+use omamix_core::loudness::{self, LoudnessReading};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
 use omamix_core::route::{ListedSink, SourceKind};
 
@@ -32,6 +33,56 @@ pub const MASTER_SIDE_MIN_WIDTH: f32 = 432.0;
 pub const MASTER_SIDE_DEFAULT_WIDTH: f32 = 448.0;
 /// Default window width: master panel plus one strip and layout margin.
 pub const WINDOW_MIN_WIDTH: f32 = MASTER_SIDE_MIN_WIDTH + STRIP_PANEL_MIN_WIDTH + 32.0;
+const SCOPE_VIEW: usize = 1024;
+
+pub struct Waveform {
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl Waveform {
+    pub fn new() -> Self {
+        Self {
+            left: Vec::new(),
+            right: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.left.clear();
+        self.right.clear();
+    }
+
+    pub fn push(&mut self, left: &[f32], right: &[f32]) {
+        let count = left.len().min(right.len());
+        if count == 0 {
+            return;
+        }
+        if count >= SCOPE_VIEW {
+            self.left.clear();
+            self.right.clear();
+            let start = count - SCOPE_VIEW;
+            self.left.extend_from_slice(&left[start..count]);
+            self.right.extend_from_slice(&right[start..count]);
+            return;
+        }
+        self.left.extend_from_slice(&left[..count]);
+        self.right.extend_from_slice(&right[..count]);
+        let extra = self.left.len().saturating_sub(SCOPE_VIEW);
+        if extra > 0 {
+            self.left.drain(..extra);
+            self.right.drain(..extra);
+        }
+    }
+
+    fn left(&self) -> &[f32] {
+        &self.left
+    }
+
+    fn right(&self) -> &[f32] {
+        &self.right
+    }
+}
 
 #[derive(Clone)]
 pub struct StripMeters {
@@ -145,6 +196,15 @@ pub struct MasterView<'a> {
     pub sinks: &'a [ListedSink],
     pub ducking: &'a Ducking,
     pub sidechains: &'a [DuckChoice],
+    pub show_lufs: bool,
+    pub show_scope: bool,
+    pub loudness: LoudnessReading,
+    pub scope: &'a Waveform,
+}
+
+pub struct StripFace<'a> {
+    pub source_muted: bool,
+    pub scope: Option<&'a Waveform>,
 }
 
 pub fn strip_panel(
@@ -154,8 +214,12 @@ pub fn strip_panel(
     reduction_db: f32,
     sample_rate: u32,
     expand_effects: bool,
-    source_muted: bool,
+    face: StripFace<'_>,
 ) -> StripEdit {
+    let source_muted = face.source_muted;
+    let show_scope = face.scope.is_some();
+    let empty = Waveform::new();
+    let scope = face.scope.unwrap_or(&empty);
     let mut edit = StripEdit {
         fader_db: strip.fader_db,
         trim_db: strip.input_gain_db,
@@ -196,6 +260,10 @@ pub fn strip_panel(
                 format_db(meters.peak.peak_db()),
                 format_db(meters.rms_db)
             ));
+            if show_scope {
+                ui.label("scope");
+                scope_plot(ui, scope, STRIP_PANEL_MIN_WIDTH - 16.0, 64.0);
+            }
             ui.horizontal(|ui| {
                 ui.label("pan");
                 ui.add(
@@ -360,6 +428,14 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 format_db(view.meters.peak.peak_db()),
                 format_db(view.meters.rms_db)
             ));
+            if view.show_lufs {
+                lufs_readout(ui, view.loudness);
+            }
+            if view.show_scope {
+                ui.label("scope");
+                let width = ui.available_width();
+                scope_plot(ui, view.scope, width, 72.0);
+            }
             egui::CollapsingHeader::new("EQ")
                 .id_salt("master-eq")
                 .default_open(true)
@@ -664,6 +740,82 @@ fn chain_rows(ui: &mut egui::Ui, chain: &MasterChain, edit: &mut ChainEdit) {
             });
         });
     }
+}
+
+fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) {
+    ui.label(format!(
+        "M {} LUFS",
+        loudness::format_lufs(reading.momentary_lufs)
+    ));
+    ui.label(format!(
+        "S {} LUFS",
+        loudness::format_lufs(reading.short_term_lufs)
+    ));
+    ui.label(format!("peak {}", format_db(reading.peak_db)));
+}
+
+fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) {
+    let width = width.max(80.0).min(ui.available_width().max(80.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    paint_scope(ui, rect, wave);
+}
+
+fn paint_scope(ui: &egui::Ui, rect: egui::Rect, wave: &Waveform) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(3),
+        egui::Color32::from_rgb(24, 24, 28),
+    );
+    let inner = rect.shrink(3.0);
+    let mid = inner.center().y;
+    painter.hline(
+        inner.x_range(),
+        mid,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 60, 68)),
+    );
+    let left = wave.left();
+    let right = wave.right();
+    let count = left.len().min(right.len());
+    if count < 2 || inner.width() < 2.0 {
+        return;
+    }
+    let mut peak = 0.0f32;
+    for index in 0..count {
+        peak = peak.max(left[index].abs()).max(right[index].abs());
+    }
+    let scale = if peak > 1.0e-4 { peak } else { 1.0 };
+    let columns = (inner.width() as usize).max(1);
+    let step = (count / columns).max(1);
+    let mut left_pts = Vec::new();
+    let mut right_pts = Vec::new();
+    let mut index = 0;
+    while index < count {
+        let x = inner.left() + (index as f32 / (count - 1) as f32) * inner.width();
+        let y_l = mid - (left[index] / scale).clamp(-1.0, 1.0) * (inner.height() * 0.5);
+        let y_r = mid - (right[index] / scale).clamp(-1.0, 1.0) * (inner.height() * 0.5);
+        left_pts.push(egui::pos2(x, y_l));
+        right_pts.push(egui::pos2(x, y_r));
+        index += step;
+    }
+    if let Some(last) = left.last() {
+        let x = inner.right();
+        let y_l = mid - (*last / scale).clamp(-1.0, 1.0) * (inner.height() * 0.5);
+        let y_r =
+            mid - (*right.last().unwrap_or(last) / scale).clamp(-1.0, 1.0) * (inner.height() * 0.5);
+        if left_pts.last().is_none_or(|point| point.x < x - 0.5) {
+            left_pts.push(egui::pos2(x, y_l));
+            right_pts.push(egui::pos2(x, y_r));
+        }
+    }
+    painter.line(
+        left_pts,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 168, 96)),
+    );
+    painter.line(
+        right_pts,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 186, 255)),
+    );
 }
 
 fn meter_column(ui: &mut egui::Ui, meters: &StripMeters) {

@@ -171,6 +171,7 @@ struct WindowView {
     quantum: AtomicU32,
     strip_slots: Mutex<Vec<(u64, u16)>>,
     strip_muted: Mutex<Vec<(u64, bool)>>,
+    audio: Mutex<Option<Arc<ProcessShared>>>,
 }
 
 impl WindowView {
@@ -191,7 +192,12 @@ impl WindowView {
             quantum: AtomicU32::new(0),
             strip_slots: Mutex::new(Vec::new()),
             strip_muted: Mutex::new(Vec::new()),
+            audio: Mutex::new(None),
         }
+    }
+
+    fn set_audio(&self, shared: Arc<ProcessShared>) {
+        *lock_mutex(&self.audio) = Some(shared);
     }
 
     fn note_failure(&self, message: &str) {
@@ -270,6 +276,34 @@ impl WindowEngine {
         self.commands.submit(EngineCommand::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+
+    pub fn pop_master_scope(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+        let audio = lock_mutex(&self.view.audio).clone();
+        match audio {
+            Some(shared) => shared.pop_master_scope(left, right),
+            None => 0,
+        }
+    }
+
+    pub fn pop_strip_scope(&self, slot: usize, left: &mut [f32], right: &mut [f32]) -> usize {
+        let audio = lock_mutex(&self.view.audio).clone();
+        match audio {
+            Some(shared) => shared.pop_strip_scope(slot, left, right),
+            None => 0,
+        }
+    }
+
+    pub fn discard_master_scope(&self) {
+        if let Some(shared) = lock_mutex(&self.view.audio).clone() {
+            shared.discard_master_scope();
+        }
+    }
+
+    pub fn discard_strip_scopes(&self) {
+        if let Some(shared) = lock_mutex(&self.view.audio).clone() {
+            shared.discard_strip_scopes();
         }
     }
 }
@@ -3519,6 +3553,9 @@ fn ensure_published(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilte
         }
     };
     let master = shared.inner.borrow().scene.master.clone();
+    if let Some(view) = &shared.view {
+        view.set_audio(engine.shared());
+    }
     apply_saved_master(&mut engine, &master);
     let _ = engine.events_version();
     let filter_id = engine.node_id();

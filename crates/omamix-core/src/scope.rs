@@ -323,6 +323,7 @@ impl ScopeReadBank {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::thread;
 
@@ -370,6 +371,7 @@ mod tests {
         let mut left = [7.0f32; 8];
         assert_eq!(read.pop(&mut left, &mut right), 0);
         assert_eq!(left, [7.0; 8]);
+        rings_stay_readable_while_the_writer_keeps_going();
     }
 
     #[test]
@@ -425,5 +427,54 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         discarder.join().unwrap();
         producer.join().unwrap();
+    }
+
+    fn rings_stay_readable_while_the_writer_keeps_going() {
+        let (mut ring, mut read, _watch) = split(256);
+        let started = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let started = Arc::clone(&started);
+            thread::spawn(move || {
+                while !started.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let block = [0.25f32; 32];
+                for _ in 0..200 {
+                    let _ = ring.push(&block, &block);
+                    thread::yield_now();
+                }
+            })
+        };
+        started.store(true, Ordering::Release);
+        let mut left = [0.0f32; 32];
+        let mut right = [0.0f32; 32];
+        let mut got = 0usize;
+        let mut spins = 0usize;
+        while got < 64 && spins < 1_000_000 {
+            let count = read.pop(&mut left, &mut right);
+            if count > 0 {
+                got += count;
+                for index in 0..count {
+                    assert_eq!(left[index], 0.25);
+                    assert_eq!(right[index], 0.25);
+                }
+            } else {
+                thread::yield_now();
+            }
+            spins += 1;
+        }
+        writer.join().unwrap();
+        while got < 64 {
+            let count = read.pop(&mut left, &mut right);
+            if count == 0 {
+                break;
+            }
+            got += count;
+            for index in 0..count {
+                assert_eq!(left[index], 0.25);
+                assert_eq!(right[index], 0.25);
+            }
+        }
+        assert!(got >= 64, "got {got}");
     }
 }
