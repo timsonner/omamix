@@ -1201,7 +1201,7 @@ fader_db = -3.0
 
     #[test]
     fn save_replaces_the_file_without_leaving_a_temp_file() {
-        let dir = std::env::temp_dir().join(format!("omamix-scene-{}", std::process::id()));
+        let dir = crate::test_temp_dir("scene-save_replaces_the_file_without_leaving_a_temp_file");
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("scene.toml");
         let scene = sample_scene();
@@ -1253,7 +1253,8 @@ fader_db = -3.0
         assert_eq!(loaded.ducking, scene.ducking);
         assert!(loaded.strips[2].duck_exclude);
         assert!(!loaded.strips[0].duck_exclude);
-        let dir = std::env::temp_dir().join(format!("omamix-duck-preset-{}", std::process::id()));
+        let dir =
+            crate::test_temp_dir("scene-a_file_without_ducking_loads_disabled_generic_numbers");
         let _ = fs::remove_dir_all(&dir);
         let path =
             scene_preset_path("Voice", Some(std::ffi::OsStr::new(dir.as_os_str())), None).unwrap();
@@ -1278,7 +1279,7 @@ fader_db = -3.0
 
     #[test]
     fn preset_name_with_spaces_round_trips() {
-        let dir = std::env::temp_dir().join(format!("omamix-preset-{}", std::process::id()));
+        let dir = crate::test_temp_dir("scene-preset_name_with_spaces_round_trips");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("scenes")).unwrap();
         let name = "Voice + OST";
@@ -1297,7 +1298,9 @@ fader_db = -3.0
 
     #[test]
     fn loading_a_missing_preset_does_not_remove_the_live_scene_file() {
-        let dir = std::env::temp_dir().join(format!("omamix-preset-miss-{}", std::process::id()));
+        let dir = crate::test_temp_dir(
+            "scene-loading_a_missing_preset_does_not_remove_the_live_scene_file",
+        );
         let _ = fs::remove_dir_all(&dir);
         let live = dir.join("scene.toml");
         let scene = sample_scene();
@@ -1313,7 +1316,7 @@ fader_db = -3.0
 
     #[test]
     fn default_preset_save_and_load_uses_scenes_dir() {
-        let dir = std::env::temp_dir().join(format!("omamix-preset-save-{}", std::process::id()));
+        let dir = crate::test_temp_dir("scene-default_preset_save_and_load_uses_scenes_dir");
         let _ = fs::remove_dir_all(&dir);
         let scene = sample_scene();
         let path = scene_preset_path("Strudel live", Some(dir.as_os_str()), None).unwrap();

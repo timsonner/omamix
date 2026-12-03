@@ -49,6 +49,10 @@ pub(crate) fn measured(message: &str) {
     eprintln!("{message} profile {profile} machine {machine}");
 }
 
+pub fn test_temp_dir(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("omamix-{label}-{}", std::process::id()))
+}
+
 pub use comp::static_reduction_db;
 pub use db::{cubic_to_db, db_to_cubic, db_to_linear, linear_to_db};
 pub use eq::response_db;

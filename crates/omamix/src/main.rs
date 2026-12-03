@@ -670,7 +670,8 @@ mod cli_tests {
 
     #[test]
     fn a_headless_start_without_strips_loads_the_scene_file() {
-        let dir = std::env::temp_dir().join(format!("omamix-cli-{}", std::process::id()));
+        let dir =
+            omamix_core::test_temp_dir("cli-a_headless_start_without_strips_loads_the_scene_file");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scene.toml");
@@ -708,7 +709,7 @@ mod cli_tests {
 
     #[test]
     fn a_bad_scene_file_does_not_fail_the_start() {
-        let dir = std::env::temp_dir().join(format!("omamix-cli-bad-{}", std::process::id()));
+        let dir = omamix_core::test_temp_dir("cli-a_bad_scene_file_does_not_fail_the_start");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scene.toml");
@@ -729,7 +730,7 @@ mod cli_tests {
 
     #[test]
     fn scene_name_loads_a_preset() {
-        let dir = std::env::temp_dir().join(format!("omamix-cli-preset-{}", std::process::id()));
+        let dir = omamix_core::test_temp_dir("cli-scene_name_loads_a_preset");
         let _ = std::fs::remove_dir_all(&dir);
         let mut stored = Scene::empty("preset");
         stored.strips.push(omamix_core::Strip::new(

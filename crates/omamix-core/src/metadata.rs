@@ -331,7 +331,7 @@ mod tests {
             &root.join("crates/omamix-core/src/prove.sh")
         ));
 
-        let dir = std::env::temp_dir().join(format!("omamix-scan-{}", std::process::id()));
+        let dir = crate::test_temp_dir("metadata-scanner_skips_only_the_procedure_script");
         let nested = dir.join("scripts");
         std::fs::create_dir_all(&nested).expect("fixture dir");
         let other = nested.join("prove.sh");
