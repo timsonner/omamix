@@ -1,12 +1,12 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::MasterChain;
@@ -21,6 +21,8 @@ use crate::rt::{CommandSender, EngineCommand};
 
 const MAX_FRAME: usize = 1_048_576;
 const SOCKET_NAME: &str = "omamix.sock";
+const IO_TIMEOUT: Duration = Duration::from_millis(200);
+const SHUTDOWN_BOUND: Duration = Duration::from_millis(500);
 
 pub struct ControlError {
     message: String,
@@ -180,10 +182,13 @@ pub struct ControlServer {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
+    live: Arc<Mutex<Option<UnixStream>>>,
+    lock_file: fs::File,
 }
 
 impl ControlServer {
     pub fn bind(path: &Path, state: Arc<ControlState>) -> Result<Self, ControlError> {
+        let lock_file = lock_socket(path)?;
         prepare_socket_path(path)?;
         let listener = bind_socket(path)?;
         listener
@@ -191,14 +196,24 @@ impl ControlServer {
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let thread = thread::Builder::new()
+        let live = Arc::new(Mutex::new(None));
+        let live_flag = Arc::clone(&live);
+        let thread = match thread::Builder::new()
             .name("omamix-ctl".into())
-            .spawn(move || accept_loop(listener, state, stop_flag))
-            .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+            .spawn(move || accept_loop(listener, state, stop_flag, live_flag))
+        {
+            Ok(thread) => thread,
+            Err(err) => {
+                remove_socket_file(path);
+                return Err(ControlError::new(format!("control socket: {err}")));
+            }
+        };
         Ok(Self {
             stop,
             thread: Some(thread),
             path: path.to_path_buf(),
+            live,
+            lock_file,
         })
     }
 }
@@ -206,13 +221,23 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(stream) = lock(&self.live).take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         if let Ok(stream) = UnixStream::connect(&self.path) {
             drop(stream);
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let started = Instant::now();
+            while !thread.is_finished() && started.elapsed() < SHUTDOWN_BOUND {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
         remove_socket_file(&self.path);
+        let _held = &self.lock_file;
     }
 }
 
@@ -267,7 +292,7 @@ impl ControlClient {
     fn roundtrip(&mut self, frame: &str) -> Result<String, ControlError> {
         write_frame(&mut self.stream, frame)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
-        read_frame(&mut self.stream)
+        read_client_frame(&mut self.stream)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))
     }
 }
@@ -361,17 +386,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn accept_loop(listener: UnixListener, state: Arc<ControlState>, stop: Arc<AtomicBool>) {
+fn accept_loop(
+    listener: UnixListener,
+    state: Arc<ControlState>,
+    stop: Arc<AtomicBool>,
+    live: Arc<Mutex<Option<UnixStream>>>,
+) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                if !accept_peer(&stream) {
+                    eprintln!("omamix: control client refused");
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                if let Ok(cloned) = stream.try_clone() {
+                    *lock(&live) = Some(cloned);
+                }
                 eprintln!("omamix: control client attached");
                 serve_client(stream, &state, &stop);
+                *lock(&live) = None;
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -382,18 +421,42 @@ fn accept_loop(listener: UnixListener, state: Arc<ControlState>, stop: Arc<Atomi
     }
 }
 
+fn accept_peer(stream: &UnixStream) -> bool {
+    let peer = rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .map(|cred| cred.uid);
+    peer_uid_allowed(peer)
+}
+
+fn peer_uid_allowed(peer: Option<rustix::process::Uid>) -> bool {
+    match peer {
+        Some(uid) => uid == rustix::process::geteuid(),
+        None => false,
+    }
+}
+
 fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool) {
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let frame = match read_frame(&mut stream) {
+        let frame = match read_frame(&mut stream, stop) {
             Ok(frame) => frame,
             Err(err) if err.kind() == io::ErrorKind::TimedOut => continue,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let reply = dispatch(&frame, state);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if write_frame(&mut stream, &reply).is_err() {
             break;
         }
@@ -450,19 +513,16 @@ fn bind_socket(path: &Path) -> Result<UnixListener, ControlError> {
         fs::create_dir_all(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
+    let _private = UmaskGuard::private();
     let listener = UnixListener::bind(path)
         .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
-    let mut permissions = fs::metadata(path)
-        .map_err(|err| ControlError::new(format!("control socket: {err}")))?
-        .permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(path, permissions)
-        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
-    let mode = fs::metadata(path)
-        .map_err(|err| ControlError::new(format!("control socket: {err}")))?
-        .permissions()
-        .mode()
-        & 0o777;
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o777,
+        Err(err) => {
+            remove_socket_file(path);
+            return Err(ControlError::new(format!("control socket: {err}")));
+        }
+    };
     if mode != 0o600 {
         remove_socket_file(path);
         return Err(ControlError::new(format!(
@@ -470,6 +530,67 @@ fn bind_socket(path: &Path) -> Result<UnixListener, ControlError> {
         )));
     }
     Ok(listener)
+}
+
+fn lock_socket(path: &Path) -> Result<fs::File, ControlError> {
+    let lock_path = socket_lock_path(path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    }
+    let _private = UmaskGuard::private();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    let mut permissions = file
+        .metadata()
+        .map_err(|err| ControlError::new(format!("control socket: {err}")))?
+        .permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&lock_path, permissions)
+        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    Ok(file)
+}
+
+fn socket_lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new(SOCKET_NAME))
+        .to_os_string();
+    name.push(".lock");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+struct UmaskGuard(rustix::fs::Mode);
+
+impl UmaskGuard {
+    fn private() -> Self {
+        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
+            0o177,
+        )))
+    }
+
+    fn clear() -> Self {
+        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(0)))
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        let _ = rustix::process::umask(self.0);
+    }
 }
 
 fn remove_socket_file(path: &Path) {
@@ -495,9 +616,14 @@ fn write_frame(stream: &mut UnixStream, payload: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn read_frame(stream: &mut UnixStream) -> io::Result<String> {
+fn read_client_frame(stream: &mut UnixStream) -> io::Result<String> {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    read_frame(stream, &STOP)
+}
+
+fn read_frame(stream: &mut UnixStream, stop: &AtomicBool) -> io::Result<String> {
     let mut len_buf = [0u8; 4];
-    read_exact(stream, &mut len_buf)?;
+    read_exact(stream, &mut len_buf, stop)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME {
         return Err(io::Error::new(
@@ -507,15 +633,21 @@ fn read_frame(stream: &mut UnixStream) -> io::Result<String> {
     }
     let mut buf = vec![0u8; len];
     if len > 0 {
-        read_exact(stream, &mut buf)?;
+        read_exact(stream, &mut buf, stop)?;
     }
     String::from_utf8(buf)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control frame is not utf-8"))
 }
 
-fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<()> {
+fn read_exact(stream: &mut UnixStream, buf: &mut [u8], stop: &AtomicBool) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "control socket stopping",
+            ));
+        }
         match stream.read(&mut buf[filled..]) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -970,10 +1102,6 @@ pub fn exercise_control_protocol() {
     let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    match ControlServer::bind(&path, Arc::clone(&state)) {
-        Err(err) => assert!(err.to_string().contains("already listening")),
-        Ok(_) => panic!("second bind should fail"),
-    }
     let missing = dir.join("missing.sock");
     match ControlClient::connect(&missing) {
         Err(err) => assert!(err.to_string().contains("no engine is listening")),
@@ -983,6 +1111,9 @@ pub fn exercise_control_protocol() {
     exercise_levels(&path, &queue, &state, before);
     drop(server);
     exercise_stale_socket(&path, state);
+    exercise_socket_mode(&dir);
+    exercise_one_listener(&dir);
+    exercise_shutdown_bound(&dir);
     drop(guard);
 }
 
@@ -1197,6 +1328,208 @@ fn sample_levels(before: f32) -> Levels {
     });
     sample.failure = Some("none yet".to_string());
     sample
+}
+
+fn exercise_socket_mode(dir: &Path) {
+    let ours = rustix::process::geteuid();
+    assert!(peer_uid_allowed(Some(ours)));
+    assert!(!peer_uid_allowed(Some(rustix::process::Uid::from_raw(
+        ours.as_raw().wrapping_add(1)
+    ))));
+    assert!(!peer_uid_allowed(None));
+    if ours.is_root() {
+        assert!(!peer_uid_allowed(Some(rustix::process::Uid::from_raw(1))));
+    } else {
+        assert!(!peer_uid_allowed(Some(rustix::process::Uid::ROOT)));
+    }
+    let path = dir.join("mode.sock");
+    let wide = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch_path = path.clone();
+    let watch_wide = Arc::clone(&wide);
+    let watch_stop = Arc::clone(&stop);
+    let watcher = thread::spawn(move || {
+        while !watch_stop.load(Ordering::Relaxed) {
+            if let Ok(meta) = fs::symlink_metadata(&watch_path)
+                && meta.permissions().mode() & 0o777 & !0o600 != 0
+            {
+                watch_wide.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let _umask = UmaskGuard::clear();
+    for index in 0..8 {
+        let state = ControlState::new(
+            Scene::empty("mode"),
+            crate::rt::CommandQueue::new().sender(),
+        );
+        let server = ControlServer::bind(&path, state).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{index}");
+        let lock_mode = fs::metadata(socket_lock_path(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+        if index == 0 {
+            let mut client = ControlClient::connect(&path).unwrap();
+            assert_eq!(client.hello().unwrap().name, "mode");
+        }
+        drop(server);
+    }
+    let now = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0));
+    assert_eq!(now.as_raw_mode(), 0);
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    assert!(!wide.load(Ordering::Relaxed));
+}
+
+fn exercise_one_listener(dir: &Path) {
+    let foreign_path = dir.join("foreign.sock");
+    let foreign = UnixListener::bind(&foreign_path).unwrap();
+    let foreign_state = ControlState::new(
+        Scene::empty("foreign"),
+        crate::rt::CommandQueue::new().sender(),
+    );
+    match ControlServer::bind(&foreign_path, foreign_state) {
+        Err(err) => assert!(err.to_string().contains("already listening")),
+        Ok(_) => panic!("a live socket should be refused"),
+    }
+    drop(foreign);
+    let _ = fs::remove_file(&foreign_path);
+    let path = dir.join("dual.sock");
+    let stale = UnixListener::bind(&path).unwrap();
+    drop(stale);
+    let state = ControlState::new(
+        Scene::empty("dual"),
+        crate::rt::CommandQueue::new().sender(),
+    );
+    let path_a = path.clone();
+    let state_a = Arc::clone(&state);
+    let first = thread::spawn(move || ControlServer::bind(&path_a, state_a));
+    let path_b = path.clone();
+    let state_b = Arc::clone(&state);
+    let second = thread::spawn(move || ControlServer::bind(&path_b, state_b));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let finished = usize::from(first.is_finished()) + usize::from(second.is_finished());
+        if finished >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(100));
+    let finished = usize::from(first.is_finished()) + usize::from(second.is_finished());
+    assert_eq!(finished, 1);
+    let (ready, waiting) = if first.is_finished() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let server = ready.join().unwrap().unwrap();
+    let mut client = ControlClient::connect(&path).unwrap();
+    assert_eq!(client.hello().unwrap().name, "dual");
+    drop(client);
+    let late_path = path.clone();
+    let late_state = Arc::clone(&state);
+    let late = thread::spawn(move || ControlServer::bind(&late_path, late_state));
+    thread::sleep(Duration::from_millis(200));
+    assert!(!late.is_finished());
+    assert!(!waiting.is_finished());
+    drop(server);
+    release_starters(&path, [waiting, late]);
+}
+
+fn release_starters(path: &Path, starters: [JoinHandle<Result<ControlServer, ControlError>>; 2]) {
+    let [first, second] = starters;
+    let mut pending = [Some(first), Some(second)];
+    let mut saw = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pending.iter().any(|slot| slot.is_some()) {
+        if Instant::now() > deadline {
+            panic!("a starter stayed blocked after the lock was released");
+        }
+        for slot in &mut pending {
+            let Some(handle) = slot.take_if(|handle| handle.is_finished()) else {
+                continue;
+            };
+            let next = handle.join().unwrap().unwrap();
+            let mut client = ControlClient::connect(path).unwrap();
+            assert_eq!(client.hello().unwrap().name, "dual");
+            drop(client);
+            drop(next);
+            saw += 1;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(saw, 2);
+}
+
+fn exercise_shutdown_bound(dir: &Path) {
+    exercise_unread_shutdown(dir);
+    exercise_dribble_shutdown(dir);
+}
+
+fn exercise_unread_shutdown(dir: &Path) {
+    let path = dir.join("hang.sock");
+    let state = ControlState::new(
+        Scene::empty("hang"),
+        crate::rt::CommandQueue::new().sender(),
+    );
+    let server = ControlServer::bind(&path, state).unwrap();
+    let stream = UnixStream::connect(&path).unwrap();
+    let worker = thread::spawn(move || pump_until_error(stream));
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    drop(server);
+    let elapsed = started.elapsed();
+    let _ = worker.join();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "shutdown waited {elapsed:?}"
+    );
+}
+
+fn pump_until_error(mut stream: UnixStream) {
+    let payload = b"hello";
+    let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(payload);
+    loop {
+        if stream.write_all(&frame).is_err() {
+            break;
+        }
+    }
+}
+
+fn exercise_dribble_shutdown(dir: &Path) {
+    let path = dir.join("dribble.sock");
+    let state = ControlState::new(
+        Scene::empty("dribble"),
+        crate::rt::CommandQueue::new().sender(),
+    );
+    let server = ControlServer::bind(&path, state).unwrap();
+    let stream = UnixStream::connect(&path).unwrap();
+    let worker = thread::spawn(move || {
+        let mut stream = stream;
+        let mut piece = 1u32.to_le_bytes().to_vec();
+        piece.push(b'h');
+        loop {
+            if stream.write_all(&piece).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    thread::sleep(Duration::from_millis(120));
+    let started = Instant::now();
+    drop(server);
+    let elapsed = started.elapsed();
+    let _ = worker.join();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "dribble shutdown waited {elapsed:?}"
+    );
 }
 
 fn exercise_stale_socket(path: &Path, state: Arc<ControlState>) {
