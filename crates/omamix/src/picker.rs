@@ -198,6 +198,24 @@ impl Picker {
         changed
     }
 
+    pub fn set_show_lufs(&mut self, on: bool, now: Instant) -> bool {
+        if self.scene.master.show_lufs == on {
+            return false;
+        }
+        self.scene.master.show_lufs = on;
+        self.touch(now);
+        true
+    }
+
+    pub fn set_show_scope(&mut self, on: bool, now: Instant) -> bool {
+        if self.scene.master.show_scope == on {
+            return false;
+        }
+        self.scene.master.show_scope = on;
+        self.touch(now);
+        true
+    }
+
     pub fn set_monitor_mix(&mut self, on: bool, now: Instant) -> bool {
         if self.scene.master.monitor_mix == on {
             return false;
