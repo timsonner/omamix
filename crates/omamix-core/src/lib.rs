@@ -52,6 +52,8 @@ pub use eq::response_db;
 pub use graph::{MasterBus, Scene, Strip, StripId};
 pub use route::{PlaybackStream, RouteKey, SourceKind};
 pub use scene_file::{
-    SceneFileError, default_scene_path, load_scene_file, save_scene_file, scene_config_path,
-    scene_from_toml, scene_to_toml,
+    SceneFileError, default_scene_path, default_scene_preset_path, list_scene_presets,
+    load_scene_file, load_scene_preset, omamix_config_dir, sanitize_preset_name, save_scene_file,
+    save_scene_preset, scene_config_path, scene_from_toml, scene_preset_path, scene_to_toml,
+    scenes_config_dir,
 };

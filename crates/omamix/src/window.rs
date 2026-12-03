@@ -23,6 +23,10 @@ pub struct WindowHost {
     last_frame: Option<Instant>,
     save_note: String,
     retarget_note: String,
+    preset_name: String,
+    preset_pick: usize,
+    preset_names: Vec<String>,
+    preset_note: String,
 }
 
 enum Audio {
@@ -68,7 +72,70 @@ impl WindowHost {
             last_frame: None,
             save_note: String::new(),
             retarget_note: String::new(),
+            preset_name: String::new(),
+            preset_pick: 0,
+            preset_names: Vec::new(),
+            preset_note: String::new(),
         }
+    }
+
+    fn refresh_preset_names(&mut self) {
+        self.preset_names = match omamix_core::list_scene_presets() {
+            Ok(names) => names,
+            Err(err) => {
+                self.preset_note = format!("preset list failed: {err}");
+                return;
+            }
+        };
+        if self.preset_pick >= self.preset_names.len() {
+            self.preset_pick = self.preset_names.len().saturating_sub(1);
+        }
+    }
+
+    fn save_preset(&mut self, now: Instant) {
+        let name = self.preset_name.trim();
+        if name.is_empty() {
+            self.preset_note = "enter a preset name".to_string();
+            return;
+        }
+        match omamix_core::save_scene_preset(name, self.picker.scene()) {
+            Ok(()) => {
+                self.preset_note = format!("saved preset {name}");
+                self.preset_name.clear();
+                self.refresh_preset_names();
+            }
+            Err(err) => {
+                self.preset_note = format!("preset save failed: {err}");
+            }
+        }
+        let _ = now;
+    }
+
+    fn load_preset(&mut self, now: Instant) {
+        let Some(name) = self.preset_names.get(self.preset_pick).cloned() else {
+            self.preset_note = "no preset selected".to_string();
+            return;
+        };
+        match omamix_core::load_scene_preset(&name) {
+            Ok(mut scene) => {
+                attach_default_if_enabled(&mut scene);
+                self.picker.replace_scene(scene, now);
+                self.pusher_after_replace();
+                self.preset_note = format!("loaded preset {name}");
+            }
+            Err(err) => {
+                self.preset_note = format!("preset load failed: {err}");
+            }
+        }
+    }
+
+    fn pusher_after_replace(&mut self) {
+        if self.picker.retarget_missing_once() {
+            self.retarget_note =
+                "a saved device is not on this machine; that strip uses the default source"
+                    .to_string();
+        }
+        self.audio.submit_scene(self.picker.scene());
     }
 }
 
@@ -96,6 +163,12 @@ fn open_audio_with(scene: Scene) -> Audio {
     Audio::Idle {
         engine: Box::new(NullEngine::new()),
         detail: "built without PipeWire; virtual mic not published".to_string(),
+    }
+}
+
+fn attach_default_if_enabled(scene: &mut Scene) {
+    if std::env::var("OMAMIX_DISABLE_AUTO_ATTACH").ok().as_deref() != Some("1") {
+        scene.ensure_default_capture_strip();
     }
 }
 
@@ -490,6 +563,9 @@ impl Audio {
 
 impl eframe::App for WindowHost {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.preset_names.is_empty() {
+            self.refresh_preset_names();
+        }
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -585,6 +661,41 @@ impl eframe::App for WindowHost {
                     }
                     if !self.save_note.is_empty() {
                         ui.label(&self.save_note);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Preset name");
+                        ui.text_edit_singleline(&mut self.preset_name);
+                        if ui.button("Save preset").clicked() {
+                            self.save_preset(now);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("preset-picker")
+                            .selected_text(
+                                self.preset_names
+                                    .get(self.preset_pick)
+                                    .map(String::as_str)
+                                    .unwrap_or("no presets"),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (index, name) in self.preset_names.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(self.preset_pick == index, name.as_str())
+                                        .clicked()
+                                    {
+                                        self.preset_pick = index;
+                                    }
+                                }
+                            });
+                        if ui.button("Load preset").clicked() {
+                            self.load_preset(now);
+                        }
+                        if ui.button("Refresh presets").clicked() {
+                            self.refresh_preset_names();
+                        }
+                    });
+                    if !self.preset_note.is_empty() {
+                        ui.label(&self.preset_note);
                     }
                     ui.separator();
                     ui.label("Click a fader, then scroll while the pointer is still on it.");
