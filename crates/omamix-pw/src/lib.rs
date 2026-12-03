@@ -5,6 +5,7 @@
 //! not connect to the daemon. [`run_headless`] and the window engine open a client.
 
 pub mod contract;
+pub mod control;
 pub mod rt;
 
 #[cfg(feature = "pipewire")]
@@ -27,6 +28,10 @@ use omamix_core::graph::Scene;
 use omamix_core::limit::{LimitWriter, open as open_limit};
 use omamix_core::params::StripParamBank;
 
+pub use control::{
+    ControlClient, ControlError, ControlServer, ControlSession, ControlState, Levels,
+    default_socket_path, exercise_control_protocol, level_drop_is_master_fader,
+};
 pub use rt::{CommandSender, EngineCommand};
 
 /// What the UI thread is allowed to hold.

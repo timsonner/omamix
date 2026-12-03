@@ -36,6 +36,23 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if cli.attach
+        && (cli.list
+            || cli.headless
+            || cli.mix_mic
+            || cli.monitor_mix
+            || cli.tone
+            || cli.duration.is_some()
+            || cli.save_scene
+            || cli.scene.is_some()
+            || cli.scene_name.is_some()
+            || !cli.strips.is_empty())
+    {
+        eprintln!(
+            "omamix: --attach does not take --list, --headless, --mix-mic, --strips, --monitor-mix, --tone, --duration, --save-scene, --scene, or --scene-name"
+        );
+        return ExitCode::from(2);
+    }
     if cli.list {
         if cli.mix_mic
             || cli.monitor_mix
@@ -72,6 +89,22 @@ fn main() -> ExitCode {
     }
     #[cfg(feature = "gui")]
     {
+        if cli.attach {
+            let (scene, session, scene_path) = match attach_session() {
+                Ok(ready) => ready,
+                Err(err) => {
+                    eprintln!("omamix: {err}. No Mix Mic was published");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return match window::run_attached(scene, scene_path, session) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("omamix: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -82,6 +115,12 @@ fn main() -> ExitCode {
     }
     #[cfg(not(feature = "gui"))]
     {
+        if cli.attach {
+            eprintln!(
+                "omamix: --attach needs a build with --features gui. No Mix Mic was published"
+            );
+            return ExitCode::FAILURE;
+        }
         eprintln!("omamix: the window requires a build with --features gui; no window was opened");
         ExitCode::FAILURE
     }
@@ -91,6 +130,7 @@ fn print_help() {
     println!(
         "\
 omamix [--list]
+       [--attach]
        [--headless] [--mix-mic] [--duration SECS] [--monitor-mix] [--tone]
        [--strips other] [--strips default]
        [--strips device:NODE] [--strips app:NAME:BINARY]
@@ -99,7 +139,13 @@ omamix [--list]
 --list prints capture devices and application playback streams.
 It does not open a window. Each line is tab-separated. The last field
 is a --strips value: device:NODE or app:NAME:BINARY. Omamix nodes are omitted.
---headless does not open a window.
+--attach opens the window on the headless engine that is already
+listening at $XDG_RUNTIME_DIR/omamix.sock. It does not publish Mix Mic.
+If nothing is listening, omamix prints an error and exits. Closing the
+window leaves that Mix Mic up.
+--headless does not open a window. The headless Mix Mic engine listens
+on that socket (mode 0600) without changing the mix. The window does
+not connect unless --attach is set.
 A build without the gui feature has no window. Pass --headless, or
 rebuild with --features gui.
 --mix-mic publishes the Mix Mic Audio/Source/Virtual. Without it, --headless
@@ -126,7 +172,9 @@ $HOME/.config/omamix/scene.toml when XDG_CONFIG_HOME is unset.
 --scene PATH uses that file instead.
 --scene-name NAME loads a named preset from $XDG_CONFIG_HOME/omamix/scenes/NAME.toml
 or $HOME/.config/omamix/scenes/NAME.toml when XDG_CONFIG_HOME is unset.
-Switching a running systemd omamix service to another preset is not supported yet.
+Switching a running service to another preset is still a follow-up.
+The control socket is where that command would write. This build does
+not add it.
 A headless start with no --strips loads the file when it exists.
 A missing or invalid preset name exits before the audio client starts.
 An unreadable or invalid file prints a warning and starts without it.
@@ -137,6 +185,7 @@ and prints a warning."
 
 struct Cli {
     list: bool,
+    attach: bool,
     headless: bool,
     mix_mic: bool,
     monitor_mix: bool,
@@ -151,6 +200,7 @@ struct Cli {
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
         list: false,
+        attach: false,
         headless: false,
         mix_mic: false,
         monitor_mix: false,
@@ -166,6 +216,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         let arg = args[index].as_str();
         match arg {
             "--list" => cli.list = true,
+            "--attach" => cli.attach = true,
             "--headless" => cli.headless = true,
             "--mix-mic" => cli.mix_mic = true,
             "--monitor-mix" => cli.monitor_mix = true,
@@ -312,6 +363,21 @@ fn save_requested_scene(cli: &Cli, scene: &Scene) -> Result<(), String> {
     Ok(())
 }
 
+fn attach_session() -> Result<(Scene, omamix_pw::ControlSession, Option<PathBuf>), String> {
+    let path = omamix_pw::default_socket_path().map_err(|err| err.to_string())?;
+    let mut client = omamix_pw::ControlClient::connect(&path).map_err(|err| err.to_string())?;
+    let scene = client.hello().map_err(|err| err.to_string())?;
+    let session = omamix_pw::ControlSession::start(client);
+    let scene_path = match omamix_core::default_scene_path() {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("omamix: warning: {err}");
+            None
+        }
+    };
+    Ok((scene, session, scene_path))
+}
+
 fn run_headless(cli: Cli) -> ExitCode {
     let (scene, fallback) = match resolve_scene(&cli) {
         Ok(pair) => pair,
@@ -454,7 +520,22 @@ mod cli_tests {
         let cli = parse_args(&args(&["--headless"])).unwrap();
         assert!(cli.headless);
         assert!(!cli.mix_mic);
+        assert!(!cli.attach);
         assert!(cli.strips.is_empty());
+        attach_cli_checks();
+    }
+
+    fn attach_cli_checks() {
+        let cli = parse_args(&args(&["--attach"])).unwrap();
+        assert!(cli.attach);
+        assert!(!cli.headless);
+        assert!(!cli.mix_mic);
+        assert!(cli.strips.is_empty());
+        let both = parse_args(&args(&["--attach", "--headless", "--mix-mic"])).unwrap();
+        assert!(both.attach);
+        assert!(both.headless);
+        assert!(both.mix_mic);
+        omamix_pw::exercise_control_protocol();
     }
 
     #[test]

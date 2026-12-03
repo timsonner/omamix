@@ -11,6 +11,7 @@ use crate::ui::{self, CompEdit, EqEdit, StripMeters};
 pub struct WindowHost {
     picker: Picker,
     scene_path: Option<PathBuf>,
+    attached: bool,
     audio: Audio,
     strips: Vec<(u64, StripMeters)>,
     strip_gr: Vec<(u64, f32)>,
@@ -32,6 +33,7 @@ pub struct WindowHost {
 enum Audio {
     #[cfg(feature = "pipewire")]
     Live(omamix_pw::WindowEngine),
+    Remote(omamix_pw::ControlSession),
     Idle {
         engine: Box<NullEngine>,
         detail: String,
@@ -56,10 +58,31 @@ struct LevelSnap {
 
 impl WindowHost {
     pub fn new(scene: Scene, scene_path: Option<PathBuf>) -> Self {
-        let audio = open_audio(scene.clone());
+        Self::build(scene, scene_path, None)
+    }
+
+    pub fn attached(
+        scene: Scene,
+        scene_path: Option<PathBuf>,
+        session: omamix_pw::ControlSession,
+    ) -> Self {
+        Self::build(scene, scene_path, Some(session))
+    }
+
+    fn build(
+        scene: Scene,
+        scene_path: Option<PathBuf>,
+        session: Option<omamix_pw::ControlSession>,
+    ) -> Self {
+        let attached = session.is_some();
+        let audio = match session {
+            Some(session) => Audio::Remote(session),
+            None => open_audio(scene.clone()),
+        };
         Self {
             picker: Picker::from_scene(scene),
             scene_path,
+            attached,
             audio,
             strips: Vec::new(),
             strip_gr: Vec::new(),
@@ -164,6 +187,23 @@ fn open_audio_with(scene: Scene) -> Audio {
         engine: Box::new(NullEngine::new()),
         detail: "built without PipeWire; virtual mic not published".to_string(),
     }
+}
+
+pub fn run_attached(
+    scene: Scene,
+    scene_path: Option<PathBuf>,
+    session: omamix_pw::ControlSession,
+) -> eframe::Result {
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("omamix attached")
+            .with_position([0.0, 0.0])
+            .with_inner_size(super::window_inner_size())
+            .with_min_inner_size([crate::ui::WINDOW_MIN_WIDTH, 480.0]),
+        ..Default::default()
+    };
+    let host = WindowHost::attached(scene, scene_path, session);
+    eframe::run_native("omamix", native_options, Box::new(|_cc| Ok(Box::new(host))))
 }
 
 fn attach_default_if_enabled(scene: &mut Scene) {
@@ -471,6 +511,7 @@ impl Audio {
         match self {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => engine.name(),
+            Audio::Remote(_) => "attached",
             Audio::Idle { engine, .. } => engine.name(),
         }
     }
@@ -487,6 +528,15 @@ impl Audio {
                     "Mix Mic not published yet".to_string()
                 }
             }
+            Audio::Remote(session) => {
+                if let Some(err) = session.failure() {
+                    format!("attached, service lost: {err}")
+                } else if session.levels().published {
+                    "attached".to_string()
+                } else {
+                    "attached, waiting for the service".to_string()
+                }
+            }
             Audio::Idle { detail, .. } => detail.clone(),
         }
     }
@@ -496,6 +546,24 @@ impl Audio {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => {
                 let snap = engine.snapshot();
+                LevelSnap {
+                    master_peak: snap.master_peak,
+                    master_rms: snap.master_rms,
+                    strips: snap.strips,
+                    strip_gr: snap.strip_gr,
+                    strip_slots: snap.strip_slots,
+                    strip_muted: snap.strip_muted,
+                    master_gr: snap.master_gr,
+                    sample_rate: snap.sample_rate,
+                    quantum: snap.quantum,
+                    catalog: snap.catalog,
+                    sinks: snap.sinks,
+                    default_source: snap.default_source,
+                    catalog_ready: snap.catalog_ready,
+                }
+            }
+            Audio::Remote(session) => {
+                let snap = session.levels();
                 LevelSnap {
                     master_peak: snap.master_peak,
                     master_rms: snap.master_rms,
@@ -534,6 +602,9 @@ impl Audio {
         match self {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => engine.submit_scene(scene),
+            Audio::Remote(session) => {
+                let _ = session.submit(EngineCommand::ReplaceScene(Box::new(scene.clone())));
+            }
             Audio::Idle { engine, .. } => {
                 engine
                     .command_sender()
@@ -546,6 +617,9 @@ impl Audio {
         match self {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => engine.command_sender().submit(command),
+            Audio::Remote(session) => {
+                let _ = session.submit(command);
+            }
             Audio::Idle { engine, .. } => engine.command_sender().submit(command),
         }
     }
@@ -554,6 +628,7 @@ impl Audio {
         match self {
             #[cfg(feature = "pipewire")]
             Audio::Live(engine) => engine.shutdown(),
+            Audio::Remote(session) => session.disconnect(),
             Audio::Idle { engine, .. } => {
                 engine.command_sender().submit(EngineCommand::Shutdown);
             }
@@ -678,6 +753,9 @@ impl eframe::App for WindowHost {
                     ui.horizontal(|ui| {
                         ui.heading("omamix");
                         ui.label(format!("engine: {}", self.audio.name()));
+                        if self.attached {
+                            ui.label("mode: attached");
+                        }
                         ui.separator();
                         ui.label(self.audio.detail());
                     });
