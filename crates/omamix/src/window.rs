@@ -1109,7 +1109,7 @@ impl eframe::App for WindowHost {
                         ui.label(&self.preset_note);
                     }
                     ui.separator();
-                    ui.label("Click a fader, then scroll while the pointer is still on it.");
+                    ui.label(ui::FADER_INPUT_HINT);
                     ui.horizontal(|ui| {
                         if ui.button("Refresh").clicked() {
                             let nodes = self.picker.catalog().to_vec();

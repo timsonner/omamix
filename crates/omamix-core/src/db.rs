@@ -144,6 +144,22 @@ pub fn source_mute_log(id: u32, was: Option<bool>, now: bool) -> Option<String> 
     }
 }
 
+pub fn parse_db_label(text: &str) -> Option<f32> {
+    let mut s = text.trim();
+    if let Some(rest) = s.strip_suffix(" dB") {
+        s = rest.trim();
+    }
+    if s.eq_ignore_ascii_case("-inf") {
+        return Some(f32::NEG_INFINITY);
+    }
+    let s = s.strip_prefix('+').unwrap_or(s).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let value = s.parse::<f32>().ok()?;
+    if value.is_finite() { Some(value) } else { None }
+}
+
 /// Short label for a fader readout. −0.0 is `0.0 dB`. NaN is mute.
 pub fn format_db(db: f32) -> String {
     if db.is_nan() || (db.is_infinite() && db.is_sign_negative()) {
@@ -205,6 +221,15 @@ mod tests {
     fn negative_cubic_is_silence() {
         assert_eq!(cubic_to_linear(-0.2), 0.0);
         assert!(cubic_to_db(-0.2).is_infinite());
+    }
+
+    #[test]
+    fn parse_db_labels() {
+        assert_eq!(parse_db_label("0.0 dB"), Some(0.0));
+        assert_eq!(parse_db_label("-12.5"), Some(-12.5));
+        assert_eq!(parse_db_label("+6"), Some(6.0));
+        assert_eq!(parse_db_label("-inf dB"), Some(f32::NEG_INFINITY));
+        assert_eq!(parse_db_label(""), None);
     }
 
     #[test]

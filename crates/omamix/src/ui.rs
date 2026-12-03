@@ -5,7 +5,7 @@ use omamix_core::comp::{
     COMP_RATIO_MIN, COMP_RELEASE_MAX_MS, COMP_RELEASE_MIN_MS, COMP_THRESHOLD_MAX_DB,
     COMP_THRESHOLD_MIN_DB, CompSettings,
 };
-use omamix_core::db::format_db;
+use omamix_core::db::{format_db, parse_db_label};
 use omamix_core::duck::{
     DUCK_ATTACK_MAX_MS, DUCK_ATTACK_MIN_MS, DUCK_DEPTH_MAX_DB, DUCK_DEPTH_MIN_DB, DUCK_HOLD_MAX_MS,
     DUCK_HOLD_MIN_MS, DUCK_RELEASE_MAX_MS, DUCK_RELEASE_MIN_MS, DUCK_THRESHOLD_MAX_DB,
@@ -257,13 +257,13 @@ pub fn strip_panel(
                 meter_column(ui, meters);
                 ui.vertical(|ui| {
                     ui.label("level");
-                    db_fader(ui, &mut edit.fader_db);
-                    ui.label(format_db(edit.fader_db));
+                    let response = db_fader(ui, &mut edit.fader_db);
+                    fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
                 ui.vertical(|ui| {
                     ui.label("trim");
-                    trim_fader(ui, &mut edit.trim_db);
-                    ui.label(format_db(edit.trim_db));
+                    let response = trim_fader(ui, &mut edit.trim_db);
+                    fader_db_readout(ui, &mut edit.trim_db, &response, FaderInputKind::Trim);
                 });
             });
             ui.label(format!(
@@ -277,11 +277,14 @@ pub fn strip_panel(
             }
             ui.horizontal(|ui| {
                 ui.label("pan");
-                ui.add(
+                let pan_resp = ui.add(
                     egui::Slider::new(&mut edit.pan, -1.0..=1.0)
                         .step_by(0.05)
                         .show_value(false),
                 );
+                if pan_resp.double_clicked() {
+                    edit.pan = 0.0;
+                }
                 ui.label(format_pan(edit.pan));
             });
             ui.horizontal(|ui| {
@@ -436,8 +439,8 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 meter_column(ui, view.meters);
                 ui.vertical(|ui| {
                     ui.label("level");
-                    db_fader(ui, &mut edit.fader_db);
-                    ui.label(format_db(edit.fader_db));
+                    let response = db_fader(ui, &mut edit.fader_db);
+                    fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
             });
             ui.label(format!(
@@ -629,8 +632,8 @@ fn eq_controls(
                     ui.set_width(band_w);
                     ui.label(band_caption(*hz));
                     let inactive = EqSettings::flat(sample_rate).band_disabled(index);
-                    band_fader(ui, &mut edit.bands[index], !inactive, fader_w);
-                    ui.label(format!("{:.1}", edit.bands[index]));
+                    let response = band_fader(ui, &mut edit.bands[index], !inactive, fader_w);
+                    fader_eq_readout(ui, &mut edit.bands[index], &response);
                 });
             });
         }
@@ -652,7 +655,7 @@ fn band_caption(hz: f32) -> String {
     }
 }
 
-fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) {
+fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) -> egui::Response {
     let height = 120.0;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
@@ -664,11 +667,11 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) {
         if response.clicked() || response.drag_started() {
             response.request_focus();
         }
-        let notches = wheel_notches(ui, &response);
-        if response.hovered() && response.has_focus() && notches != 0 {
-            *db =
-                (*db + notches as f32 * fader::WHEEL_STEP_DB).clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+        if response.double_clicked() {
+            *db = FaderInputKind::EqBand.clamp_value(fader::home_db());
         }
+        lock_fader_focus(ui, &response);
+        apply_fader_keys(ui, &response, db, FaderInputKind::EqBand);
         if response.dragged() {
             let span = EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB;
             let delta = response.drag_delta().y;
@@ -676,15 +679,11 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) {
                 *db = (*db - delta / height * span).clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
             }
         }
+        db_type_open_on_ctrl(ui, &response);
     }
-    paint_fader(
-        ui,
-        rect,
-        *db,
-        EQ_GAIN_MIN_DB,
-        EQ_GAIN_MAX_DB,
-        active && response.has_focus(),
-    );
+    let focused = active && response.has_focus();
+    paint_fader(ui, rect, *db, EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB, focused);
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
 fn comp_controls(ui: &mut egui::Ui, salt: u64, edit: &mut CompEdit) {
@@ -879,10 +878,225 @@ fn meter_y(rect: egui::Rect, db: f32) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
-/// Vertical dB fader. Drag always moves it. The wheel moves it only when the
-/// pointer is over this fader and the fader has focus. Each raw detent is
-/// [`fader::WHEEL_STEP_DB`].
-fn db_fader(ui: &mut egui::Ui, db: &mut f32) {
+pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type.";
+
+#[derive(Clone, Copy)]
+enum FaderInputKind {
+    Channel,
+    Trim,
+    EqBand,
+}
+
+impl FaderInputKind {
+    fn clamp_value(self, db: f32) -> f32 {
+        match self {
+            FaderInputKind::Channel => fader::sanitize_fader_db(db),
+            FaderInputKind::Trim => {
+                let db = if db.is_finite() { db } else { 0.0 };
+                db.clamp(INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB)
+            }
+            FaderInputKind::EqBand => {
+                let db = if db.is_finite() { db } else { 0.0 };
+                db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
+            }
+        }
+    }
+
+    fn edit_caption(self, db: f32) -> String {
+        match self {
+            FaderInputKind::EqBand => format!("{db:.1}"),
+            _ => format_db(db),
+        }
+    }
+}
+
+fn lock_fader_focus(ui: &mut egui::Ui, response: &egui::Response) {
+    if response.has_focus() {
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+}
+
+fn apply_fader_keys(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    db: &mut f32,
+    kind: FaderInputKind,
+) {
+    if !response.has_focus() {
+        return;
+    }
+    let home = ui.input(|input| input.key_pressed(egui::Key::Home));
+    let fine = ui.input(|input| input.modifiers.shift);
+    let mut notches = 0i32;
+    ui.input(|input| {
+        if input.key_pressed(egui::Key::ArrowUp) || input.key_pressed(egui::Key::ArrowRight) {
+            notches += 1;
+        }
+        if input.key_pressed(egui::Key::ArrowDown) || input.key_pressed(egui::Key::ArrowLeft) {
+            notches -= 1;
+        }
+        if input.key_pressed(egui::Key::PageUp) {
+            notches += fader::FADER_PAGE_NOTCHES;
+        }
+        if input.key_pressed(egui::Key::PageDown) {
+            notches -= fader::FADER_PAGE_NOTCHES;
+        }
+    });
+    ui.input_mut(|input| {
+        let keys = [
+            egui::Key::ArrowUp,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::PageUp,
+            egui::Key::PageDown,
+            egui::Key::Home,
+        ];
+        for key in keys {
+            let _ = input.count_and_consume_key(egui::Modifiers::NONE, key);
+            let _ = input.count_and_consume_key(egui::Modifiers::SHIFT, key);
+        }
+    });
+    if home {
+        *db = kind.clamp_value(fader::home_db());
+        return;
+    }
+    if notches == 0 {
+        return;
+    }
+    match kind {
+        FaderInputKind::Channel => {
+            if fine {
+                *db = fader::apply_nudge_db(*db, notches as f32 * fader::FADER_FINE_STEP_DB);
+            } else {
+                *db = fader::apply_step_notches(*db, notches);
+            }
+        }
+        FaderInputKind::Trim | FaderInputKind::EqBand => {
+            let step = if fine {
+                fader::FADER_FINE_STEP_DB
+            } else {
+                fader::FADER_STEP_DB
+            };
+            *db = kind.clamp_value(*db + notches as f32 * step);
+        }
+    }
+}
+
+fn db_type_open_on_ctrl(ui: &mut egui::Ui, anchor: &egui::Response) {
+    if anchor.clicked() && ui.input(|input| input.modifiers.ctrl) {
+        ui.ctx().data_mut(|data| {
+            *data.get_temp_mut_or_default::<bool>(anchor.id.with("db_type")) = true;
+        });
+    }
+}
+
+fn db_type_popup(
+    ui: &mut egui::Ui,
+    db: &mut f32,
+    anchor: &egui::Response,
+    kind: FaderInputKind,
+    anchor_rect: egui::Rect,
+) {
+    let open_id = anchor.id.with("db_type");
+    let mut open = ui
+        .ctx()
+        .data_mut(|data| *data.get_temp_mut_or_default::<bool>(open_id));
+    if !open {
+        return;
+    }
+    let text_id = open_id.with("text");
+    let ctx = ui.ctx().clone();
+    let mut pending = DbTypeEdit::default();
+    egui::Area::new(open_id.with("editor"))
+        .fixed_pos(anchor_rect.left_bottom() + egui::vec2(0.0, 4.0))
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            ui.set_min_width(140.0);
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label("Type dB");
+                let mut text = ui.ctx().data_mut(|data| {
+                    data.get_temp_mut_or_insert_with(text_id, || kind.edit_caption(*db))
+                        .clone()
+                });
+                let edit = ui.text_edit_singleline(&mut text);
+                ui.ctx()
+                    .data_mut(|data| *data.get_temp_mut_or_default::<String>(text_id) = text);
+                if ui.button("OK").clicked() {
+                    pending.commit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    pending.cancel = true;
+                }
+                if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    pending.commit = true;
+                }
+            });
+        });
+    if pending.commit {
+        let text = ui
+            .ctx()
+            .data(|data| {
+                data.get_temp::<String>(text_id)
+                    .map(|value| value.to_owned())
+            })
+            .unwrap_or_default();
+        if let Some(parsed) = parse_db_label(&text) {
+            *db = kind.clamp_value(parsed);
+        }
+        open = false;
+        ui.ctx().data_mut(|data| data.remove::<String>(text_id));
+    } else if pending.cancel {
+        open = false;
+        ui.ctx().data_mut(|data| data.remove::<String>(text_id));
+    }
+    ui.ctx()
+        .data_mut(|data| *data.get_temp_mut_or_default::<bool>(open_id) = open);
+}
+
+#[derive(Default)]
+struct DbTypeEdit {
+    commit: bool,
+    cancel: bool,
+}
+
+fn fader_db_readout(
+    ui: &mut egui::Ui,
+    db: &mut f32,
+    anchor: &egui::Response,
+    kind: FaderInputKind,
+) {
+    let caption = kind.edit_caption(*db);
+    let readout = ui.selectable_label(false, caption);
+    if readout.clicked() {
+        ui.ctx().data_mut(|data| {
+            *data.get_temp_mut_or_default::<bool>(anchor.id.with("db_type")) = true;
+        });
+    }
+    db_type_popup(ui, db, anchor, kind, readout.rect);
+}
+
+fn fader_eq_readout(ui: &mut egui::Ui, db: &mut f32, anchor: &egui::Response) {
+    let caption = format!("{:.1}", *db);
+    let readout = ui.selectable_label(false, caption);
+    if readout.clicked() {
+        ui.ctx().data_mut(|data| {
+            *data.get_temp_mut_or_default::<bool>(anchor.id.with("db_type")) = true;
+        });
+    }
+    db_type_popup(ui, db, anchor, FaderInputKind::EqBand, readout.rect);
+}
+
+fn db_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let height = 220.0;
     let (rect, response) = allocate_fader(ui, height);
     *db = fader::sanitize_fader_db(*db);
@@ -893,8 +1107,11 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) {
     if response.drag_started() {
         response.request_focus();
     }
-    let notches = wheel_notches(ui, &response);
-    *db = fader::apply_wheel(*db, response.hovered(), response.has_focus(), notches);
+    if response.double_clicked() {
+        *db = FaderInputKind::Channel.clamp_value(fader::home_db());
+    }
+    lock_fader_focus(ui, &response);
+    apply_fader_keys(ui, &response, db, FaderInputKind::Channel);
     if response.dragged() {
         *db = fader::apply_pointer(
             *db,
@@ -904,17 +1121,13 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) {
             },
         );
     }
-    let hovered = response.hovered();
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, FADER_MIN_DB, FADER_MAX_DB, focused);
-    let _ = response.on_hover_text(if hovered && focused {
-        "Wheel changes this fader by 0.5 dB per notch"
-    } else {
-        "Click the fader, then scroll while the pointer is still on it"
-    });
+    db_type_open_on_ctrl(ui, &response);
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
-fn trim_fader(ui: &mut egui::Ui, db: &mut f32) {
+fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let height = 220.0;
     let (rect, response) = allocate_fader(ui, height);
     if !db.is_finite() {
@@ -924,11 +1137,11 @@ fn trim_fader(ui: &mut egui::Ui, db: &mut f32) {
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
-    let notches = wheel_notches(ui, &response);
-    if response.hovered() && response.has_focus() && notches != 0 {
-        *db = (*db + notches as f32 * fader::WHEEL_STEP_DB)
-            .clamp(INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB);
+    if response.double_clicked() {
+        *db = FaderInputKind::Trim.clamp_value(fader::home_db());
     }
+    lock_fader_focus(ui, &response);
+    apply_fader_keys(ui, &response, db, FaderInputKind::Trim);
     if response.dragged() {
         let span = INPUT_GAIN_MAX_DB - INPUT_GAIN_MIN_DB;
         let delta = response.drag_delta().y;
@@ -936,72 +1149,14 @@ fn trim_fader(ui: &mut egui::Ui, db: &mut f32) {
             *db = (*db - delta / height * span).clamp(INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB);
         }
     }
-    let hovered = response.hovered();
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB, focused);
-    let _ = response.on_hover_text(if hovered && focused {
-        "Wheel changes trim by 0.5 dB per notch"
-    } else {
-        "Click the fader, then scroll while the pointer is still on it"
-    });
+    db_type_open_on_ctrl(ui, &response);
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
 fn allocate_fader(ui: &mut egui::Ui, height: f32) -> (egui::Rect, egui::Response) {
     ui.allocate_exact_size(egui::vec2(28.0, height), egui::Sense::click_and_drag())
-}
-
-fn wheel_notches(ui: &mut egui::Ui, response: &egui::Response) -> i32 {
-    let focused = response.has_focus();
-    let hovered = response.hovered();
-    let wheel: Vec<(fader::WheelUnit, f32)> = ui.input(|input| {
-        input
-            .raw
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                egui::Event::MouseWheel { unit, delta, .. } => {
-                    let unit = match unit {
-                        egui::MouseWheelUnit::Line => fader::WheelUnit::Line,
-                        egui::MouseWheelUnit::Point => fader::WheelUnit::Point,
-                        egui::MouseWheelUnit::Page => fader::WheelUnit::Page,
-                    };
-                    Some((unit, delta.y))
-                }
-                _ => None,
-            })
-            .collect()
-    });
-    if hovered && focused {
-        let now = ui.input(|input| input.time);
-        let mut notches = 0;
-        ui.ctx().data_mut(|data| {
-            let accum = data.get_temp_mut_or_default::<fader::WheelAccum>(response.id);
-            for (unit, delta_y) in &wheel {
-                notches += accum.push_at(*unit, *delta_y, now);
-            }
-        });
-        // This fader owns the wheel for every hovered, focused frame. egui
-        // keeps a smoothed delta for a few frames after the raw events stop.
-        // smooth_scroll_delta is what a parent ScrollArea reads. egui 0.36 has
-        // no raw_scroll_delta field; the raw events above are the wheel.
-        ui.input_mut(|input| {
-            if !wheel.is_empty() {
-                input.raw.events.retain(|event| !is_mouse_wheel(event));
-                input.events.retain(|event| !is_mouse_wheel(event));
-            }
-            input.smooth_scroll_delta = egui::Vec2::ZERO;
-        });
-        notches
-    } else {
-        ui.ctx().data_mut(|data| {
-            data.remove_temp::<fader::WheelAccum>(response.id);
-        });
-        0
-    }
-}
-
-fn is_mouse_wheel(event: &egui::Event) -> bool {
-    matches!(event, egui::Event::MouseWheel { .. })
 }
 
 fn paint_fader(
@@ -1041,6 +1196,15 @@ fn paint_fader(
         egui::Color32::from_rgb(176, 176, 184)
     };
     painter.rect_filled(knob, egui::CornerRadius::same(2), color);
+    if focused {
+        let ring = egui::Color32::from_rgb(120, 186, 255);
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(2.0, ring),
+            egui::StrokeKind::Outside,
+        );
+    }
 }
 
 pub(crate) fn format_pan(pan: f32) -> String {
@@ -1067,11 +1231,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fader_input_hint_matches_keyboard_not_scroll() {
+        assert!(!FADER_INPUT_HINT.to_ascii_lowercase().contains("scroll"));
+        assert!(FADER_INPUT_HINT.contains("arrow keys"));
+    }
+
+    #[test]
     fn format_pan_labels_center_and_sides() {
         assert_eq!(format_pan(0.0), "center");
         assert_eq!(format_pan(-0.5), "L 50%");
         assert_eq!(format_pan(0.4), "R 40%");
         assert_eq!(format_pan(f32::NAN), "center");
         assert_eq!(format_pan(2.0), "R 100%");
+    }
+
+    fn run_fader_frame(
+        ctx: &egui::Context,
+        db: &mut f32,
+        mut raw: egui::RawInput,
+        focus: bool,
+    ) -> f32 {
+        raw.viewport_id = egui::ViewportId::ROOT;
+        let mut scroll_y = 0.0f32;
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let response = db_fader(ui, db);
+                if focus {
+                    response.request_focus();
+                }
+                scroll_y = ui.input(|input| input.smooth_scroll_delta.y);
+            });
+        });
+        output.textures_delta.clear();
+        scroll_y
+    }
+
+    #[test]
+    fn fader_db_is_unchanged_by_wheel_and_steps_on_arrow() {
+        let ctx = egui::Context::default();
+        let mut db = -12.0f32;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 800.0));
+        let pointer = egui::pos2(40.0, 200.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        run_fader_frame(&ctx, &mut db, raw, true);
+        assert_eq!(db, -12.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let scroll_y = run_fader_frame(&ctx, &mut db, raw, false);
+        assert_eq!(db, -12.0);
+        assert_ne!(scroll_y, 0.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        run_fader_frame(&ctx, &mut db, raw, false);
+        assert_eq!(db, -11.5);
     }
 }
