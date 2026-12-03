@@ -84,6 +84,7 @@ pub struct ChainEdit {
 pub struct StripEdit {
     pub fader_db: f32,
     pub trim_db: f32,
+    pub pan: f32,
     pub mute: bool,
     pub solo: bool,
     pub remove: bool,
@@ -122,6 +123,7 @@ pub fn strip_panel(
     let mut edit = StripEdit {
         fader_db: strip.fader_db,
         trim_db: strip.input_gain_db,
+        pan: strip.pan,
         mute: strip.mute,
         solo: strip.solo,
         remove: false,
@@ -152,6 +154,15 @@ pub fn strip_panel(
                 format_db(meters.peak.peak_db()),
                 format_db(meters.rms_db)
             ));
+            ui.horizontal(|ui| {
+                ui.label("pan");
+                ui.add(
+                    egui::Slider::new(&mut edit.pan, -1.0..=1.0)
+                        .step_by(0.05)
+                        .show_value(false),
+                );
+                ui.label(format_pan(edit.pan));
+            });
             ui.horizontal(|ui| {
                 ui.toggle_value(&mut edit.mute, "M");
                 ui.toggle_value(&mut edit.solo, "S");
@@ -662,4 +673,37 @@ fn paint_fader(
         egui::Color32::from_rgb(176, 176, 184)
     };
     painter.rect_filled(knob, egui::CornerRadius::same(2), color);
+}
+
+pub(crate) fn format_pan(pan: f32) -> String {
+    let pan = sanitize_pan(pan);
+    if pan.abs() < 0.05 {
+        "center".to_string()
+    } else if pan < 0.0 {
+        format!("L {:.0}%", (-pan * 100.0).round())
+    } else {
+        format!("R {:.0}%", (pan * 100.0).round())
+    }
+}
+
+fn sanitize_pan(pan: f32) -> f32 {
+    if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_pan_labels_center_and_sides() {
+        assert_eq!(format_pan(0.0), "center");
+        assert_eq!(format_pan(-0.5), "L 50%");
+        assert_eq!(format_pan(0.4), "R 40%");
+        assert_eq!(format_pan(f32::NAN), "center");
+        assert_eq!(format_pan(2.0), "R 100%");
+    }
 }

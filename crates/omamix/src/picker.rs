@@ -4,6 +4,7 @@ use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
 use omamix_core::graph::{Scene, Strip};
+use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{CatalogNode, ListedKind, ListedNode, SourceKind};
 
 /// Result of one picker edit.
@@ -38,6 +39,7 @@ pub const SCENE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub enum PickerChoice {
     Default,
     Listed(usize),
+    OtherDesktop,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +83,7 @@ impl Picker {
     pub fn select(&mut self, choice: PickerChoice) {
         match choice {
             PickerChoice::Default => self.selected = PickerChoice::Default,
+            PickerChoice::OtherDesktop => self.selected = PickerChoice::OtherDesktop,
             PickerChoice::Listed(index) if index < self.catalog.len() => {
                 self.selected = PickerChoice::Listed(index);
             }
@@ -178,6 +181,19 @@ impl Picker {
                 true
             }
         })
+    }
+
+    pub fn set_pan(&mut self, id: u64, pan: f32, now: Instant) -> Option<StripParamUpdate> {
+        let pan = clamp_pan(pan);
+        let changed = self.edit_strip(id, now, |strip| {
+            if strip.pan.to_bits() == pan.to_bits() {
+                false
+            } else {
+                strip.pan = pan;
+                true
+            }
+        });
+        changed.then_some(StripParamUpdate::Pan(pan))
     }
 
     pub fn set_master_fader(&mut self, db: f32, now: Instant) -> bool {
@@ -554,6 +570,7 @@ impl Picker {
     fn source_for(&self, choice: PickerChoice) -> Option<SourceKind> {
         match choice {
             PickerChoice::Default => Some(SourceKind::DefaultSource),
+            PickerChoice::OtherDesktop => Some(SourceKind::OtherDesktopAudio),
             PickerChoice::Listed(index) => self.catalog.get(index).map(source_from_listed),
         }
     }
@@ -625,6 +642,14 @@ pub fn choice_label(node: &ListedNode) -> String {
         }
         ListedKind::Device => format!("device {} ({})", node.description, node.node_name),
         ListedKind::App => format!("app {} ({})", node.application_name, node.binary),
+    }
+}
+
+fn clamp_pan(pan: f32) -> f32 {
+    if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -1053,5 +1078,46 @@ mod tests {
         ));
         assert!(!picker.scene().master.eq_enabled);
         assert!((picker.scene().master.eq.band_db()[6] - (-2.0)).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn add_other_desktop_from_picker_at_most_once() {
+        let mut picker = Picker::from_scene(Scene::empty("window"));
+        let now = Instant::now();
+        assert!(picker.add(PickerChoice::OtherDesktop, now));
+        assert!(!picker.add(PickerChoice::OtherDesktop, now));
+        assert_eq!(picker.scene().strips.len(), 1);
+        assert!(matches!(
+            picker.scene().strips[0].source,
+            SourceKind::OtherDesktopAudio
+        ));
+        assert_eq!(picker.scene().strips[0].name, "other");
+    }
+
+    #[test]
+    fn set_pan_clamps_marks_dirty_and_returns_command() {
+        let (mut picker, id, now) = one_strip();
+        assert_eq!(
+            picker.set_pan(id, 0.5, now),
+            Some(StripParamUpdate::Pan(0.5))
+        );
+        assert!((picker.scene().strips[0].pan - 0.5).abs() < 1.0e-6);
+        assert!(picker.is_dirty());
+        assert!(picker.set_pan(id, 0.5, now).is_none());
+        assert_eq!(
+            picker.set_pan(id, 3.0, now),
+            Some(StripParamUpdate::Pan(1.0))
+        );
+        assert_eq!(
+            picker.set_pan(id, f32::NAN, now),
+            Some(StripParamUpdate::Pan(0.0))
+        );
+        let dir = std::env::temp_dir().join(format!("omamix-pan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("scene.toml");
+        omamix_core::save_scene_file(&path, picker.scene()).unwrap();
+        let loaded = omamix_core::load_scene_file(&path).unwrap();
+        assert!((loaded.strips[0].pan - 0.0).abs() < 1.0e-6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

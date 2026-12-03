@@ -583,6 +583,7 @@ impl eframe::App for WindowHost {
                             .collect();
                         let caption = match selected {
                             PickerChoice::Default => "Default source".to_string(),
+                            PickerChoice::OtherDesktop => "other desktop".to_string(),
                             PickerChoice::Listed(index) => labels
                                 .get(index)
                                 .cloned()
@@ -610,6 +611,15 @@ impl eframe::App for WindowHost {
                                     {
                                         self.picker.select(PickerChoice::Listed(index));
                                     }
+                                }
+                                if ui
+                                    .selectable_label(
+                                        selected == PickerChoice::OtherDesktop,
+                                        "other desktop",
+                                    )
+                                    .clicked()
+                                {
+                                    self.picker.select(PickerChoice::OtherDesktop);
                                 }
                             });
                         if ui.button("Add strip").clicked()
@@ -651,6 +661,13 @@ impl eframe::App for WindowHost {
                             }
                             if self.picker.set_solo(id, edit.solo, now) {
                                 changed = true;
+                            }
+                            if let Some(update) = self.picker.set_pan(id, edit.pan, now) {
+                                changed = true;
+                                if let Some(slot) = self.slot_for(id) {
+                                    self.audio
+                                        .submit(EngineCommand::SetStripParam { slot, update });
+                                }
                             }
                             self.note_eq(Some(id), &edit.eq, now, &mut commands, &mut changed);
                             self.note_comp(Some(id), &edit.comp, now, &mut commands, &mut changed);
