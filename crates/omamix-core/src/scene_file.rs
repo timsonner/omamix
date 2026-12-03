@@ -268,7 +268,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), SceneFileError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    fs::create_dir_all(&parent).map_err(SceneFileError::Io)?;
+    crate::ensure_dir(&parent).map_err(SceneFileError::Io)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())

@@ -729,7 +729,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener, ControlError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
+        omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
     let _private = UmaskGuard::private();
@@ -756,7 +756,7 @@ fn lock_socket(path: &Path) -> Result<fs::File, ControlError> {
     if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
+        omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
     let _private = UmaskGuard::private();
@@ -1445,7 +1445,7 @@ pub fn exercise_control_protocol() {
             .unwrap_or(0)
     ));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    omamix_core::ensure_dir(&dir).unwrap();
     let guard = DirGuard(dir.clone());
     let path = dir.join(SOCKET_NAME);
     assert_eq!(socket_path_from(Some(dir.as_os_str())).unwrap(), path);
