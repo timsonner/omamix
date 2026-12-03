@@ -105,6 +105,8 @@ pub struct Levels {
     pub strips: Vec<(u64, f32, f32)>,
     pub strip_gr: Vec<(u64, f32)>,
     pub master_gr: f32,
+    pub master_limit_gr: f32,
+    pub xruns: u64,
     pub sample_rate: u32,
     pub quantum: u32,
     pub strip_slots: Vec<(u64, u16)>,
@@ -131,6 +133,8 @@ impl Levels {
             strips: Vec::new(),
             strip_gr: Vec::new(),
             master_gr: 0.0,
+            master_limit_gr: 0.0,
+            xruns: 0,
             sample_rate: 0,
             quantum: 0,
             strip_slots: Vec::new(),
@@ -159,6 +163,8 @@ impl Clone for Levels {
             strips: self.strips.clone(),
             strip_gr: self.strip_gr.clone(),
             master_gr: self.master_gr,
+            master_limit_gr: self.master_limit_gr,
+            xruns: self.xruns,
             sample_rate: self.sample_rate,
             quantum: self.quantum,
             strip_slots: self.strip_slots.clone(),
@@ -1148,6 +1154,11 @@ fn encode_levels(levels: &Levels) -> String {
     lines.push(format!("master_peak={}", hex_f32(levels.master_peak)));
     lines.push(format!("master_rms={}", hex_f32(levels.master_rms)));
     lines.push(format!("master_gr={}", hex_f32(levels.master_gr)));
+    lines.push(format!(
+        "master_limit_gr={}",
+        hex_f32(levels.master_limit_gr)
+    ));
+    lines.push(format!("xruns={}", levels.xruns));
     lines.push(format!("rate={}", levels.sample_rate));
     lines.push(format!("quantum={}", levels.quantum));
     lines.push(format!(
@@ -1295,6 +1306,10 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.master_rms = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_gr=") {
             levels.master_gr = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("master_limit_gr=") {
+            levels.master_limit_gr = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("xruns=") {
+            levels.xruns = parse_u64(rest)?;
         } else if let Some(rest) = line.strip_prefix("rate=") {
             levels.sample_rate = parse_u32(rest)?;
         } else if let Some(rest) = line.strip_prefix("quantum=") {
@@ -1684,6 +1699,8 @@ fn legacy_levels_body(body: &str) -> bool {
             || line.starts_with("master_peak=")
             || line.starts_with("master_rms=")
             || line.starts_with("master_gr=")
+            || line.starts_with("master_limit_gr=")
+            || line.starts_with("xruns=")
             || line.starts_with("rate=")
             || line.starts_with("quantum=")
             || line.starts_with("default=")
@@ -2088,5 +2105,60 @@ struct DirGuard(PathBuf);
 impl Drop for DirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod levels_protocol_tests {
+    use super::*;
+
+    fn encode_levels_legacy(levels: &Levels) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!("published={}", flag(levels.published)));
+        lines.push(format!("ready={}", flag(levels.catalog_ready)));
+        lines.push(format!(
+            "failure={}",
+            levels
+                .failure
+                .as_deref()
+                .unwrap_or("")
+                .replace(['\n', '\r'], " ")
+        ));
+        lines.push(format!("master_peak={}", hex_f32(levels.master_peak)));
+        lines.push(format!("master_rms={}", hex_f32(levels.master_rms)));
+        lines.push(format!("master_gr={}", hex_f32(levels.master_gr)));
+        lines.push(format!("rate={}", levels.sample_rate));
+        lines.push(format!("quantum={}", levels.quantum));
+        lines.push(format!(
+            "default={}",
+            levels
+                .default_source
+                .as_deref()
+                .unwrap_or("")
+                .replace(['\n', '\r', '\t'], " ")
+        ));
+        lines.join("\n")
+    }
+
+    #[test]
+    fn levels_fail_on_old_round_trip_both_ways() {
+        let legacy = encode_levels_legacy(&Levels::silent());
+        assert!(legacy_levels_body(&legacy), "{legacy}");
+        let from_legacy = decode_levels(&legacy).unwrap();
+        assert_eq!(from_legacy.xruns, 0);
+        assert_eq!(from_legacy.master_limit_gr, 0.0);
+
+        let mut modern = Levels::silent();
+        modern.xruns = 4;
+        modern.master_limit_gr = -1.25;
+        let encoded = encode_levels(&modern);
+        assert!(legacy_levels_body(&encoded), "{encoded}");
+        let round = decode_levels(&encoded).unwrap();
+        assert_eq!(round.xruns, 4);
+        assert!((round.master_limit_gr - -1.25).abs() < 1.0e-6);
+
+        let again = decode_levels(&legacy).unwrap();
+        assert_eq!(again.xruns, 0);
+        assert_eq!(again.master_limit_gr, 0.0);
     }
 }

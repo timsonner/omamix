@@ -146,6 +146,8 @@ pub struct WindowSnapshot {
     pub strip_gr: Vec<(u64, f32)>,
     /// Master compressor gain reduction, in dB.
     pub master_gr: f32,
+    pub master_limit_gr: f32,
+    pub xruns: u64,
     /// Callback rate. 0 until the first process.
     pub sample_rate: u32,
     /// Callback quantum. 0 until the first process.
@@ -168,6 +170,8 @@ struct WindowView {
     strips: Mutex<Vec<(u64, f32, f32)>>,
     strip_gr: Mutex<Vec<(u64, f32)>>,
     master_gr: Mutex<f32>,
+    master_limit_gr: Mutex<f32>,
+    xruns: AtomicU64,
     sample_rate: AtomicU32,
     quantum: AtomicU32,
     strip_slots: Mutex<Vec<(u64, u16)>>,
@@ -189,6 +193,8 @@ impl WindowView {
             strips: Mutex::new(Vec::new()),
             strip_gr: Mutex::new(Vec::new()),
             master_gr: Mutex::new(0.0),
+            master_limit_gr: Mutex::new(0.0),
+            xruns: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
             quantum: AtomicU32::new(0),
             strip_slots: Mutex::new(Vec::new()),
@@ -220,6 +226,8 @@ impl WindowView {
         *lock_mutex(&self.strips) = snap.strips;
         *lock_mutex(&self.strip_gr) = snap.strip_gr;
         *lock_mutex(&self.master_gr) = snap.master_gr;
+        *lock_mutex(&self.master_limit_gr) = snap.master_limit_gr;
+        self.xruns.store(snap.xruns, Ordering::Relaxed);
         self.sample_rate.store(snap.sample_rate, Ordering::Relaxed);
         self.quantum.store(snap.quantum, Ordering::Relaxed);
         *lock_mutex(&self.strip_slots) = snap.strip_slots;
@@ -282,6 +290,8 @@ impl WindowEngine {
             strips: lock_mutex(&self.view.strips).clone(),
             strip_gr: lock_mutex(&self.view.strip_gr).clone(),
             master_gr: *lock_mutex(&self.view.master_gr),
+            master_limit_gr: *lock_mutex(&self.view.master_limit_gr),
+            xruns: self.view.xruns.load(Ordering::Relaxed),
             sample_rate: self.view.sample_rate.load(Ordering::Relaxed),
             quantum: self.view.quantum.load(Ordering::Relaxed),
             strip_slots: lock_mutex(&self.view.strip_slots).clone(),
@@ -1487,73 +1497,87 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     let ready = inner.settle_round >= 3;
     let published = inner.published;
     let strip_muted = muted_strips(&inner);
-    let (master_peak, master_rms, strips, strip_gr, master_gr, sample_rate, quantum, strip_slots) =
-        if let Some(engine) = filter.borrow().as_ref() {
-            let audio = engine.shared();
-            let mut best: HashMap<u64, (f32, f32)> = HashMap::new();
-            let mut reductions: HashMap<u64, f32> = HashMap::new();
-            let mut slots: HashMap<u64, u16> = HashMap::new();
-            for (peer, tap) in &inner.taps {
-                let Some(slot) = tap.slot else {
-                    continue;
-                };
-                let Some(strip) = strip_for_peer(&inner, *peer) else {
-                    continue;
-                };
-                let (peak, rms) = audio.strip_meters.load(slot);
-                let entry = best
-                    .entry(strip.id.0)
-                    .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
-                if peak > entry.0 {
-                    entry.0 = peak;
-                }
-                if rms > entry.1 {
-                    entry.1 = rms;
-                }
-                let reduction = engine.strip_reduction(slot);
-                let gr = reductions.entry(strip.id.0).or_insert(0.0);
-                if reduction < *gr {
-                    *gr = reduction;
-                }
-                if let Ok(slot) = u16::try_from(slot) {
-                    slots.entry(strip.id.0).or_insert(slot);
-                }
+    let (
+        master_peak,
+        master_rms,
+        strips,
+        strip_gr,
+        master_gr,
+        master_limit_gr,
+        xruns,
+        sample_rate,
+        quantum,
+        strip_slots,
+    ) = if let Some(engine) = filter.borrow().as_ref() {
+        let audio = engine.shared();
+        let mut best: HashMap<u64, (f32, f32)> = HashMap::new();
+        let mut reductions: HashMap<u64, f32> = HashMap::new();
+        let mut slots: HashMap<u64, u16> = HashMap::new();
+        for (peer, tap) in &inner.taps {
+            let Some(slot) = tap.slot else {
+                continue;
+            };
+            let Some(strip) = strip_for_peer(&inner, *peer) else {
+                continue;
+            };
+            let (peak, rms) = audio.strip_meters.load(slot);
+            let entry = best
+                .entry(strip.id.0)
+                .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
+            if peak > entry.0 {
+                entry.0 = peak;
             }
-            let mut strips = Vec::new();
-            for (id, (peak, rms)) in best {
-                strips.push((id, peak, rms));
+            if rms > entry.1 {
+                entry.1 = rms;
             }
-            let mut strip_gr = Vec::new();
-            for (id, gr) in reductions {
-                strip_gr.push((id, gr));
+            let reduction = engine.strip_reduction(slot);
+            let gr = reductions.entry(strip.id.0).or_insert(0.0);
+            if reduction < *gr {
+                *gr = reduction;
             }
-            let mut strip_slots = Vec::new();
-            for (id, slot) in slots {
-                strip_slots.push((id, slot));
+            if let Ok(slot) = u16::try_from(slot) {
+                slots.entry(strip.id.0).or_insert(slot);
             }
-            let (master_peak, master_rms) = audio.meter.load();
-            (
-                master_peak,
-                master_rms,
-                strips,
-                strip_gr,
-                engine.master_reduction(),
-                audio.observed_rate.load(Ordering::Relaxed),
-                engine.graph_quantum(),
-                strip_slots,
-            )
-        } else {
-            (
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-                Vec::new(),
-                Vec::new(),
-                0.0,
-                0,
-                0,
-                Vec::new(),
-            )
-        };
+        }
+        let mut strips = Vec::new();
+        for (id, (peak, rms)) in best {
+            strips.push((id, peak, rms));
+        }
+        let mut strip_gr = Vec::new();
+        for (id, gr) in reductions {
+            strip_gr.push((id, gr));
+        }
+        let mut strip_slots = Vec::new();
+        for (id, slot) in slots {
+            strip_slots.push((id, slot));
+        }
+        let (master_peak, master_rms) = audio.meter.load();
+        (
+            master_peak,
+            master_rms,
+            strips,
+            strip_gr,
+            engine.master_comp_reduction(),
+            engine.master_limit_reduction(),
+            engine.callback_over(),
+            audio.observed_rate.load(Ordering::Relaxed),
+            engine.graph_quantum(),
+            strip_slots,
+        )
+    } else {
+        (
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            Vec::new(),
+            Vec::new(),
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        )
+    };
     let scene = inner.scene.clone();
     drop(inner);
     if let Some(control) = &shared.control {
@@ -1571,6 +1595,8 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 strips: strips.clone(),
                 strip_gr: strip_gr.clone(),
                 master_gr,
+                master_limit_gr,
+                xruns,
                 sample_rate,
                 quantum,
                 strip_slots: strip_slots.clone(),
@@ -1600,6 +1626,8 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         strips,
         strip_gr,
         master_gr,
+        master_limit_gr,
+        xruns,
         sample_rate,
         quantum,
         strip_slots,

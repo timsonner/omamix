@@ -8,7 +8,7 @@ use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
 
 use crate::picker::{self, EditResult, EffectCommand, Picker, PickerChoice, SCENE_SAVE_DEBOUNCE};
-use crate::ui::{self, CompEdit, EqEdit, StripMeters, Waveform};
+use crate::ui::{self, CompEdit, EqEdit, LimitEdit, StripMeters, Waveform};
 
 pub struct WindowHost {
     picker: Picker,
@@ -21,6 +21,8 @@ pub struct WindowHost {
     strip_muted: Vec<(u64, bool)>,
     master: StripMeters,
     master_gr: f32,
+    master_limit_gr: f32,
+    xruns: u64,
     sample_rate: u32,
     quantum: u32,
     last_frame: Option<Instant>,
@@ -69,6 +71,8 @@ struct LevelSnap {
     strip_slots: Vec<(u64, u16)>,
     strip_muted: Vec<(u64, bool)>,
     master_gr: f32,
+    master_limit_gr: f32,
+    xruns: u64,
     sample_rate: u32,
     quantum: u32,
     catalog: Vec<omamix_core::route::ListedNode>,
@@ -111,6 +115,8 @@ impl WindowHost {
             strip_muted: Vec::new(),
             master: StripMeters::silent(),
             master_gr: 0.0,
+            master_limit_gr: 0.0,
+            xruns: 0,
             sample_rate: 0,
             quantum: 0,
             last_frame: None,
@@ -294,6 +300,8 @@ impl WindowHost {
             .update(levels.master_peak, levels.master_rms, dt);
         self.master.rms_db = levels.master_rms;
         self.master_gr = levels.master_gr;
+        self.master_limit_gr = levels.master_limit_gr;
+        self.xruns = levels.xruns;
         self.sample_rate = levels.sample_rate;
         self.quantum = levels.quantum;
         self.strip_gr = levels.strip_gr;
@@ -531,6 +539,26 @@ impl WindowHost {
         }
     }
 
+    fn note_limit(
+        &mut self,
+        edit: &LimitEdit,
+        now: Instant,
+        commands: &mut Vec<EffectCommand>,
+        changed: &mut bool,
+    ) {
+        Self::keep(
+            self.picker.set_master_limit_ceiling(edit.ceiling_db, now),
+            commands,
+            changed,
+        );
+        Self::keep(
+            self.picker
+                .set_master_limit_lookahead(edit.lookahead_ms, now),
+            commands,
+            changed,
+        );
+    }
+
     fn note_comp(
         &mut self,
         id: Option<u64>,
@@ -639,6 +667,7 @@ impl WindowHost {
                 EngineCommand::SetStripComp { slot, update }
             }
             EffectCommand::MasterComp(update) => EngineCommand::SetMasterComp(update),
+            EffectCommand::MasterLimit(update) => EngineCommand::SetMasterLimit(update),
             EffectCommand::Chain(chain) => EngineCommand::SetMasterChain(chain),
         };
         self.audio.submit(engine_command);
@@ -813,6 +842,8 @@ impl Audio {
                     strip_slots: snap.strip_slots,
                     strip_muted: snap.strip_muted,
                     master_gr: snap.master_gr,
+                    master_limit_gr: snap.master_limit_gr,
+                    xruns: snap.xruns,
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -842,6 +873,8 @@ impl Audio {
                     strip_slots: snap.strip_slots,
                     strip_muted: snap.strip_muted,
                     master_gr: snap.master_gr,
+                    master_limit_gr: snap.master_limit_gr,
+                    xruns: snap.xruns,
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -862,6 +895,8 @@ impl Audio {
                     strip_slots: Vec::new(),
                     strip_muted: Vec::new(),
                     master_gr: 0.0,
+                    master_limit_gr: 0.0,
+                    xruns: 0,
                     sample_rate: 0,
                     quantum: 0,
                     catalog: Vec::new(),
@@ -949,7 +984,11 @@ impl eframe::App for WindowHost {
             eq: self.picker.scene().master.eq,
             comp: self.picker.scene().master.comp,
             chain: &self.picker.scene().master.chain,
-            reduction_db: self.master_gr,
+            comp_reduction_db: self.master_gr,
+            limit_reduction_db: self.master_limit_gr,
+            xruns: self.xruns,
+            limit_ceiling_db: self.picker.scene().master.limit.ceiling_db(),
+            limit_lookahead_ms: self.picker.scene().master.limit.lookahead_ms(),
             latency_ms,
             sample_rate,
             monitor_mix: self.picker.scene().master.monitor_mix,
@@ -1052,6 +1091,7 @@ impl eframe::App for WindowHost {
             &mut commands,
             &mut changed,
         );
+        self.note_limit(&master_edit.inner.limit, now, &mut commands, &mut changed);
         self.note_chain(&master_edit.inner.chain, now, &mut commands, &mut changed);
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::both()
@@ -1064,6 +1104,7 @@ impl eframe::App for WindowHost {
                         if self.attached {
                             ui.label("mode: attached");
                         }
+                        ui.label(format!("xruns {}", self.xruns));
                         ui.separator();
                         ui.label(self.audio.detail());
                     });

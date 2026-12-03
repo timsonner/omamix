@@ -4,6 +4,7 @@ use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
 use omamix_core::graph::{Scene, Strip, assign_monitor_sink_on_enable};
+use omamix_core::limit::LimitUpdate;
 use omamix_core::nr::scene_delay_samples;
 use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{CatalogNode, ListedKind, ListedNode, ListedSink, SourceKind};
@@ -23,13 +24,20 @@ pub enum EditResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EffectCommand {
     /// Strip EQ field. The window fills the tap slot.
-    StripEq { id: u64, update: EqUpdate },
+    StripEq {
+        id: u64,
+        update: EqUpdate,
+    },
     /// Master EQ field.
     MasterEq(EqUpdate),
     /// Strip compressor field. The window fills the tap slot.
-    StripComp { id: u64, update: CompUpdate },
+    StripComp {
+        id: u64,
+        update: CompUpdate,
+    },
     /// Master compressor field.
     MasterComp(CompUpdate),
+    MasterLimit(LimitUpdate),
     /// Master chain order, bypass, and block settings.
     Chain(Box<MasterChain>),
 }
@@ -663,6 +671,23 @@ impl Picker {
         })
     }
 
+    pub fn set_master_limit_ceiling(&mut self, db: f32, now: Instant) -> EditResult {
+        self.edit_master_limit(now, |limit| {
+            let previous = limit.ceiling_db();
+            limit.set_ceiling_db(db);
+            (limit.ceiling_db() != previous).then_some(LimitUpdate::CeilingDb(limit.ceiling_db()))
+        })
+    }
+
+    pub fn set_master_limit_lookahead(&mut self, ms: f32, now: Instant) -> EditResult {
+        self.edit_master_limit(now, |limit| {
+            let previous = limit.lookahead_ms();
+            limit.set_lookahead_ms(ms);
+            (limit.lookahead_ms() != previous)
+                .then_some(LimitUpdate::LookaheadMs(limit.lookahead_ms()))
+        })
+    }
+
     #[cfg(test)]
     pub fn set_master_chain(&mut self, chain: MasterChain, now: Instant) -> EditResult {
         if self.scene.master.chain == chain {
@@ -785,6 +810,21 @@ impl Picker {
         self.scene.master.sync_chain_params();
         self.touch(now);
         EditResult::Command(EffectCommand::MasterComp(update))
+    }
+
+    fn edit_master_limit(
+        &mut self,
+        now: Instant,
+        edit: impl FnOnce(&mut omamix_core::limit::LimitSettings) -> Option<LimitUpdate>,
+    ) -> EditResult {
+        let update = edit(&mut self.scene.master.limit);
+        let Some(update) = update else {
+            return EditResult::Unchanged;
+        };
+        self.scene.master.limiter_ceiling_dbtp = self.scene.master.limit.ceiling_db();
+        self.scene.master.sync_chain_params();
+        self.touch(now);
+        EditResult::Command(EffectCommand::MasterLimit(update))
     }
 
     fn edit_strip(&mut self, id: u64, now: Instant, edit: impl FnOnce(&mut Strip) -> bool) -> bool {
@@ -1161,6 +1201,42 @@ mod tests {
                 - 24.0)
                 .abs()
                 < 1.0e-5
+        );
+        assert!(picker.is_dirty());
+    }
+
+    #[test]
+    fn limiter_values_clamp() {
+        use omamix_core::limit::{
+            LIMIT_CEILING_MAX_DB, LIMIT_CEILING_MIN_DB, LIMIT_LOOKAHEAD_MAX_MS,
+            LIMIT_LOOKAHEAD_MIN_MS,
+        };
+        let (mut picker, _id, now) = one_strip();
+        assert!(matches!(
+            picker.set_master_limit_ceiling(2.0, now),
+            EditResult::Command(EffectCommand::MasterLimit(LimitUpdate::CeilingDb(db)))
+                if (db - LIMIT_CEILING_MAX_DB).abs() < 1.0e-5
+        ));
+        assert!((picker.scene().master.limit.ceiling_db() - LIMIT_CEILING_MAX_DB).abs() < 1.0e-5);
+        assert!(matches!(
+            picker.set_master_limit_ceiling(-40.0, now),
+            EditResult::Command(_)
+        ));
+        assert!((picker.scene().master.limit.ceiling_db() - LIMIT_CEILING_MIN_DB).abs() < 1.0e-4);
+        assert!(matches!(
+            picker.set_master_limit_lookahead(25.0, now),
+            EditResult::Command(EffectCommand::MasterLimit(LimitUpdate::LookaheadMs(ms)))
+                if (ms - LIMIT_LOOKAHEAD_MAX_MS).abs() < 1.0e-5
+        ));
+        assert!(
+            (picker.scene().master.limit.lookahead_ms() - LIMIT_LOOKAHEAD_MAX_MS).abs() < 1.0e-5
+        );
+        assert!(matches!(
+            picker.set_master_limit_lookahead(-1.0, now),
+            EditResult::Command(_)
+        ));
+        assert!(
+            (picker.scene().master.limit.lookahead_ms() - LIMIT_LOOKAHEAD_MIN_MS).abs() < 1.0e-5
         );
         assert!(picker.is_dirty());
     }
