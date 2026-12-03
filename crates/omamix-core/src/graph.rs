@@ -83,6 +83,7 @@ pub struct MasterBus {
     pub limiter_enabled: bool,
     pub limiter_ceiling_dbtp: f32,
     pub monitor_mix: bool,
+    pub monitor_sink: String,
     pub eq: EqSettings,
     pub comp: CompSettings,
     pub limit: LimitSettings,
@@ -117,6 +118,7 @@ impl Default for MasterBus {
             limiter_enabled: true,
             limiter_ceiling_dbtp: LIMITER_CEILING_DBTP,
             monitor_mix: false,
+            monitor_sink: String::new(),
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
             limit: LimitSettings::master(48_000),
@@ -301,6 +303,83 @@ pub fn owned_output_feeds_mix_mic(output: &OwnedOutput) -> bool {
     !owned_output_properties(output)
         .iter()
         .any(|(key, value)| *key == OMAMIX_OWNED_KEY && *value == "true")
+}
+
+pub const MONITOR_SINK_DEFAULT: &str = "default";
+
+pub const MONITOR_NODE_NAME: &str = "omamix.monitor";
+
+pub fn headphone_node_name(id: u64) -> String {
+    format!("omamix.headphone.{id}")
+}
+
+pub fn monitor_sink_is_empty(sink: &str) -> bool {
+    sink.trim().is_empty()
+}
+
+pub fn assign_monitor_sink_on_enable(master: &mut MasterBus) {
+    if monitor_sink_is_empty(&master.monitor_sink) {
+        master.monitor_sink = MONITOR_SINK_DEFAULT.to_string();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonitorLink {
+    None,
+    Node(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MonitorSinkLock {
+    setting: String,
+    locked: Option<String>,
+}
+
+impl MonitorSinkLock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn locked_name(&self) -> Option<&str> {
+        self.locked.as_deref()
+    }
+
+    pub fn target(&mut self, setting: &str, default_sink: Option<&str>) -> MonitorLink {
+        let setting = setting.trim();
+        if setting != self.setting {
+            self.setting = setting.to_string();
+            self.locked = None;
+        }
+        if setting.is_empty() {
+            self.locked = None;
+            return MonitorLink::None;
+        }
+        if setting == MONITOR_SINK_DEFAULT {
+            if self.locked.is_none()
+                && let Some(name) = default_sink.map(str::trim).filter(|name| !name.is_empty())
+                && !cue_node_is_ours(name)
+            {
+                self.locked = Some(name.to_string());
+            }
+            return match &self.locked {
+                Some(name) => MonitorLink::Node(name.clone()),
+                None => MonitorLink::None,
+            };
+        }
+        if cue_node_is_ours(setting) {
+            self.locked = None;
+            return MonitorLink::None;
+        }
+        self.locked = Some(setting.to_string());
+        MonitorLink::Node(setting.to_string())
+    }
+}
+
+pub fn cue_node_is_ours(name: &str) -> bool {
+    name == route::MIX_MIC_NODE_NAME
+        || name == "omamix.mix-engine"
+        || name == MONITOR_NODE_NAME
+        || name.starts_with("omamix.headphone.")
 }
 
 #[cfg(test)]
@@ -553,5 +632,57 @@ mod tests {
         let master = MasterBus::default();
         assert!(master.limiter_enabled);
         assert_eq!(master.limiter_ceiling_dbtp, -1.0);
+        assert!(master.monitor_sink.is_empty());
+        assert!(!master.monitor_mix);
+    }
+
+    #[test]
+    fn an_empty_monitor_sink_does_not_link_and_default_locks_once() {
+        let mut lock = MonitorSinkLock::new();
+        assert_eq!(lock.target("", Some("speakers")), MonitorLink::None);
+        assert!(lock.locked_name().is_none());
+
+        assert_eq!(lock.target("default", None), MonitorLink::None);
+        assert_eq!(
+            lock.target("default", Some("speakers")),
+            MonitorLink::Node("speakers".into())
+        );
+        assert_eq!(lock.locked_name(), Some("speakers"));
+        assert_eq!(
+            lock.target("default", Some("other-speakers")),
+            MonitorLink::Node("speakers".into())
+        );
+
+        assert_eq!(
+            lock.target("desk", Some("other-speakers")),
+            MonitorLink::Node("desk".into())
+        );
+        assert_eq!(
+            lock.target("default", Some("other-speakers")),
+            MonitorLink::Node("other-speakers".into())
+        );
+        assert_eq!(lock.target("", Some("speakers")), MonitorLink::None);
+        assert!(lock.locked_name().is_none());
+
+        assert_eq!(
+            lock.target("default", Some("omamix.mix-mic")),
+            MonitorLink::None
+        );
+        assert_eq!(
+            lock.target("omamix.monitor", Some("speakers")),
+            MonitorLink::None
+        );
+        assert_eq!(
+            lock.target("omamix.headphone.4", Some("speakers")),
+            MonitorLink::None
+        );
+        assert_eq!(headphone_node_name(4), "omamix.headphone.4");
+
+        let mut master = MasterBus::default();
+        assign_monitor_sink_on_enable(&mut master);
+        assert_eq!(master.monitor_sink, MONITOR_SINK_DEFAULT);
+        master.monitor_sink = "desk".into();
+        assign_monitor_sink_on_enable(&mut master);
+        assert_eq!(master.monitor_sink, "desk");
     }
 }
