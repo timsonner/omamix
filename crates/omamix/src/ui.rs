@@ -670,6 +670,7 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) -> egui
         if response.double_clicked() {
             *db = FaderInputKind::EqBand.clamp_value(fader::home_db());
         }
+        lock_fader_focus(ui, &response);
         apply_fader_keys(ui, &response, db, FaderInputKind::EqBand);
         if response.dragged() {
             let span = EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB;
@@ -682,7 +683,7 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) -> egui
     }
     let focused = active && response.has_focus();
     paint_fader(ui, rect, *db, EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB, focused);
-    response.on_hover_text(FADER_HOVER)
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
 fn comp_controls(ui: &mut egui::Ui, salt: u64, edit: &mut CompEdit) {
@@ -877,7 +878,7 @@ fn meter_y(rect: egui::Rect, db: f32) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
-const FADER_HOVER: &str = "Drag or arrow keys. Shift is 0.1 dB, Page is 6 dB, Home or double-click is 0 dB. Click the readout or Ctrl-click to type.";
+pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type.";
 
 #[derive(Clone, Copy)]
 enum FaderInputKind {
@@ -909,6 +910,21 @@ impl FaderInputKind {
     }
 }
 
+fn lock_fader_focus(ui: &mut egui::Ui, response: &egui::Response) {
+    if response.has_focus() {
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+}
+
 fn apply_fader_keys(
     ui: &mut egui::Ui,
     response: &egui::Response,
@@ -918,10 +934,7 @@ fn apply_fader_keys(
     if !response.has_focus() {
         return;
     }
-    if ui.input(|input| input.key_pressed(egui::Key::Home)) {
-        *db = kind.clamp_value(fader::home_db());
-        return;
-    }
+    let home = ui.input(|input| input.key_pressed(egui::Key::Home));
     let fine = ui.input(|input| input.modifiers.shift);
     let mut notches = 0i32;
     ui.input(|input| {
@@ -938,6 +951,25 @@ fn apply_fader_keys(
             notches -= fader::FADER_PAGE_NOTCHES;
         }
     });
+    ui.input_mut(|input| {
+        let keys = [
+            egui::Key::ArrowUp,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::PageUp,
+            egui::Key::PageDown,
+            egui::Key::Home,
+        ];
+        for key in keys {
+            let _ = input.count_and_consume_key(egui::Modifiers::NONE, key);
+            let _ = input.count_and_consume_key(egui::Modifiers::SHIFT, key);
+        }
+    });
+    if home {
+        *db = kind.clamp_value(fader::home_db());
+        return;
+    }
     if notches == 0 {
         return;
     }
@@ -1078,6 +1110,7 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     if response.double_clicked() {
         *db = FaderInputKind::Channel.clamp_value(fader::home_db());
     }
+    lock_fader_focus(ui, &response);
     apply_fader_keys(ui, &response, db, FaderInputKind::Channel);
     if response.dragged() {
         *db = fader::apply_pointer(
@@ -1091,7 +1124,7 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, FADER_MIN_DB, FADER_MAX_DB, focused);
     db_type_open_on_ctrl(ui, &response);
-    response.on_hover_text(FADER_HOVER)
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
 fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
@@ -1107,6 +1140,7 @@ fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     if response.double_clicked() {
         *db = FaderInputKind::Trim.clamp_value(fader::home_db());
     }
+    lock_fader_focus(ui, &response);
     apply_fader_keys(ui, &response, db, FaderInputKind::Trim);
     if response.dragged() {
         let span = INPUT_GAIN_MAX_DB - INPUT_GAIN_MIN_DB;
@@ -1118,7 +1152,7 @@ fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB, focused);
     db_type_open_on_ctrl(ui, &response);
-    response.on_hover_text(FADER_HOVER)
+    response.on_hover_text(FADER_INPUT_HINT)
 }
 
 fn allocate_fader(ui: &mut egui::Ui, height: f32) -> (egui::Rect, egui::Response) {
@@ -1162,6 +1196,15 @@ fn paint_fader(
         egui::Color32::from_rgb(176, 176, 184)
     };
     painter.rect_filled(knob, egui::CornerRadius::same(2), color);
+    if focused {
+        let ring = egui::Color32::from_rgb(120, 186, 255);
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(2.0, ring),
+            egui::StrokeKind::Outside,
+        );
+    }
 }
 
 pub(crate) fn format_pan(pan: f32) -> String {
@@ -1186,6 +1229,12 @@ fn sanitize_pan(pan: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fader_input_hint_matches_keyboard_not_scroll() {
+        assert!(!FADER_INPUT_HINT.to_ascii_lowercase().contains("scroll"));
+        assert!(FADER_INPUT_HINT.contains("arrow keys"));
+    }
 
     #[test]
     fn format_pan_labels_center_and_sides() {
