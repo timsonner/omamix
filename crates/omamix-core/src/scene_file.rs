@@ -16,6 +16,7 @@ use crate::limit::{LIMIT_CEILING_DEFAULT_DB, LIMIT_LOOKAHEAD_DEFAULT_MS, LimitSe
 use crate::route::{RouteKey, SourceKind, parse_strip_request};
 
 const SCENE_NAME: &str = "scene.toml";
+const SCENES_DIR: &str = "scenes";
 
 #[derive(Debug)]
 pub enum SceneFileError {
@@ -23,6 +24,7 @@ pub enum SceneFileError {
     NoHome,
     Io(std::io::Error),
     Format(String),
+    InvalidPresetName,
 }
 
 impl SceneFileError {
@@ -40,6 +42,7 @@ impl std::fmt::Display for SceneFileError {
             }
             SceneFileError::Io(err) => write!(f, "{err}"),
             SceneFileError::Format(err) => write!(f, "scene file is invalid: {err}"),
+            SceneFileError::InvalidPresetName => write!(f, "scene preset name is invalid"),
         }
     }
 }
@@ -53,20 +56,117 @@ pub fn default_scene_path() -> Result<PathBuf, SceneFileError> {
     )
 }
 
-pub fn scene_config_path(
+pub fn omamix_config_dir(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, SceneFileError> {
     if let Some(xdg) = xdg_config_home.filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("omamix").join(SCENE_NAME));
+        return Ok(PathBuf::from(xdg).join("omamix"));
     }
     let Some(home) = home.filter(|value| !value.is_empty()) else {
         return Err(SceneFileError::NoHome);
     };
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("omamix")
-        .join(SCENE_NAME))
+    Ok(PathBuf::from(home).join(".config").join("omamix"))
+}
+
+pub fn scene_config_path(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, SceneFileError> {
+    Ok(omamix_config_dir(xdg_config_home, home)?.join(SCENE_NAME))
+}
+
+pub fn scenes_config_dir() -> Result<PathBuf, SceneFileError> {
+    scenes_config_dir_with(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub fn scenes_config_dir_with(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, SceneFileError> {
+    Ok(omamix_config_dir(xdg_config_home, home)?.join(SCENES_DIR))
+}
+
+pub fn sanitize_preset_name(name: &str) -> Result<String, SceneFileError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+    {
+        return Err(SceneFileError::InvalidPresetName);
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn scene_preset_path(
+    name: &str,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, SceneFileError> {
+    let stem = sanitize_preset_name(name)?;
+    let dir = scenes_config_dir_with(xdg_config_home, home)?;
+    Ok(dir.join(format!("{stem}.toml")))
+}
+
+pub fn default_scene_preset_path(name: &str) -> Result<PathBuf, SceneFileError> {
+    scene_preset_path(
+        name,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub fn save_scene_preset(name: &str, scene: &Scene) -> Result<(), SceneFileError> {
+    let path = default_scene_preset_path(name)?;
+    let mut copy = scene.clone();
+    copy.name = sanitize_preset_name(name)?;
+    save_scene_file(&path, &copy)
+}
+
+pub fn load_scene_preset(name: &str) -> Result<Scene, SceneFileError> {
+    let path = default_scene_preset_path(name)?;
+    load_scene_file(&path)
+}
+
+pub fn list_scene_presets() -> Result<Vec<String>, SceneFileError> {
+    let dir = scenes_config_dir()?;
+    list_scene_presets_in(&dir)
+}
+
+pub fn list_scene_presets_in(dir: &Path) -> Result<Vec<String>, SceneFileError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(SceneFileError::Io)? {
+        let entry = entry.map_err(SceneFileError::Io)?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if stem.is_empty() {
+            continue;
+        }
+        let label = match load_scene_file(&path) {
+            Ok(scene) if !scene.name.is_empty() => scene.name,
+            _ => stem.to_string(),
+        };
+        names.push(label);
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 pub fn save_scene_file(path: &Path, scene: &Scene) -> Result<(), SceneFileError> {
@@ -900,6 +1000,60 @@ role = "other"
         assert!(text.contains("kind = \"limiter\""));
         let loaded = scene_from_toml(&text).unwrap();
         assert_eq!(loaded.master.chain, scene.master.chain);
+    }
+
+    #[test]
+    fn preset_name_with_spaces_round_trips() {
+        let dir = std::env::temp_dir().join(format!("omamix-preset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scenes")).unwrap();
+        let name = "Voice + OST";
+        let scene = sample_scene();
+        let path =
+            scene_preset_path(name, Some(std::ffi::OsStr::new(dir.as_os_str())), None).unwrap();
+        assert!(path.ends_with("Voice + OST.toml"));
+        save_scene_file(&path, &scene).unwrap();
+        let loaded = load_scene_file(&path).unwrap();
+        assert_eq!(loaded, scene);
+        assert!(sanitize_preset_name(name).unwrap().contains(' '));
+        assert!(sanitize_preset_name("../escape").is_err());
+        assert!(sanitize_preset_name("foo/bar").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_a_missing_preset_does_not_remove_the_live_scene_file() {
+        let dir = std::env::temp_dir().join(format!("omamix-preset-miss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let live = dir.join("scene.toml");
+        let scene = sample_scene();
+        save_scene_file(&live, &scene).unwrap();
+        let before = fs::read_to_string(&live).unwrap();
+        let missing = scene_preset_path("no-such-preset", Some(dir.as_os_str()), None).unwrap();
+        let err = load_scene_file(&missing).unwrap_err();
+        assert!(err.is_missing());
+        let after = fs::read_to_string(&live).unwrap();
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_preset_save_and_load_uses_scenes_dir() {
+        let dir = std::env::temp_dir().join(format!("omamix-preset-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let scene = sample_scene();
+        let path = scene_preset_path("Strudel live", Some(dir.as_os_str()), None).unwrap();
+        let mut stored = scene.clone();
+        stored.name = "Strudel live".into();
+        save_scene_file(&path, &stored).unwrap();
+        assert!(path.is_file());
+        let loaded = load_scene_file(&path).unwrap();
+        assert_eq!(loaded.name, "Strudel live");
+        assert_eq!(loaded.strips, scene.strips);
+        assert_eq!(loaded.master, scene.master);
+        let names = list_scene_presets_in(&dir.join("omamix").join("scenes")).unwrap();
+        assert_eq!(names, vec!["Strudel live".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

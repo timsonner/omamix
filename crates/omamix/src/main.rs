@@ -43,10 +43,11 @@ fn main() -> ExitCode {
             || cli.duration.is_some()
             || cli.save_scene
             || cli.scene.is_some()
+            || cli.scene_name.is_some()
             || !cli.strips.is_empty()
         {
             eprintln!(
-                "omamix: --list does not take --mix-mic, --strips, --monitor-mix, --tone, --duration, --save-scene, or --scene"
+                "omamix: --list does not take --mix-mic, --strips, --monitor-mix, --tone, --duration, --save-scene, --scene, or --scene-name"
             );
             return ExitCode::from(2);
         }
@@ -61,10 +62,11 @@ fn main() -> ExitCode {
         || cli.duration.is_some()
         || cli.save_scene
         || cli.scene.is_some()
+        || cli.scene_name.is_some()
         || !cli.strips.is_empty()
     {
         eprintln!(
-            "omamix: --mix-mic, --strips, --monitor-mix, --tone, --duration, --save-scene, and --scene need --headless"
+            "omamix: --mix-mic, --strips, --monitor-mix, --tone, --duration, --save-scene, --scene, and --scene-name need --headless"
         );
         return ExitCode::from(2);
     }
@@ -92,7 +94,7 @@ omamix [--list]
        [--headless] [--mix-mic] [--duration SECS] [--monitor-mix] [--tone]
        [--strips other] [--strips default]
        [--strips device:NODE] [--strips app:NAME:BINARY]
-       [--save-scene] [--scene PATH]
+       [--save-scene] [--scene PATH] [--scene-name NAME]
 
 --list prints capture devices and application playback streams.
 It does not open a window. Each line is tab-separated. The last field
@@ -122,7 +124,11 @@ A missing default or a missing device name on the command line exits 2.
 The file is $XDG_CONFIG_HOME/omamix/scene.toml, or
 $HOME/.config/omamix/scene.toml when XDG_CONFIG_HOME is unset.
 --scene PATH uses that file instead.
+--scene-name NAME loads a named preset from $XDG_CONFIG_HOME/omamix/scenes/NAME.toml
+or $HOME/.config/omamix/scenes/NAME.toml when XDG_CONFIG_HOME is unset.
+Switching a running systemd omamix service to another preset is not supported yet.
 A headless start with no --strips loads the file when it exists.
+A missing or invalid preset name exits before the audio client starts.
 An unreadable or invalid file prints a warning and starts without it.
 A saved device name that is not on this machine uses the default source
 and prints a warning."
@@ -139,6 +145,7 @@ struct Cli {
     strips: Vec<StripRequest>,
     save_scene: bool,
     scene: Option<PathBuf>,
+    scene_name: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
@@ -152,6 +159,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         strips: Vec::new(),
         save_scene: false,
         scene: None,
+        scene_name: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -188,6 +196,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                     return Err("--scene needs a path".into());
                 }
                 cli.scene = Some(PathBuf::from(value));
+            }
+            "--scene-name" => {
+                index += 1;
+                let value = args.get(index).ok_or("--scene-name needs a name")?;
+                if value.is_empty() {
+                    return Err("--scene-name needs a name".into());
+                }
+                cli.scene_name = Some(value.to_string());
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -254,6 +270,17 @@ fn resolve_scene(cli: &Cli) -> Result<(Scene, bool), String> {
 fn resolve_stored_scene(cli: &Cli) -> Result<(Scene, bool), String> {
     if !cli.strips.is_empty() {
         return Ok((scene_from_cli(cli), false));
+    }
+    if let Some(name) = &cli.scene_name {
+        match omamix_core::load_scene_preset(name) {
+            Ok(mut scene) => {
+                if cli.monitor_mix {
+                    scene.master.monitor_mix = true;
+                }
+                return Ok((scene, true));
+            }
+            Err(err) => return Err(format!("preset \"{name}\": {err}")),
+        }
     }
     let path = match scene_path_for(cli) {
         Ok(path) => path,
@@ -564,6 +591,34 @@ mod cli_tests {
         assert!(!fallback);
         assert_eq!(scene.strips.len(), 1);
         assert!(matches!(scene.strips[0].source, SourceKind::DefaultSource));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_name_loads_a_preset() {
+        let dir = std::env::temp_dir().join(format!("omamix-cli-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", dir.as_os_str());
+        }
+        let mut stored = Scene::empty("preset");
+        stored.strips.push(omamix_core::Strip::new(
+            1,
+            "desk",
+            SourceKind::DefaultSource,
+        ));
+        stored.strips[0].fader_db = -9.0;
+        omamix_core::save_scene_preset("Voice + OST", &stored).unwrap();
+        let cli = parse_args(&args(&["--headless", "--scene-name", "Voice + OST"])).unwrap();
+        let (scene, fallback) = resolve_scene(&cli).unwrap();
+        assert!(fallback);
+        assert_eq!(scene.strips.len(), 1);
+        assert_eq!(scene.strips[0].fader_db, -9.0);
+        let cli = parse_args(&args(&["--headless", "--scene-name", "missing"])).unwrap();
+        assert!(resolve_scene(&cli).is_err());
+        unsafe {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -614,6 +614,13 @@ impl Picker {
         self.dirty_at = None;
     }
 
+    pub fn replace_scene(&mut self, scene: Scene, now: Instant) {
+        self.scene = scene;
+        self.retargeted = false;
+        self.selected = PickerChoice::Default;
+        self.touch(now);
+    }
+
     fn source_for(&self, choice: PickerChoice) -> Option<SourceKind> {
         match choice {
             PickerChoice::Default => Some(SourceKind::DefaultSource),
