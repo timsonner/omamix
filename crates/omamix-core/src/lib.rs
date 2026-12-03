@@ -53,6 +53,55 @@ pub fn test_temp_dir(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("omamix-{label}-{}", std::process::id()))
 }
 
+pub fn ensure_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if current.as_os_str().is_empty() {
+            continue;
+        }
+        if current.is_dir() {
+            grant_owner_traverse(&current)?;
+            continue;
+        }
+        if current.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "not a directory",
+            ));
+        }
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !current.is_dir() {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        grant_owner_traverse(&current)?;
+    }
+    Ok(())
+}
+
+fn grant_owner_traverse(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    if mode & 0o100 != 0 {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, (mode & 0o7777) | 0o100);
+    match std::fs::set_permissions(path, perms) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub use comp::static_reduction_db;
 pub use db::{cubic_to_db, db_to_cubic, db_to_linear, linear_to_db};
 pub use eq::response_db;
@@ -64,3 +113,63 @@ pub use scene_file::{
     sanitize_preset_name, save_scene_file, save_scene_preset, save_scene_preset_at,
     scene_config_path, scene_from_toml, scene_preset_path, scene_to_toml, scenes_config_dir,
 };
+
+#[cfg(test)]
+mod ensure_dir_tests {
+    use super::{ensure_dir, grant_owner_traverse, test_temp_dir};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_bits(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        let mut perms = std::fs::symlink_metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_keeps_setgid_and_adds_only_owner_execute() {
+        let dir = test_temp_dir("ensure-dir-setgid");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o3070);
+        ensure_dir(&dir).unwrap();
+        let mode = mode_bits(&dir);
+        assert!(mode == 0o3170, "mode {mode:05o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_dir_keeps_the_sticky_bit_and_adds_only_owner_execute() {
+        let dir = test_temp_dir("ensure-dir-sticky");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o1000);
+        ensure_dir(&dir).unwrap();
+        let mode = mode_bits(&dir);
+        assert!(mode == 0o1100, "mode {mode:05o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_dir_rejects_a_file_and_keeps_its_mode() {
+        let dir = test_temp_dir("ensure-dir-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note");
+        std::fs::write(&path, b"x").unwrap();
+        set_mode(&path, 0o644);
+        let err = ensure_dir(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        grant_owner_traverse(&path).unwrap();
+        let mode = mode_bits(&path);
+        assert!(mode == 0o644, "mode {mode:05o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -114,6 +114,7 @@ pub struct Levels {
     pub momentary_lufs: f32,
     pub short_term_lufs: f32,
     pub sample_peak: f32,
+    pub integrated_lufs: Option<f32>,
     pub master_scope_l: Vec<f32>,
     pub master_scope_r: Vec<f32>,
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
@@ -142,6 +143,7 @@ impl Levels {
             momentary_lufs: f32::NEG_INFINITY,
             short_term_lufs: f32::NEG_INFINITY,
             sample_peak: f32::NEG_INFINITY,
+            integrated_lufs: None,
             master_scope_l: Vec::new(),
             master_scope_r: Vec::new(),
             strip_scopes: Vec::new(),
@@ -172,6 +174,7 @@ impl Clone for Levels {
             momentary_lufs: self.momentary_lufs,
             short_term_lufs: self.short_term_lufs,
             sample_peak: self.sample_peak,
+            integrated_lufs: self.integrated_lufs,
             master_scope_l: self.master_scope_l.clone(),
             master_scope_r: self.master_scope_r.clone(),
             strip_scopes: self.strip_scopes.clone(),
@@ -208,6 +211,10 @@ impl ControlState {
         self.displays.clear_ask(client);
     }
 
+    pub fn reset_integrated(&self) {
+        self.displays.request_integrated_reset();
+    }
+
     pub fn levels_for_ask(&self, ask: &DisplayAsk) -> Levels {
         let mut levels = self.levels();
         if !ask.wants() {
@@ -218,6 +225,7 @@ impl ControlState {
             levels.momentary_lufs = snap.momentary;
             levels.short_term_lufs = snap.short_term;
             levels.sample_peak = snap.peak;
+            levels.integrated_lufs = snap.integrated;
         }
         if ask.scope {
             levels.master_scope_l = snap.master_l;
@@ -396,6 +404,11 @@ impl ControlClient {
         decode_levels(body)
     }
 
+    pub fn reset_integrated(&mut self) -> Result<(), ControlError> {
+        let reply = self.roundtrip("reset-integrated")?;
+        expect_ok(&reply)
+    }
+
     pub fn submit(&mut self, command: EngineCommand) -> Result<(), ControlError> {
         if matches!(command, EngineCommand::Shutdown) {
             return Err(ControlError::new(
@@ -464,6 +477,10 @@ impl ControlSession {
 
     pub fn set_display(&self, ask: DisplayAsk) {
         *lock(&self.ask) = ask;
+    }
+
+    pub fn reset_integrated(&self) -> Result<(), ControlError> {
+        lock(&self.client).reset_integrated()
     }
 
     pub fn keep_server(&mut self, server: ControlServer) {
@@ -661,6 +678,10 @@ fn dispatch(frame: &str, state: &ControlState, client: u64) -> String {
         state.set_display_ask(client, DisplayAsk::off());
         return format!("levels\n{}", encode_levels(&state.levels()));
     }
+    if frame == "reset-integrated" {
+        state.reset_integrated();
+        return "ok".to_string();
+    }
     if let Some(body) = frame.strip_prefix("levels\n") {
         return match parse_display_ask(body) {
             Ok(ask) => {
@@ -708,7 +729,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener, ControlError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
+        omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
     let _private = UmaskGuard::private();
@@ -735,7 +756,7 @@ fn lock_socket(path: &Path) -> Result<fs::File, ControlError> {
     if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
+        omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
     let _private = UmaskGuard::private();
@@ -1207,6 +1228,10 @@ fn encode_levels_for(levels: &Levels, ask: &DisplayAsk) -> String {
         body.push_str(&format!("short={}", hex_f32(levels.short_term_lufs)));
         body.push('\n');
         body.push_str(&format!("sample_peak={}", hex_f32(levels.sample_peak)));
+        if let Some(integrated) = levels.integrated_lufs {
+            body.push('\n');
+            body.push_str(&format!("integrated_lufs={}", hex_f32(integrated)));
+        }
     }
     if ask.scope {
         body.push('\n');
@@ -1358,6 +1383,8 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.short_term_lufs = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("sample_peak=") {
             levels.sample_peak = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("integrated_lufs=") {
+            levels.integrated_lufs = Some(parse_f32(rest)?);
         } else if let Some(rest) = line.strip_prefix("scope\t") {
             decode_scope_line(rest, &mut levels)?;
         }
@@ -1418,7 +1445,7 @@ pub fn exercise_control_protocol() {
             .unwrap_or(0)
     ));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    omamix_core::ensure_dir(&dir).unwrap();
     let guard = DirGuard(dir.clone());
     let path = dir.join(SOCKET_NAME);
     assert_eq!(socket_path_from(Some(dir.as_os_str())).unwrap(), path);
@@ -2165,7 +2192,7 @@ mod levels_protocol_tests {
         let mut modern = Levels::silent();
         modern.xruns = 2;
         let mut body = encode_levels(&modern);
-        body.push_str("\nintegrated_lufs=-14.0\n");
+        body.push_str("\nfuture_lra=-14.0\n");
         assert!(!legacy_levels_body(&body));
         let decoded = decode_levels(&body).unwrap();
         assert_eq!(decoded.xruns, 2);
@@ -2175,5 +2202,66 @@ mod levels_protocol_tests {
     fn levels_malformed_known_line_errors() {
         let body = "published=1\nmaster_peak=not-a-float\n";
         assert!(decode_levels(body).is_err());
+    }
+
+    #[test]
+    fn levels_integrated_lufs_round_trip() {
+        let legacy = encode_levels_legacy(&Levels::silent());
+        assert!(decode_levels(&legacy).unwrap().integrated_lufs.is_none());
+
+        let mut absent = Levels::silent();
+        absent.momentary_lufs = -20.0;
+        absent.short_term_lufs = -21.0;
+        let encoded_absent = encode_levels_for(
+            &absent,
+            &DisplayAsk {
+                lufs: true,
+                scope: false,
+                strips: Vec::new(),
+            },
+        );
+        assert!(
+            !encoded_absent.contains("integrated_lufs="),
+            "{encoded_absent}"
+        );
+        let decoded_absent = decode_levels(&encoded_absent).unwrap();
+        assert!(decoded_absent.integrated_lufs.is_none());
+        assert!((decoded_absent.momentary_lufs - (-20.0)).abs() < 1.0e-6);
+
+        let mut present = absent;
+        present.integrated_lufs = Some(-23.0);
+        let encoded = encode_levels_for(
+            &present,
+            &DisplayAsk {
+                lufs: true,
+                scope: false,
+                strips: Vec::new(),
+            },
+        );
+        assert!(encoded.contains("integrated_lufs="), "{encoded}");
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(
+            decoded.integrated_lufs.map(f32::to_bits),
+            Some((-23.0f32).to_bits())
+        );
+        let plain = encode_levels(&present);
+        assert!(!plain.contains("integrated_lufs="), "{plain}");
+        assert!(decode_levels(&plain).unwrap().integrated_lufs.is_none());
+
+        let mut bad = encode_levels(&Levels::silent());
+        bad.push_str("\nintegrated_lufs=zz\n");
+        assert!(decode_levels(&bad).is_err());
+    }
+
+    #[test]
+    fn reset_integrated_does_not_queue_an_engine_command() {
+        let queue = crate::rt::CommandQueue::new();
+        let state = ControlState::new(Scene::empty("integrated"), queue.sender());
+        let reply = dispatch("reset-integrated", &state, 1);
+        assert_eq!(reply, "ok");
+        assert!(queue.try_recv().is_none());
+        let unknown = dispatch("command\nreset-integrated", &state, 1);
+        assert!(unknown.starts_with("err\n"), "{unknown}");
+        assert!(queue.try_recv().is_none());
     }
 }

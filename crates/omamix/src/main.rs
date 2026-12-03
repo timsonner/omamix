@@ -406,7 +406,7 @@ fn attach_sine_session() -> Result<(Scene, omamix_pw::ControlSession, Option<Pat
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    omamix_core::ensure_dir(&dir).map_err(|err| err.to_string())?;
     let path = dir.join("omamix.sock");
     let (server, scene) = match omamix_pw::bind_sine_demo(&path) {
         Ok(pair) => pair,
@@ -673,7 +673,7 @@ mod cli_tests {
         let dir =
             omamix_core::test_temp_dir("cli-a_headless_start_without_strips_loads_the_scene_file");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        omamix_core::ensure_dir(&dir).unwrap();
         let path = dir.join("scene.toml");
         let mut stored = Scene::empty("stored");
         stored.strips.push(omamix_core::Strip::new(
@@ -711,7 +711,7 @@ mod cli_tests {
     fn a_bad_scene_file_does_not_fail_the_start() {
         let dir = omamix_core::test_temp_dir("cli-a_bad_scene_file_does_not_fail_the_start");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        omamix_core::ensure_dir(&dir).unwrap();
         let path = dir.join("scene.toml");
         std::fs::write(&path, "{{{").unwrap();
         let cli = parse_args(&args(&["--headless", "--scene", path.to_str().unwrap()])).unwrap();
