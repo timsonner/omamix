@@ -66,6 +66,7 @@ fn main() {
     }
 }
 END
+mkdir -p "$(dirname "$OLD_DIR/$EXAMPLE_REL")" "$(dirname "$ROOT/$EXAMPLE_REL")"
 cp "$SCRATCH/duck_bypass.rs" "$OLD_DIR/$EXAMPLE_REL"
 cp "$SCRATCH/duck_bypass.rs" "$ROOT/$EXAMPLE_REL"
 echo "old $OLD_SHA"
