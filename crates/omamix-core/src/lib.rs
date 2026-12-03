@@ -6,6 +6,7 @@
 pub mod comp;
 pub mod db;
 pub mod dsp;
+pub mod duck;
 pub mod effect;
 pub mod eq;
 pub mod fader;
@@ -49,7 +50,7 @@ pub(crate) fn measured(message: &str) {
 pub use comp::static_reduction_db;
 pub use db::{cubic_to_db, db_to_cubic, db_to_linear, linear_to_db};
 pub use eq::response_db;
-pub use graph::{MasterBus, Scene, Strip, StripId};
+pub use graph::{MasterBus, Scene, Strip, StripId, capture_sidechain_role};
 pub use route::{PlaybackStream, RouteKey, SourceKind};
 pub use scene_file::{
     SceneFileError, default_scene_path, default_scene_preset_path, list_scene_presets,

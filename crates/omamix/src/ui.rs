@@ -6,12 +6,17 @@ use omamix_core::comp::{
     COMP_THRESHOLD_MIN_DB, CompSettings,
 };
 use omamix_core::db::format_db;
+use omamix_core::duck::{
+    DUCK_ATTACK_MAX_MS, DUCK_ATTACK_MIN_MS, DUCK_DEPTH_MAX_DB, DUCK_DEPTH_MIN_DB, DUCK_HOLD_MAX_MS,
+    DUCK_HOLD_MIN_MS, DUCK_RELEASE_MAX_MS, DUCK_RELEASE_MIN_MS, DUCK_THRESHOLD_MAX_DB,
+    DUCK_THRESHOLD_MIN_DB, Ducking,
+};
 use omamix_core::effect::{MasterChain, reorder_move_enabled};
 use omamix_core::eq::{
     EQ_BAND_HZ, EQ_BANDS, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqSettings, HPF_MAX_HZ, HPF_MIN_HZ,
 };
 use omamix_core::fader::{self, FADER_MAX_DB, FADER_MIN_DB};
-use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB};
+use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB, capture_sidechain_role};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
 use omamix_core::route::{ListedSink, SourceKind};
 
@@ -88,9 +93,25 @@ pub struct StripEdit {
     pub mute: bool,
     pub solo: bool,
     pub headphones: bool,
+    pub duck_exclude: bool,
     pub remove: bool,
     pub eq: EqEdit,
     pub comp: CompEdit,
+}
+
+pub struct DuckEdit {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub depth_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub hold_ms: f32,
+    pub sidechain: String,
+}
+
+pub struct DuckChoice {
+    pub role: String,
+    pub label: String,
 }
 
 pub struct MasterEdit {
@@ -100,6 +121,7 @@ pub struct MasterEdit {
     pub eq: EqEdit,
     pub comp: CompEdit,
     pub chain: ChainEdit,
+    pub duck: DuckEdit,
 }
 
 pub struct MasterView<'a> {
@@ -115,6 +137,8 @@ pub struct MasterView<'a> {
     pub monitor_mix: bool,
     pub monitor_sink: &'a str,
     pub sinks: &'a [ListedSink],
+    pub ducking: &'a Ducking,
+    pub sidechains: &'a [DuckChoice],
 }
 
 pub fn strip_panel(
@@ -133,6 +157,7 @@ pub fn strip_panel(
         mute: strip.mute,
         solo: strip.solo,
         headphones: strip.monitor_headphones,
+        duck_exclude: strip.duck_exclude,
         remove: false,
         eq: eq_edit(strip.eq_enabled, strip.eq),
         comp: comp_edit(strip.comp),
@@ -178,6 +203,7 @@ pub fn strip_panel(
                 }
             });
             ui.checkbox(&mut edit.headphones, "Headphones");
+            ui.checkbox(&mut edit.duck_exclude, "Exclude");
             let effects =
                 egui::CollapsingHeader::new("Effects").id_salt(("strip-effects", strip.id.0));
             let effects = if expand_effects {
@@ -285,6 +311,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             move_up: None,
             move_down: None,
         },
+        duck: duck_edit(view.ducking),
     };
     ui.group(|ui| {
         let width = ui.available_width();
@@ -292,6 +319,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         ui.vertical(|ui| {
             ui.set_width(width);
             ui.strong("Master");
+            duck_controls(ui, &mut edit.duck, view.sidechains);
             let was_monitor = edit.monitor_mix;
             ui.checkbox(&mut edit.monitor_mix, "Monitor mix");
             if edit.monitor_mix && !was_monitor && edit.monitor_sink.trim().is_empty() {
@@ -343,6 +371,96 @@ fn eq_edit(enabled: bool, settings: EqSettings) -> EqEdit {
         hpf_hz: settings.hpf_hz(),
         bands: settings.band_db(),
     }
+}
+
+fn duck_edit(ducking: &Ducking) -> DuckEdit {
+    DuckEdit {
+        enabled: ducking.enabled(),
+        threshold_db: ducking.threshold_db(),
+        depth_db: ducking.depth_db(),
+        attack_ms: ducking.attack_ms(),
+        release_ms: ducking.release_ms(),
+        hold_ms: ducking.hold_ms(),
+        sidechain: ducking.sidechain().to_string(),
+    }
+}
+
+pub fn duck_sidechain_choices(strips: &[Strip]) -> Vec<DuckChoice> {
+    let mut choices = vec![DuckChoice {
+        role: String::new(),
+        label: "Auto".to_string(),
+    }];
+    for strip in strips {
+        let Some(role) = capture_sidechain_role(&strip.source) else {
+            continue;
+        };
+        choices.push(DuckChoice {
+            role,
+            label: format!("{} ({})", strip.name, source_label(&strip.source)),
+        });
+    }
+    choices
+}
+
+fn duck_controls(ui: &mut egui::Ui, edit: &mut DuckEdit, choices: &[DuckChoice]) {
+    ui.push_id("ducking", |ui| {
+        ui.checkbox(&mut edit.enabled, "Ducking");
+        let caption = choices
+            .iter()
+            .find(|choice| choice.role == edit.sidechain)
+            .map(|choice| choice.label.as_str())
+            .unwrap_or("Auto");
+        ui.horizontal(|ui| {
+            ui.label("Sidechain");
+            egui::ComboBox::from_id_salt("duck-sidechain")
+                .selected_text(caption)
+                .show_ui(ui, |ui| {
+                    for choice in choices {
+                        if ui
+                            .selectable_label(edit.sidechain == choice.role, choice.label.as_str())
+                            .clicked()
+                        {
+                            edit.sidechain = choice.role.clone();
+                        }
+                    }
+                });
+        });
+        range_slider(
+            ui,
+            "threshold",
+            &mut edit.threshold_db,
+            DUCK_THRESHOLD_MIN_DB..=DUCK_THRESHOLD_MAX_DB,
+            " dB",
+        );
+        range_slider(
+            ui,
+            "depth",
+            &mut edit.depth_db,
+            DUCK_DEPTH_MIN_DB..=DUCK_DEPTH_MAX_DB,
+            " dB",
+        );
+        range_slider(
+            ui,
+            "attack",
+            &mut edit.attack_ms,
+            DUCK_ATTACK_MIN_MS..=DUCK_ATTACK_MAX_MS,
+            " ms",
+        );
+        range_slider(
+            ui,
+            "release",
+            &mut edit.release_ms,
+            DUCK_RELEASE_MIN_MS..=DUCK_RELEASE_MAX_MS,
+            " ms",
+        );
+        range_slider(
+            ui,
+            "hold",
+            &mut edit.hold_ms,
+            DUCK_HOLD_MIN_MS..=DUCK_HOLD_MAX_MS,
+            " ms",
+        );
+    });
 }
 
 fn comp_edit(settings: CompSettings) -> CompEdit {

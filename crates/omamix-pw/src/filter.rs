@@ -14,6 +14,7 @@ use std::sync::atomic::{
 };
 
 use omamix_core::comp::{CompReader, CompSettings, CompUpdate, CompWriter, open as open_comp};
+use omamix_core::duck::{DuckBlock, DuckControl};
 use omamix_core::effect::{ChainReader, ChainWriter, MasterChain, open as open_chain};
 use omamix_core::eq::{EqReader, EqSettings, EqUpdate, EqWriter, open};
 use omamix_core::limit::{
@@ -350,6 +351,7 @@ pub struct ProcessShared {
     limit: RtLimit,
     /// Master chain order. `process` loads it through `&mut ChainReader`.
     chain: RtChain,
+    duck: DuckControl,
     /// Sample rate from the last `process`, so the loop thread can rebuild.
     /// Zero until the first callback.
     pub observed_rate: AtomicU32,
@@ -466,6 +468,7 @@ impl ProcessShared {
                 chain: RtChain {
                     reader: UnsafeCell::new(chain_reader),
                 },
+                duck: DuckControl::new(),
                 observed_rate: AtomicU32::new(0),
                 mixer: RtMixer::new(48_000),
                 meter: AtomicMeter::new(),
@@ -890,6 +893,10 @@ impl MixFilter {
     pub(crate) fn publish_chain(&mut self, chain: &MasterChain) {
         self.chain.publish(chain);
         self.note_process_latency();
+    }
+
+    pub(crate) fn publish_duck(&self, block: DuckBlock) {
+        self.shared.duck.store(block);
     }
 
     /// Publish `chain` and, when a block's settings differ, the compressor
@@ -1549,6 +1556,7 @@ fn mix_resolved_strips(
     let limit = unsafe { &mut *shared.limit.reader_ptr() };
     let chain = unsafe { &mut *shared.chain.reader_ptr() };
     mixer.load_chain(chain);
+    mixer.load_duck(&shared.duck);
     let cue_mask = shared.cue_mask.load(Ordering::Acquire);
     mixer.set_cue_mask(cue_mask);
     mixer.process(

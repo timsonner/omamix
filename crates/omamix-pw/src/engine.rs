@@ -1711,6 +1711,28 @@ fn reapply_strip_controls(shared: &LoopShared, filter: &RefCell<Option<MixFilter
     for (strip, slot) in pairs {
         apply_live_strip(engine, &strip, slot);
     }
+    drop(borrowed);
+    publish_ducking(shared, filter);
+}
+
+fn publish_ducking(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
+    let block = {
+        let inner = shared.inner.borrow();
+        let mut slots = Vec::new();
+        for (peer, tap) in &inner.taps {
+            let Some(slot) = tap.slot else {
+                continue;
+            };
+            let Some(strip) = strip_for_peer(&inner, *peer) else {
+                continue;
+            };
+            slots.push((strip.id.0, slot as u32));
+        }
+        inner.scene.duck_block(&slots)
+    };
+    if let Some(engine) = filter.borrow().as_ref() {
+        engine.publish_duck(block);
+    }
 }
 
 fn apply_live_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
@@ -2616,6 +2638,7 @@ fn ensure_tap(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilter>>>, 
         {
             apply_saved_strip(engine, &strip, slot);
         }
+        publish_ducking(shared, filter);
     }
 
     let ports_ready = peer_ports.is_some() && our_ports.is_some();
@@ -2972,6 +2995,7 @@ fn retire_ports(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         }
     }
     note_budget_event(&mut shared.inner.borrow_mut(), link::BudgetEvent::SlotFreed);
+    publish_ducking(shared, filter);
 }
 
 fn note_budget_event(inner: &mut LoopInner, event: link::BudgetEvent) {

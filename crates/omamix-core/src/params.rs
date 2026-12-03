@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::comp::{CompReader, CompRuntime};
 use crate::db::{self, BelowMin};
 use crate::dsp::balance_gains;
+use crate::duck::{DuckControl, DuckFollow};
 use crate::effect::{self, ChainReader, ChainSnap};
 use crate::eq::{EqReader, EqRuntime};
 use crate::fader;
@@ -506,6 +507,7 @@ pub struct StripMixer {
     chain: ChainSnap,
     sample_rate: u32,
     cue: Option<CueScratch>,
+    duck: DuckFollow,
 }
 
 impl StripMixer {
@@ -524,6 +526,7 @@ impl StripMixer {
             chain: ChainSnap::standard(),
             sample_rate,
             cue: None,
+            duck: DuckFollow::new(),
         }
     }
 
@@ -552,6 +555,10 @@ impl StripMixer {
         if let Some(snap) = reader.poll() {
             self.chain = snap;
         }
+    }
+
+    pub fn load_duck(&mut self, control: &DuckControl) {
+        self.duck.adopt(control.load(), self.sample_rate);
     }
 
     /// Snap slots `0..slots` to the bank's current targets.
@@ -670,6 +677,12 @@ impl StripMixer {
         for frame in 0..frames {
             let mut left = 0.0f32;
             let mut right = 0.0f32;
+            let duck_gain = if self.duck.active() {
+                self.duck
+                    .tick(duck_level(inputs, self.duck.sidechain_slot(), frame))
+            } else {
+                1.0
+            };
             for slot in 0..slots {
                 let gain = self.gains[slot].next(gain_target[slot]);
                 let pan = self.pans[slot].next(pan_target[slot]);
@@ -680,8 +693,12 @@ impl StripMixer {
                 };
                 let (in_l, in_r) = self.eq.tick(slot, frame, in_l, in_r);
                 let (in_l, in_r) = self.comp.tick(slot, in_l, in_r);
-                let y_l = in_l * gain * pan_l;
-                let y_r = in_r * gain * pan_r;
+                let mut y_l = in_l * gain * pan_l;
+                let mut y_r = in_r * gain * pan_r;
+                if duck_gain < 1.0 && self.duck.ducks(slot) {
+                    y_l *= duck_gain;
+                    y_r *= duck_gain;
+                }
                 left += y_l;
                 right += y_r;
                 let y_l = finite_or(y_l, 0.0);
@@ -759,6 +776,7 @@ impl StripMixer {
         }
         let coeff = one_pole_coeff(sample_rate, SMOOTH_TAU_SECS);
         self.sample_rate = sample_rate;
+        self.duck.note_rate(sample_rate);
         for pole in self.gains.iter_mut() {
             pole.set_coeff(coeff);
         }
@@ -780,6 +798,18 @@ fn sample_at(buf: &[f32], frame: usize) -> f32 {
     } else {
         0.0
     }
+}
+
+fn duck_level(inputs: &[Option<StripBlockInput<'_>>], slot: u32, frame: usize) -> f32 {
+    if slot == u32::MAX {
+        return 0.0;
+    }
+    let Some(Some(input)) = inputs.get(slot as usize) else {
+        return 0.0;
+    };
+    sample_at(input.left, frame)
+        .abs()
+        .max(sample_at(input.right, frame).abs())
 }
 
 #[cfg(test)]

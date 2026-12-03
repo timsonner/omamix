@@ -20,6 +20,7 @@ pub use engine::{HeadlessOptions, WindowEngine, run_headless, run_list};
 use std::fmt;
 
 use omamix_core::comp::{self, CompWriter, open as open_comp};
+use omamix_core::duck::DuckBlock;
 use omamix_core::effect::{ChainWriter, MasterChain, open as open_chain};
 use omamix_core::eq::{self, EqWriter, open};
 use omamix_core::graph::Scene;
@@ -47,6 +48,7 @@ pub struct NullEngine {
     comp: CompWriter,
     limit: LimitWriter,
     chain: ChainWriter,
+    duck: DuckBlock,
 }
 
 impl NullEngine {
@@ -59,6 +61,7 @@ impl NullEngine {
             comp: open_comp().0,
             limit: open_limit().0,
             chain: open_chain().0,
+            duck: DuckBlock::bypass(),
         }
     }
 
@@ -140,6 +143,13 @@ impl NullEngine {
             self.comp.apply_master_settings(scene.master.comp);
         }
         self.apply_chain(&scene.master.chain);
+        let slots: Vec<(u64, u32)> = scene
+            .strips
+            .iter()
+            .enumerate()
+            .map(|(index, strip)| (strip.id.0, index as u32))
+            .collect();
+        self.duck = scene.duck_block(&slots);
     }
 
     pub fn is_shut_down(&self) -> bool {
@@ -173,6 +183,10 @@ impl NullEngine {
     /// has `&mut self`.
     pub fn limit(&self) -> &LimitWriter {
         &self.limit
+    }
+
+    pub fn duck(&self) -> DuckBlock {
+        self.duck
     }
 }
 
@@ -357,5 +371,30 @@ mod tests {
         assert_eq!(engine.eq().settings(0).unwrap().band_db(), [0.0; 10]);
         assert_eq!(engine.eq().master_settings().band_db(), [0.0; 10]);
         assert!(!engine.comp().settings(0).unwrap().enabled());
+    }
+
+    #[test]
+    fn replace_scene_publishes_ducking_without_adding_latency() {
+        use omamix_core::graph::{Scene, Strip};
+        use omamix_core::route::SourceKind;
+
+        let mut engine = NullEngine::new();
+        assert!(!engine.duck().enabled());
+        assert_eq!(engine.duck().latency_samples(), 0);
+        let mut scene = Scene::empty("window");
+        scene
+            .strips
+            .push(Strip::new(7, "mic", SourceKind::DefaultSource));
+        scene.ducking.set_enabled(true);
+        scene.ducking.set_threshold_db(-30.0);
+        engine
+            .command_sender()
+            .submit(EngineCommand::ReplaceScene(Box::new(scene)));
+        assert!(!engine.duck().enabled());
+        engine.drive().unwrap();
+        assert!(engine.duck().enabled());
+        assert_eq!(engine.duck().sidechain_slot(), 0);
+        assert!((engine.duck().threshold_db() - (-30.0)).abs() < 1.0e-5);
+        assert_eq!(engine.duck().latency_samples(), 0);
     }
 }
