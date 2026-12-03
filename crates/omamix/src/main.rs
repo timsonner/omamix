@@ -313,17 +313,33 @@ fn attach_default_if_enabled(scene: &mut Scene) {
 }
 
 fn resolve_scene(cli: &Cli) -> Result<(Scene, bool), String> {
-    let (mut scene, fallback) = resolve_stored_scene(cli)?;
+    resolve_scene_with(
+        cli,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn resolve_scene_with(
+    cli: &Cli,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<(Scene, bool), String> {
+    let (mut scene, fallback) = resolve_stored_scene(cli, xdg_config_home, home)?;
     attach_default_if_enabled(&mut scene);
     Ok((scene, fallback))
 }
 
-fn resolve_stored_scene(cli: &Cli) -> Result<(Scene, bool), String> {
+fn resolve_stored_scene(
+    cli: &Cli,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<(Scene, bool), String> {
     if !cli.strips.is_empty() {
         return Ok((scene_from_cli(cli), false));
     }
     if let Some(name) = &cli.scene_name {
-        match omamix_core::load_scene_preset(name) {
+        match omamix_core::load_scene_preset_at(name, xdg_config_home, home) {
             Ok(mut scene) => {
                 if cli.monitor_mix {
                     scene.master.monitor_mix = true;
@@ -364,6 +380,9 @@ fn save_requested_scene(cli: &Cli, scene: &Scene) -> Result<(), String> {
 }
 
 fn attach_session() -> Result<(Scene, omamix_pw::ControlSession, Option<PathBuf>), String> {
+    if std::env::var("OMAMIX_ATTACH_SINE").ok().as_deref() == Some("1") {
+        return attach_sine_session();
+    }
     let path = omamix_pw::default_socket_path().map_err(|err| err.to_string())?;
     let mut client = omamix_pw::ControlClient::connect(&path).map_err(|err| err.to_string())?;
     let scene = client.hello().map_err(|err| err.to_string())?;
@@ -376,6 +395,38 @@ fn attach_session() -> Result<(Scene, omamix_pw::ControlSession, Option<PathBuf>
         }
     };
     Ok((scene, session, scene_path))
+}
+
+fn attach_sine_session() -> Result<(Scene, omamix_pw::ControlSession, Option<PathBuf>), String> {
+    let dir = std::env::temp_dir().join(format!(
+        "omamix-sine-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let path = dir.join("omamix.sock");
+    let (server, scene) = match omamix_pw::bind_sine_demo(&path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err.to_string());
+        }
+    };
+    let client = match omamix_pw::ControlClient::connect(&path) {
+        Ok(client) => client,
+        Err(err) => {
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err.to_string());
+        }
+    };
+    let mut session = omamix_pw::ControlSession::start(client);
+    session.keep_server(server);
+    session.cleanup_dir(dir);
+    Ok((scene, session, None))
 }
 
 fn run_headless(cli: Cli) -> ExitCode {
@@ -679,9 +730,6 @@ mod cli_tests {
     fn scene_name_loads_a_preset() {
         let dir = std::env::temp_dir().join(format!("omamix-cli-preset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", dir.as_os_str());
-        }
         let mut stored = Scene::empty("preset");
         stored.strips.push(omamix_core::Strip::new(
             1,
@@ -689,17 +737,15 @@ mod cli_tests {
             SourceKind::DefaultSource,
         ));
         stored.strips[0].fader_db = -9.0;
-        omamix_core::save_scene_preset("Voice + OST", &stored).unwrap();
+        omamix_core::save_scene_preset_at("Voice + OST", &stored, Some(dir.as_os_str()), None)
+            .unwrap();
         let cli = parse_args(&args(&["--headless", "--scene-name", "Voice + OST"])).unwrap();
-        let (scene, fallback) = resolve_scene(&cli).unwrap();
+        let (scene, fallback) = resolve_scene_with(&cli, Some(dir.as_os_str()), None).unwrap();
         assert!(fallback);
         assert_eq!(scene.strips.len(), 1);
         assert_eq!(scene.strips[0].fader_db, -9.0);
         let cli = parse_args(&args(&["--headless", "--scene-name", "missing"])).unwrap();
-        assert!(resolve_scene(&cli).is_err());
-        unsafe {
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
+        assert!(resolve_scene_with(&cli, Some(dir.as_os_str()), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

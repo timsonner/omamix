@@ -1455,6 +1455,71 @@ mod tests {
         );
         a_rate_change_drops_the_previous_window();
         non_finite_samples_do_not_move_the_reading();
+        short_term_window_is_three_seconds();
+    }
+
+    fn short_term_window_is_three_seconds() {
+        let rate = 48_000u32;
+        let (loud_l, loud_r) = stereo_sine(rate, 1000.0, 0.1, 4.0);
+        let quiet_amp = 0.1 * 10f32.powf(-6.0 / 20.0);
+        let (quiet_l, quiet_r) = stereo_sine(rate, 1000.0, quiet_amp, 4.0);
+        let mut reader = crate::loudness::LoudnessReader::new();
+        feed(&mut reader, rate, &loud_l, &loud_r);
+        let settled = reader.reading();
+        assert!(within(settled.short_term_lufs, -20.0));
+        let frames_25 = rate as usize * 5 / 2;
+        let frames_35 = rate as usize * 7 / 2;
+        feed(
+            &mut reader,
+            rate,
+            &quiet_l[..frames_25],
+            &quiet_r[..frames_25],
+        );
+        let mid = reader.reading();
+        assert!(
+            within(mid.momentary_lufs, -26.0),
+            "momentary at 2.5s {}",
+            mid.momentary_lufs
+        );
+        assert!(
+            (mid.short_term_lufs - (-26.0)).abs() > 1.0,
+            "2.5s short-term still holds the previous level, got {}",
+            mid.short_term_lufs
+        );
+        assert!(
+            (mid.short_term_lufs - (-20.0)).abs() > 1.0,
+            "2.5s short-term has moved off the old level, got {}",
+            mid.short_term_lufs
+        );
+        let blend = -24.2;
+        assert!(
+            (mid.short_term_lufs - blend).abs() < 0.8,
+            "2.5s short-term blend {blend}, got {}",
+            mid.short_term_lufs
+        );
+        assert!(
+            (mid.short_term_lufs - (blend - 1.5)).abs() > 0.8,
+            "a 1.5 dB miss of the blend must fail, got {}",
+            mid.short_term_lufs
+        );
+        let rest = frames_35 - frames_25;
+        feed(
+            &mut reader,
+            rate,
+            &quiet_l[frames_25..frames_25 + rest],
+            &quiet_r[frames_25..frames_25 + rest],
+        );
+        let late = reader.reading();
+        assert!(
+            within(late.short_term_lufs, -26.0),
+            "3.5s short-term {}",
+            late.short_term_lufs
+        );
+        assert!(
+            within(late.momentary_lufs, -26.0),
+            "3.5s momentary {}",
+            late.momentary_lufs
+        );
     }
 
     fn a_rate_change_drops_the_previous_window() {

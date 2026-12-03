@@ -459,6 +459,10 @@ impl ProcessShared {
         self.scopes.discard_strips();
     }
 
+    pub(crate) fn discard_strip_scope(&self, slot: usize) {
+        self.scopes.request_discard(slot);
+    }
+
     pub(crate) fn callback_summary(&self) -> (u32, u32, u32, u64, u64) {
         let n = self.callback_index.load(Ordering::Relaxed);
         let len = self.callback_us.len();
