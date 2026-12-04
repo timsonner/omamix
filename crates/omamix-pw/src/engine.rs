@@ -84,6 +84,7 @@ pub struct HeadlessOptions {
     /// measure this node. Off leaves the mix as the sum of the taps.
     pub tone: bool,
     pub fallback_missing_devices: bool,
+    pub scene_path: Option<std::path::PathBuf>,
 }
 
 /// Identifiers printed once the filter node is in the graph.
@@ -385,6 +386,7 @@ pub fn open_window_engine(scene: Scene) -> Result<WindowEngine, EngineError> {
         publish_mix_mic: true,
         tone: false,
         fallback_missing_devices: true,
+        scene_path: None,
     };
     let view_thread = Arc::clone(&view);
     let thread = std::thread::Builder::new()
@@ -411,6 +413,8 @@ pub fn open_window_engine(scene: Scene) -> Result<WindowEngine, EngineError> {
     })
 }
 
+const SCENE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
 /// Open a client only when `publish_mix_mic` is set. Blocks until shutdown.
 pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineError> {
     if !options.publish_mix_mic {
@@ -429,6 +433,7 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
 
     let duration = options.duration;
     let tone = options.tone;
+    let scene_path = options.scene_path.clone();
     let control_thread = Arc::clone(&control);
     let thread = std::thread::Builder::new()
         .name("omamix-pw".into())
@@ -490,6 +495,13 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
+        }
+        if let Some(path) = &scene_path
+            && let Some(scene) = control.take_autosave(SCENE_SAVE_DEBOUNCE)
+            && let Err(err) = omamix_core::save_scene_file(path, &scene)
+        {
+            eprintln!("omamix: save failed: {err}");
+            control.mark_scene_dirty();
         }
     }
 
@@ -657,6 +669,7 @@ pub fn run_list() -> Result<String, EngineError> {
         publish_mix_mic: false,
         tone: false,
         fallback_missing_devices: false,
+        scene_path: None,
     };
     let thread = std::thread::Builder::new()
         .name("omamix-pw".into())
@@ -943,6 +956,66 @@ fn pw_thread(
     drop(mainloop);
 }
 
+fn remember_strip_param(inner: &mut LoopInner, slot: u16, update: StripParamUpdate) {
+    let Some(index) = strip_index_for_param(inner, slot) else {
+        return;
+    };
+    let Some(strip) = inner.scene.strips.get_mut(index) else {
+        return;
+    };
+    let _ = omamix_core::params::apply_strip_update(strip, update);
+}
+
+fn strip_index_for_param(inner: &LoopInner, slot: u16) -> Option<usize> {
+    if let Some(index) = dsp_strip_index(inner, slot) {
+        return Some(index);
+    }
+    let index = usize::from(slot);
+    (index < inner.scene.strips.len()).then_some(index)
+}
+
+fn dsp_strip_index(inner: &LoopInner, slot: u16) -> Option<usize> {
+    let slot = usize::from(slot);
+    let peer = inner
+        .taps
+        .iter()
+        .find_map(|(peer, tap)| (tap.slot == Some(slot)).then_some(*peer))?;
+    let strip = strip_for_peer(inner, peer)?;
+    inner
+        .scene
+        .strips
+        .iter()
+        .position(|item| item.id == strip.id)
+}
+
+fn extra_tap_slots(inner: &LoopInner, slot: u16) -> Vec<u16> {
+    let Some(index) = strip_index_for_param(inner, slot) else {
+        return Vec::new();
+    };
+    let Some(id) = inner.scene.strips.get(index).map(|strip| strip.id.0) else {
+        return Vec::new();
+    };
+    let peers: Vec<(u32, usize)> = inner
+        .taps
+        .iter()
+        .filter_map(|(peer, tap)| tap.slot.map(|tap_slot| (*peer, tap_slot)))
+        .filter(|(_, tap_slot)| *tap_slot != usize::from(slot))
+        .collect();
+    let mut taps = Vec::new();
+    for (peer, tap_slot) in peers {
+        let Some(strip) = strip_for_peer(inner, peer) else {
+            continue;
+        };
+        if strip.id.0 != id {
+            continue;
+        }
+        if let Ok(narrow) = u16::try_from(tap_slot) {
+            taps.push(narrow);
+        }
+    }
+    taps
+}
+
 fn apply_loop_msg(
     msg: &LoopMsg,
     shared: &LoopShared,
@@ -971,8 +1044,17 @@ fn apply_loop_msg(
             false
         }
         LoopMsg::SetStripParam { slot, update } => {
+            let extra = {
+                let mut inner = shared.inner.borrow_mut();
+                remember_strip_param(&mut inner, *slot, *update);
+                extra_tap_slots(&inner, *slot)
+            };
             if let Some(filter) = filter.borrow().as_ref() {
-                filter.shared().strips.apply(*slot, *update);
+                let bank = filter.shared();
+                let _ = bank.strips.apply(*slot, *update);
+                for tap in extra {
+                    let _ = bank.strips.apply(tap, *update);
+                }
             }
             false
         }
@@ -1661,6 +1743,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 master_scope_r: Vec::new(),
                 strip_scopes: Vec::new(),
                 strip_routes: strip_routes.clone(),
+                scene_epoch: 0,
             },
         );
         control.discard_if_idle();

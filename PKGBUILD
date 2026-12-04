@@ -47,6 +47,7 @@ check() {
 package() {
   cd "$srcdir/omamix"
   install -Dm755 "$srcdir/target/release/omamix" "$pkgdir/usr/bin/omamix"
+  install -Dm755 "$srcdir/target/release/omactl" "$pkgdir/usr/bin/omactl"
   install -Dm644 packaging/omamix.desktop "$pkgdir/usr/share/applications/omamix.desktop"
   install -Dm644 packaging/omamix.service "$pkgdir/usr/lib/systemd/user/omamix.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

@@ -191,6 +191,16 @@ impl Picker {
         })
     }
 
+    pub fn adopt_strip_mutes(&mut self, mutes: &[(u64, bool)], now: Instant) -> bool {
+        let mut changed = false;
+        for (id, mute) in mutes {
+            if self.set_mute(*id, *mute, now) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn set_headphones(&mut self, id: u64, on: bool, now: Instant) -> bool {
         let changed = self.edit_strip(id, now, |strip| {
             if strip.monitor_headphones == on {
@@ -1061,6 +1071,22 @@ mod tests {
         assert_eq!(loaded.master.fader_db(), -3.0);
         assert!(matches!(loaded.strips[0].source, SourceKind::DefaultSource));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remote_mute_marks_the_live_scene_dirty() {
+        let mut picker = Picker::from_scene(Scene::empty("window"));
+        let now = Instant::now();
+        assert!(picker.add(PickerChoice::Default, now));
+        let id = picker.scene().strips[0].id.0;
+        picker.mark_saved();
+        assert!(!picker.is_dirty());
+        assert!(!picker.scene().strips[0].mute);
+        assert!(picker.adopt_strip_mutes(&[(id, true)], now));
+        assert!(picker.scene().strips[0].mute);
+        assert!(picker.is_dirty());
+        assert!(picker.save_due(now + SCENE_SAVE_DEBOUNCE, SCENE_SAVE_DEBOUNCE));
+        assert!(!picker.adopt_strip_mutes(&[(id, true)], now));
     }
 
     fn one_strip() -> (Picker, u64, Instant) {

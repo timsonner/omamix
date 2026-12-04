@@ -43,6 +43,8 @@ pub struct WindowHost {
     shot_started: Option<Instant>,
     shot_requested: bool,
     tone_seeded: bool,
+    remote_epoch: Option<u64>,
+    seen_epoch: Option<u64>,
 }
 
 enum Audio {
@@ -160,6 +162,8 @@ impl WindowHost {
             shot_started: None,
             shot_requested: false,
             tone_seeded: false,
+            remote_epoch: None,
+            seen_epoch: None,
         }
     }
 
@@ -285,6 +289,7 @@ impl WindowHost {
             .map(|strip| strip.id.0)
             .collect();
         self.audio.set_display(show_lufs, show_scope, strip_ids);
+        self.remote_epoch = self.audio.scene_epoch();
         let mut pull = ScopePull {
             take_master: show_lufs || show_scope,
             take_strips: show_scope,
@@ -709,6 +714,51 @@ impl WindowHost {
         self.audio.submit_scene(self.picker.scene());
     }
 
+    fn pull_remote_mutes(&mut self, now: Instant) {
+        if let Some(epoch) = self.audio.scene_epoch() {
+            self.remote_epoch = Some(epoch);
+        }
+        let Some(epoch) = self.remote_epoch else {
+            return;
+        };
+        if self.seen_epoch == Some(epoch) {
+            return;
+        }
+        let Some(scene) = self.audio.fetch_scene() else {
+            return;
+        };
+        let pairs: Vec<(u64, bool)> = scene
+            .strips
+            .iter()
+            .map(|strip| (strip.id.0, strip.mute))
+            .collect();
+        let _ = self.picker.adopt_strip_mutes(&pairs, now);
+        self.seen_epoch = Some(epoch);
+    }
+
+    fn paint_header_mic(&mut self, ui: &mut egui::Ui, now: Instant, changed: &mut bool) {
+        let mic = ui::header_mic_from_scene(self.picker.scene());
+        let Some(mute) = ui::header_mic_control(ui, &mic) else {
+            return;
+        };
+        let Ok(index) = omamix_core::graph::resolve_mic_strip(&self.picker.scene().strips, None)
+        else {
+            return;
+        };
+        let Some(id) = self
+            .picker
+            .scene()
+            .strips
+            .get(index)
+            .map(|strip| strip.id.0)
+        else {
+            return;
+        };
+        if self.picker.set_mute(id, mute, now) {
+            *changed = true;
+        }
+    }
+
     fn save_if_due(&mut self, now: Instant) {
         if !self.picker.save_due(now, SCENE_SAVE_DEBOUNCE) {
             return;
@@ -937,6 +987,20 @@ impl Audio {
         }
     }
 
+    fn scene_epoch(&self) -> Option<u64> {
+        match self {
+            Audio::Remote(session) => Some(session.levels().scene_epoch),
+            _ => None,
+        }
+    }
+
+    fn fetch_scene(&self) -> Option<Scene> {
+        match self {
+            Audio::Remote(session) => session.hello().ok(),
+            _ => None,
+        }
+    }
+
     fn reset_integrated(&self) {
         if let Audio::Remote(session) = self {
             let _ = session.reset_integrated();
@@ -1006,6 +1070,7 @@ impl eframe::App for WindowHost {
             .unwrap_or(0.0);
         self.last_frame = Some(now);
         self.sync_levels(dt);
+        self.pull_remote_mutes(now);
         self.save_if_due(now);
         let mut changed = false;
         let mut commands = Vec::new();
@@ -1141,6 +1206,7 @@ impl eframe::App for WindowHost {
                     ui.horizontal(|ui| {
                         ui.heading("omamix");
                         ui.label(format!("engine: {}", self.audio.name()));
+                        self.paint_header_mic(ui, now, &mut changed);
                         if self.attached {
                             ui.label("mode: attached");
                         }
@@ -1341,6 +1407,7 @@ impl eframe::App for WindowHost {
                 });
         });
         if changed {
+            self.pull_remote_mutes(now);
             for command in commands {
                 self.submit_effect(command);
             }
