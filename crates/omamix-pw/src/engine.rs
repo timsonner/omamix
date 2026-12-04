@@ -56,8 +56,8 @@ use omamix_core::link::{self, LinkPhase, PortEndpoint};
 use omamix_core::metadata::{self, DefaultDeviceObservation};
 use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{
-    self, LinkEdge, LoopGraph, MIX_MIC_NODE_NAME, NodeIdentity, NodeRef, OwnClient, PlaybackStream,
-    SourceKind,
+    self, LinkEdge, LoopGraph, MIX_MIC_NODE_NAME, MIX_MINUS_NODE_NAME, NodeIdentity, NodeRef,
+    OwnClient, PlaybackStream, SourceKind,
 };
 use pipewire as pw;
 use pw::properties::PropertiesBox;
@@ -863,6 +863,10 @@ fn pw_thread(
             adapter: None,
             desktop: None,
             desktop_node: None,
+            mix_minus: None,
+            mix_minus_node: None,
+            minus_link_keys: Vec::new(),
+            minus_saw_edges: false,
             metadata: None,
             metadata_listener: None,
             routes: desktop_route::DesktopRoutes::new(),
@@ -1404,6 +1408,10 @@ struct LoopInner {
     adapter: Option<pw::node::Node>,
     desktop: Option<pw::node::Node>,
     desktop_node: Option<u32>,
+    mix_minus: Option<pw::node::Node>,
+    mix_minus_node: Option<u32>,
+    minus_link_keys: Vec<u64>,
+    minus_saw_edges: bool,
     metadata: Option<pw::metadata::Metadata>,
     metadata_listener: Option<pw::metadata::MetadataListener>,
     routes: desktop_route::DesktopRoutes,
@@ -1622,6 +1630,7 @@ fn tick(
         return true;
     }
     link_engine(shared);
+    sync_mix_minus(shared, filter);
     reconcile(shared, filter);
     {
         let mut inner = shared.inner.borrow_mut();
@@ -1732,6 +1741,12 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     let mix_mic_listeners = mix_mic_listeners(&inner);
     let scene = inner.scene.clone();
     drop(inner);
+    let publish_mix_minus = scene.master.publish_mix_minus;
+    let mix_minus_exclude: Vec<(u64, bool)> = scene
+        .strips
+        .iter()
+        .map(|strip| (strip.id.0, strip.mix_minus_exclude))
+        .collect();
     if let Some(control) = &shared.control {
         control.publish(
             scene,
@@ -1763,6 +1778,9 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 strip_routes: strip_routes.clone(),
                 scene_epoch: 0,
                 mix_mic_listeners,
+                publish_mix_minus,
+                mix_minus_exclude,
+                mix_minus_known: true,
             },
         );
         control.discard_if_idle();
@@ -2081,6 +2099,10 @@ fn apply_live_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
     let _ = bank
         .strips
         .apply(slot, StripParamUpdate::Enabled(strip.enabled));
+    let _ = bank.strips.apply(
+        slot,
+        StripParamUpdate::MixMinusExclude(strip.mix_minus_exclude),
+    );
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
     engine.set_strip_nr(slot, strip.nr_enabled, strip.nr_mix);
@@ -2232,6 +2254,9 @@ fn note_remove(shared: &LoopShared, id: u32) {
     }
     if inner.desktop_node == Some(id) {
         inner.desktop_node = None;
+    }
+    if inner.mix_minus_node == Some(id) {
+        inner.mix_minus_node = None;
     }
     if inner.clients.remove(&id).is_some() {
         route::forget_client(&mut inner.unlinked_clients, id);
@@ -2852,6 +2877,7 @@ fn wanted_peers(inner: &LoopInner) -> Vec<u32> {
                     }
                     if inner.nodes.get(&id).is_some_and(|node| {
                         node.identity.node_name == desktop_route::DESKTOP_NODE_NAME
+                            || node.identity.node_name == MIX_MINUS_NODE_NAME
                     }) {
                         continue;
                     }
@@ -2880,11 +2906,10 @@ fn wanted_peers(inner: &LoopInner) -> Vec<u32> {
             .other_desktop_streams(&streams, Some(&own), Some(&graph))
         {
             if let Some(id) = stream.node_id {
-                if inner
-                    .nodes
-                    .get(&id)
-                    .is_some_and(|node| node.identity.node_name == desktop_route::DESKTOP_NODE_NAME)
-                {
+                if inner.nodes.get(&id).is_some_and(|node| {
+                    node.identity.node_name == desktop_route::DESKTOP_NODE_NAME
+                        || node.identity.node_name == MIX_MINUS_NODE_NAME
+                }) {
                     continue;
                 }
                 peers.push(id);
@@ -2913,7 +2938,10 @@ fn push_named_device(
         if !route::is_capture_device_class(&node.identity.media_class) {
             continue;
         }
-        if node.identity.omamix_owned || node.identity.node_name == MIX_MIC_NODE_NAME {
+        if node.identity.omamix_owned
+            || node.identity.node_name == MIX_MIC_NODE_NAME
+            || node.identity.node_name == MIX_MINUS_NODE_NAME
+        {
             continue;
         }
         if inner.filter_node == Some(*id) {
@@ -3232,6 +3260,12 @@ fn note_owned_ids(inner: &mut LoopInner) {
         inner.desktop_node,
         own_id,
         desktop_route::DESKTOP_NODE_NAME,
+    );
+    inner.mix_minus_node = select_owned_id(
+        &inner.nodes,
+        inner.mix_minus_node,
+        own_id,
+        MIX_MINUS_NODE_NAME,
     );
 }
 
@@ -3713,6 +3747,11 @@ fn apply_saved_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
     }
     if !strip.enabled {
         let _ = bank.strips.apply(slot, StripParamUpdate::Enabled(false));
+    }
+    if strip.mix_minus_exclude {
+        let _ = bank
+            .strips
+            .apply(slot, StripParamUpdate::MixMinusExclude(true));
     }
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
@@ -4436,6 +4475,132 @@ fn drop_desktop(shared: &LoopShared) {
     inner.desktop_node = None;
 }
 
+fn sync_mix_minus(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilter>>>) {
+    let want = {
+        let inner = shared.inner.borrow();
+        inner.scene.master.publish_mix_minus && inner.published && !inner.quit
+    };
+    {
+        let mut borrowed = filter.borrow_mut();
+        if let Some(engine) = borrowed.as_mut() {
+            engine.set_publish_mix_minus(want);
+        }
+    }
+    if want {
+        ensure_mix_minus(shared);
+        link_mix_minus(shared);
+    } else {
+        drop_mix_minus(shared);
+    }
+}
+
+fn ensure_mix_minus(shared: &LoopShared) {
+    let core_ptr = {
+        let inner = shared.inner.borrow();
+        if inner.mix_minus.is_some() || inner.quit {
+            return;
+        }
+        inner.core
+    };
+    if core_ptr.is_null() {
+        return;
+    }
+    let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
+    let mut props = PropertiesBox::new();
+    for (key, value) in contract::mix_minus_properties() {
+        props.insert(key, value);
+    }
+    props.insert("factory.name", "support.null-audio-sink");
+    if let Ok(node) = core.create_object::<pw::node::Node>("adapter", &props) {
+        shared.inner.borrow_mut().mix_minus = Some(node);
+    }
+}
+
+fn drop_mix_minus(shared: &LoopShared) {
+    let mut inner = shared.inner.borrow_mut();
+    let keys = std::mem::take(&mut inner.minus_link_keys);
+    for key in keys {
+        inner.links.remove(&key);
+    }
+    inner.mix_minus = None;
+    inner.mix_minus_node = None;
+    inner.minus_saw_edges = false;
+}
+
+fn link_mix_minus(shared: &Rc<LoopShared>) {
+    let (filter_node, minus) = {
+        let inner = shared.inner.borrow();
+        (inner.filter_node, inner.mix_minus_node)
+    };
+    let (Some(filter_node), Some(minus)) = (filter_node, minus) else {
+        return;
+    };
+    {
+        let mut inner = shared.inner.borrow_mut();
+        if !inner.minus_link_keys.is_empty() {
+            let count = inner
+                .edges
+                .values()
+                .filter(|edge| edge.output_node == filter_node && edge.input_node == minus)
+                .count();
+            if count > 0 {
+                inner.minus_saw_edges = true;
+                return;
+            }
+            if !inner.minus_saw_edges {
+                return;
+            }
+            let keys = std::mem::take(&mut inner.minus_link_keys);
+            for key in keys {
+                inner.links.remove(&key);
+            }
+            inner.minus_saw_edges = false;
+        }
+    }
+    let (out_fl, out_fr, in_fl, in_fr) = {
+        let inner = shared.inner.borrow();
+        let Some((out_fl, out_fr)) =
+            named_output_ports(&inner, filter_node, "minus_FL", "minus_FR")
+        else {
+            return;
+        };
+        let endpoints = port_endpoints(&inner);
+        let Some((in_fl, in_fr)) = link::stereo_input_ports(&endpoints, minus) else {
+            return;
+        };
+        (out_fl, out_fr, in_fl, in_fr)
+    };
+    let mut created = Vec::new();
+    for (output_port, input_port) in [(out_fl, in_fl), (out_fr, in_fr)] {
+        match create_link(shared, filter_node, minus, output_port, input_port) {
+            Ok(key) => created.push(key),
+            Err(()) => {
+                let mut inner = shared.inner.borrow_mut();
+                for key in created {
+                    inner.links.remove(&key);
+                }
+                return;
+            }
+        }
+    }
+    let mut inner = shared.inner.borrow_mut();
+    inner.minus_link_keys.extend(created);
+    inner.minus_saw_edges = false;
+}
+
+fn named_output_ports(inner: &LoopInner, node: u32, left: &str, right: &str) -> Option<(u32, u32)> {
+    let find = |name: &str| {
+        inner.ports.values().find_map(|port| {
+            if port.node_id == node && port.name == name && port.direction == "out" {
+                port.port_id
+            } else {
+                None
+            }
+        })
+    };
+    Some((find(left)?, find(right)?))
+}
+
 fn advance_leave(shared: &LoopShared) -> bool {
     let phase = shared.inner.borrow().leave;
     match phase {
@@ -4451,6 +4616,7 @@ fn advance_leave(shared: &LoopShared) -> bool {
             if (busy || edges) && elapsed < desktop_route::CONFIRM_WAIT {
                 return false;
             }
+            drop_mix_minus(shared);
             drop_desktop(shared);
             match issue_sync(shared) {
                 Some(seq) => {
@@ -4845,6 +5011,10 @@ mod source_prop_tests {
                 adapter: None,
                 desktop: None,
                 desktop_node: None,
+                mix_minus: None,
+                mix_minus_node: None,
+                minus_link_keys: Vec::new(),
+                minus_saw_edges: false,
                 metadata: None,
                 metadata_listener: None,
                 routes: desktop_route::DesktopRoutes::new(),
@@ -5164,6 +5334,29 @@ mod source_prop_tests {
         let peers = wanted_peers(&shared.inner.borrow());
         assert!(peers.contains(&21));
         assert!(!peers.contains(&22));
+    }
+
+    #[test]
+    fn wanted_peers_does_not_tap_mix_minus() {
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(route::RouteKey::new("browser", "browser")),
+        ));
+        let (shared, _) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner
+                .nodes
+                .insert(21, app_node("browser-out", "browser", "browser"));
+            inner
+                .nodes
+                .insert(23, app_node(MIX_MINUS_NODE_NAME, "browser", "browser"));
+        }
+        let peers = wanted_peers(&shared.inner.borrow());
+        assert!(peers.contains(&21));
+        assert!(!peers.contains(&23));
     }
 
     #[test]

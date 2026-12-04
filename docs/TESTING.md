@@ -136,3 +136,12 @@ Run these on a machine with a PipeWire session. Do not put a sound card name in 
 - [ ] **M4 Loop guard.** Route an application whose tap the loop guard refuses. The strip shows `released: loop guard` and the application is audible on its previous sink again. UNVERIFIED: the release path is unit tested; the session manager's relink was not run here.
 - [ ] **M5 Defaults.** Before and after M1 through M4, the session default sink, the session default source, and the configured default keys are unchanged.
 
+## Mix Minus manual checks
+
+Run these on a machine with a PipeWire session. Do not put a sound card name in the scene. Record the SHA. Claims that depend on the session manager or a live node list are marked UNVERIFIED. Unit tests cover the contract, the scene defaults, the strip sum, and the off path. They do not create PipeWire nodes.
+
+- [ ] **N1 Publish.** Start omamix. Leave Mix minus off. The node list has no `omamix.mix-minus`. Turn Mix minus on. The node list shows `omamix.mix-minus` with description Mix Minus and class `Audio/Source/Virtual`. The master panel shows: Point the call app at Mix Minus, not Mix Mic. The session default source is unchanged. UNVERIFIED: the node list was not read on a live session here.
+- [ ] **N2 Exclude.** Add two strips and play a different tone on each. Exclude the second strip. Record Mix Mic and Mix Minus. Mix Mic contains both tones. Mix Minus contains the first and not the second (the second stays below -60 dB). Turn Mix minus off. Mix Minus is gone, and Mix Mic still contains both tones. UNVERIFIED: the capture was not run on a live session here.
+- [ ] **N3 Call.** Route the call app to omamix and turn Listen on, so the far end is heard only in Listen. Exclude that app's strip. Turn Mix minus on. In the call app, choose Mix Minus as the microphone. Leave Mix Mic alone. The far side hears the mix without their own return. omamix does not select that microphone. UNVERIFIED: this depends on the session manager for Route to omamix and on the call app's own device menu.
+- [ ] **N4 Teardown.** Quit the window that owns the engine, or stop the service. `omamix.mix-minus` is gone with the rest of the owned graph. Close an attached window instead. Mix Minus stays up. UNVERIFIED: the live node list after quit was not checked here. The drop is in the same shutdown path as Mix Mic.
+- [ ] **N5 Defaults.** Before and after N1 through N4, the session default sink, the session default source, and the configured default keys are unchanged. No hardware volume or mute changes.

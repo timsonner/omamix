@@ -105,6 +105,27 @@ pub fn mix_mic_properties() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+pub fn mix_minus_properties() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("node.name", omamix_core::route::MIX_MINUS_NODE_NAME),
+        ("node.description", "Mix Minus"),
+        ("media.class", MIX_MIC_MEDIA_CLASS),
+        ("node.virtual", "true"),
+        ("audio.channels", "2"),
+        ("audio.position", "FL,FR"),
+        ("priority.session", "1"),
+        ("priority.driver", "1"),
+        ("object.linger", "false"),
+        ("node.autoconnect", "false"),
+        ("node.dont-reconnect", "true"),
+        (OMAMIX_OWNED_KEY, "true"),
+        ("monitor.passthrough", "true"),
+        ("adapter.auto-port-config", ADAPTER_AUTO_PORT_CONFIG),
+        ("node.param.PortConfig", MIX_MIC_PORT_CONFIG),
+        ("node.param.Props", MIX_MIC_PROPS_PARAM),
+    ]
+}
+
 pub fn desktop_sink_properties() -> Vec<(&'static str, &'static str)> {
     vec![
         ("node.name", omamix_core::desktop_route::DESKTOP_NODE_NAME),
@@ -310,6 +331,10 @@ mod tests {
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
+            OwnedRole::MixMinus => mix_minus_properties()
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
         }
     }
 
@@ -415,5 +440,61 @@ mod tests {
                     .any(|(key, value)| key == "object.linger" && value == "false")
             );
         }
+    }
+
+    #[test]
+    fn mix_minus_properties_match_the_contract() {
+        let props = mix_minus_properties();
+        assert_eq!(get(&props, "node.name"), Some("omamix.mix-minus"));
+        assert_eq!(get(&props, "node.description"), Some("Mix Minus"));
+        assert_eq!(get(&props, "media.class"), Some("Audio/Source/Virtual"));
+        assert_eq!(get(&props, "node.virtual"), Some("true"));
+        assert_eq!(get(&props, "priority.session"), Some("1"));
+        assert_eq!(get(&props, "priority.driver"), Some("1"));
+        assert_eq!(get(&props, "object.linger"), Some("false"));
+        assert_eq!(get(&props, "node.autoconnect"), Some("false"));
+        assert_eq!(get(&props, "node.dont-reconnect"), Some("true"));
+        assert_eq!(get(&props, OMAMIX_OWNED_KEY), Some("true"));
+        assert_eq!(
+            get(&props, "node.param.PortConfig"),
+            Some(MIX_MIC_PORT_CONFIG)
+        );
+        assert_eq!(get(&props, "audio.channels"), Some("2"));
+        assert_eq!(get(&props, "audio.position"), Some("FL,FR"));
+        assert!(props.iter().all(|(key, _)| {
+            *key != "target.object" && !key.starts_with("default.") && *key != "factory.name"
+        }));
+        assert!(omamix_core::graph::cue_node_is_ours("omamix.mix-minus"));
+        let sink = omamix_core::route::CatalogNode {
+            node_name: "omamix.mix-minus".into(),
+            description: "Mix Minus".into(),
+            media_class: "Audio/Sink".into(),
+            application_name: String::new(),
+            binary: String::new(),
+            client_id: None,
+            pid: None,
+            omamix_owned: false,
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
+        };
+        let speakers = omamix_core::route::CatalogNode {
+            node_name: "speakers".into(),
+            description: "Speakers".into(),
+            media_class: "Audio/Sink".into(),
+            application_name: String::new(),
+            binary: String::new(),
+            client_id: None,
+            pid: None,
+            omamix_owned: false,
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
+        };
+        let listed = omamix_core::route::listed_sinks(&[sink, speakers], None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].node_name, "speakers");
     }
 }

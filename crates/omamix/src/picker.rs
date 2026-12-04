@@ -254,6 +254,15 @@ impl Picker {
         true
     }
 
+    pub fn set_publish_mix_minus(&mut self, on: bool, now: Instant) -> bool {
+        if self.scene.master.publish_mix_minus == on {
+            return false;
+        }
+        self.scene.master.publish_mix_minus = on;
+        self.touch(now);
+        true
+    }
+
     pub fn set_monitor_sink(&mut self, sink: &str, now: Instant) -> bool {
         let sink = sink.trim();
         if self.scene.master.monitor_sink == sink {
@@ -331,6 +340,17 @@ impl Picker {
         }
         self.touch(now);
         true
+    }
+
+    pub fn set_mix_minus_exclude(&mut self, id: u64, exclude: bool, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            if strip.mix_minus_exclude == exclude {
+                false
+            } else {
+                strip.mix_minus_exclude = exclude;
+                true
+            }
+        })
     }
 
     pub fn set_duck_exclude(&mut self, id: u64, exclude: bool, now: Instant) -> bool {

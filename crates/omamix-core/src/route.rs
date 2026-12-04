@@ -17,6 +17,8 @@ use crate::graph::Strip;
 /// `node.name` of the virtual microphone.
 pub const MIX_MIC_NODE_NAME: &str = "omamix.mix-mic";
 
+pub const MIX_MINUS_NODE_NAME: &str = "omamix.mix-minus";
+
 /// The PipeWire client this process opened. `client.id` is assigned by the
 /// daemon and is not a property another client can stamp on its nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub fn listed_sinks(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<Liste
             continue;
         }
         if node.node_name == MIX_MIC_NODE_NAME
+            || node.node_name == MIX_MINUS_NODE_NAME
             || node.node_name == "omamix.mix-engine"
             || node.node_name == "omamix.monitor"
             || node.node_name == crate::desktop_route::DESKTOP_NODE_NAME
@@ -1299,8 +1302,11 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
             crate::desktop_route::DESKTOP_NODE_NAME,
             "Audio/Sink/Virtual",
         );
+        let mix_minus = catalog(MIX_MINUS_NODE_NAME, "Audio/Sink");
         let listed = listed_sinks(
-            &[speakers, duplex, source, owned, monitor, phones, desktop],
+            &[
+                speakers, duplex, source, owned, monitor, phones, desktop, mix_minus,
+            ],
             Some(&own),
         );
         assert_eq!(

@@ -600,6 +600,16 @@ impl NrBank {
             0
         }
     }
+
+    pub fn delay_samples_included(&self, rate: u32, excluded: u64) -> u32 {
+        let any = self.slots.iter().enumerate().any(|(slot, cell)| {
+            if slot < 64 && excluded & (1_u64 << slot) != 0 {
+                return false;
+            }
+            unpack(cell.load(Ordering::Acquire)).0
+        });
+        if any { delay_samples(rate) } else { 0 }
+    }
 }
 
 impl Default for NrBank {

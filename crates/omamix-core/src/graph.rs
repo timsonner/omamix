@@ -43,6 +43,7 @@ pub struct Strip {
     pub eq: EqSettings,
     pub comp: CompSettings,
     pub duck_exclude: bool,
+    pub mix_minus_exclude: bool,
     pub nr_enabled: bool,
     pub nr_mix: f32,
 }
@@ -65,6 +66,7 @@ impl Strip {
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
             duck_exclude: false,
+            mix_minus_exclude: false,
             nr_enabled: false,
             nr_mix: 1.0,
         }
@@ -103,6 +105,7 @@ pub struct MasterBus {
     pub monitor_sink: String,
     pub show_lufs: bool,
     pub show_scope: bool,
+    pub publish_mix_minus: bool,
     pub eq: EqSettings,
     pub comp: CompSettings,
     pub limit: LimitSettings,
@@ -140,6 +143,7 @@ impl Default for MasterBus {
             monitor_sink: String::new(),
             show_lufs: false,
             show_scope: false,
+            publish_mix_minus: false,
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
             limit: LimitSettings::master(48_000),
@@ -296,6 +300,11 @@ impl Scene {
                 role: OwnedRole::DesktopSink,
             });
         }
+        if self.master.publish_mix_minus {
+            outputs.push(OwnedOutput {
+                role: OwnedRole::MixMinus,
+            });
+        }
         outputs
     }
 }
@@ -315,6 +324,7 @@ pub enum OwnedRole {
     HeadphoneSend(StripId),
     MonitorFinalMix,
     DesktopSink,
+    MixMinus,
 }
 
 /// Property key stamped on nodes this process creates, after they are bound.
@@ -345,6 +355,12 @@ pub fn owned_output_properties(output: &OwnedOutput) -> Vec<(&'static str, &'sta
             props.push(("node.name", crate::desktop_route::DESKTOP_NODE_NAME));
             props.push(("node.description", "omamix Desktop"));
             props.push(("media.class", "Audio/Sink/Virtual"));
+            props.push(("node.virtual", "true"));
+        }
+        OwnedRole::MixMinus => {
+            props.push(("node.name", route::MIX_MINUS_NODE_NAME));
+            props.push(("node.description", "Mix Minus"));
+            props.push(("media.class", "Audio/Source/Virtual"));
             props.push(("node.virtual", "true"));
         }
     }
@@ -541,6 +557,7 @@ impl MonitorSinkLock {
 
 pub fn cue_node_is_ours(name: &str) -> bool {
     name == route::MIX_MIC_NODE_NAME
+        || name == route::MIX_MINUS_NODE_NAME
         || name == "omamix.mix-engine"
         || name == MONITOR_NODE_NAME
         || name == crate::desktop_route::DESKTOP_NODE_NAME
@@ -842,6 +859,7 @@ mod tests {
             MonitorLink::None
         );
         assert!(cue_node_is_ours(crate::desktop_route::DESKTOP_NODE_NAME));
+        assert!(cue_node_is_ours(route::MIX_MINUS_NODE_NAME));
         assert_eq!(
             lock.target(crate::desktop_route::DESKTOP_NODE_NAME, Some("speakers")),
             MonitorLink::None
@@ -890,6 +908,34 @@ mod tests {
             props
                 .iter()
                 .any(|(key, value)| { *key == "media.class" && *value == "Audio/Sink/Virtual" })
+        );
+    }
+
+    #[test]
+    fn mix_minus_is_listed_only_while_publish_is_on() {
+        let mut scene = Scene::empty("t");
+        assert!(
+            !scene
+                .owned_outputs()
+                .iter()
+                .any(|output| output.role == OwnedRole::MixMinus)
+        );
+        scene.master.publish_mix_minus = true;
+        let output = scene
+            .owned_outputs()
+            .into_iter()
+            .find(|output| output.role == OwnedRole::MixMinus)
+            .expect("mix minus");
+        let props = owned_output_properties(&output);
+        assert!(
+            props.iter().any(|(key, value)| {
+                *key == "node.name" && *value == route::MIX_MINUS_NODE_NAME
+            })
+        );
+        assert!(
+            props
+                .iter()
+                .any(|(key, value)| *key == "media.class" && *value == "Audio/Source/Virtual")
         );
     }
 

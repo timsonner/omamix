@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -122,6 +123,9 @@ pub struct Levels {
     pub strip_routes: Vec<(u64, RouteState)>,
     pub scene_epoch: u64,
     pub mix_mic_listeners: u32,
+    pub publish_mix_minus: bool,
+    pub mix_minus_exclude: Vec<(u64, bool)>,
+    pub mix_minus_known: bool,
 }
 
 impl Levels {
@@ -154,6 +158,9 @@ impl Levels {
             strip_routes: Vec::new(),
             scene_epoch: 0,
             mix_mic_listeners: 0,
+            publish_mix_minus: false,
+            mix_minus_exclude: Vec::new(),
+            mix_minus_known: false,
         }
     }
 }
@@ -188,6 +195,9 @@ impl Clone for Levels {
             strip_routes: self.strip_routes.clone(),
             scene_epoch: self.scene_epoch,
             mix_mic_listeners: self.mix_mic_listeners,
+            publish_mix_minus: self.publish_mix_minus,
+            mix_minus_exclude: self.mix_minus_exclude.clone(),
+            mix_minus_known: self.mix_minus_known,
         }
     }
 }
@@ -882,15 +892,17 @@ fn lock_socket(path: &Path) -> Result<fs::File, ControlError> {
         omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
-    let _private = UmaskGuard::private();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    let file = {
+        let _private = UmaskGuard::private();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|err| ControlError::new(format!("control socket: {err}")))?
+    };
     let mut permissions = file
         .metadata()
         .map_err(|err| ControlError::new(format!("control socket: {err}")))?
@@ -915,23 +927,49 @@ fn socket_lock_path(path: &Path) -> PathBuf {
     }
 }
 
-struct UmaskGuard(rustix::fs::Mode);
+struct UmaskGuard {
+    previous: rustix::fs::Mode,
+    lock: Option<MutexGuard<'static, ()>>,
+}
+
+fn umask_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+thread_local! {
+    static UMASK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 impl UmaskGuard {
     fn private() -> Self {
-        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
-            0o177,
-        )))
+        Self::enter(0o177)
     }
 
     fn clear() -> Self {
-        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(0)))
+        Self::enter(0)
+    }
+
+    fn enter(mode: u32) -> Self {
+        let lock = UMASK_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current.saturating_add(1));
+            if current == 0 {
+                Some(umask_lock().lock().unwrap_or_else(|err| err.into_inner()))
+            } else {
+                None
+            }
+        });
+        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mode));
+        Self { previous, lock }
     }
 }
 
 impl Drop for UmaskGuard {
     fn drop(&mut self) {
-        let _ = rustix::process::umask(self.0);
+        let _ = rustix::process::umask(self.previous);
+        UMASK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.lock.take());
     }
 }
 
@@ -1062,6 +1100,7 @@ fn encode_strip_param(update: &StripParamUpdate) -> String {
         StripParamUpdate::Mute(on) => format!("mute\n{}", flag(*on)),
         StripParamUpdate::Solo(on) => format!("solo\n{}", flag(*on)),
         StripParamUpdate::Enabled(on) => format!("enabled\n{}", flag(*on)),
+        StripParamUpdate::MixMinusExclude(on) => format!("mix-minus\n{}", flag(*on)),
     }
 }
 
@@ -1166,6 +1205,7 @@ fn decode_strip_param(kind: &str, rest: &str) -> Result<StripParamUpdate, Contro
         "mute" => Ok(StripParamUpdate::Mute(parse_flag(value)?)),
         "solo" => Ok(StripParamUpdate::Solo(parse_flag(value)?)),
         "enabled" => Ok(StripParamUpdate::Enabled(parse_flag(value)?)),
+        "mix-minus" => Ok(StripParamUpdate::MixMinusExclude(parse_flag(value)?)),
         other => Err(ControlError::new(format!("unknown strip param {other}"))),
     }
 }
@@ -1335,6 +1375,10 @@ fn apply_sink_role(sinks: &mut [ListedSink], rest: &str) {
 fn encode_levels(levels: &Levels) -> String {
     let mut lines = Vec::new();
     lines.push(format!("published={}", flag(levels.published)));
+    lines.push(format!("mix_minus={}", flag(levels.publish_mix_minus)));
+    for (id, on) in &levels.mix_minus_exclude {
+        lines.push(format!("minus\t{id}\t{}", flag(*on)));
+    }
     lines.push(format!("ready={}", flag(levels.catalog_ready)));
     lines.push(format!(
         "failure={}",
@@ -1517,6 +1561,15 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
         }
         if let Some(rest) = line.strip_prefix("published=") {
             levels.published = parse_flag(rest)?;
+        } else if let Some(rest) = line.strip_prefix("mix_minus=") {
+            levels.publish_mix_minus = parse_flag(rest)?;
+            levels.mix_minus_known = true;
+        } else if let Some(rest) = line.strip_prefix("minus\t") {
+            let mut parts = rest.split('\t');
+            let id = parse_u64(parts.next().unwrap_or(""))?;
+            let on = parse_flag(parts.next().unwrap_or(""))?;
+            levels.mix_minus_exclude.push((id, on));
+            levels.mix_minus_known = true;
         } else if let Some(rest) = line.strip_prefix("ready=") {
             levels.catalog_ready = parse_flag(rest)?;
         } else if let Some(rest) = line.strip_prefix("failure=") {
@@ -1937,6 +1990,8 @@ fn legacy_levels_body(body: &str) -> bool {
             continue;
         }
         let ok = line.starts_with("published=")
+            || line.starts_with("mix_minus=")
+            || line.starts_with("minus\t")
             || line.starts_with("ready=")
             || line.starts_with("failure=")
             || line.starts_with("master_peak=")
