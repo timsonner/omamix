@@ -159,6 +159,7 @@ pub struct WindowSnapshot {
     /// Per strip id: true when every feeding source with a Props reading is muted.
     pub strip_muted: Vec<(u64, bool)>,
     pub strip_routes: Vec<(u64, RouteState)>,
+    pub mix_mic_listeners: u32,
 }
 
 struct WindowView {
@@ -180,6 +181,7 @@ struct WindowView {
     strip_slots: Mutex<Vec<(u64, u16)>>,
     strip_muted: Mutex<Vec<(u64, bool)>>,
     strip_routes: Mutex<Vec<(u64, RouteState)>>,
+    mix_mic_listeners: AtomicU32,
     audio: Mutex<Option<Arc<ProcessShared>>>,
 }
 
@@ -204,6 +206,7 @@ impl WindowView {
             strip_slots: Mutex::new(Vec::new()),
             strip_muted: Mutex::new(Vec::new()),
             strip_routes: Mutex::new(Vec::new()),
+            mix_mic_listeners: AtomicU32::new(0),
             audio: Mutex::new(None),
         }
     }
@@ -238,6 +241,8 @@ impl WindowView {
         *lock_mutex(&self.strip_slots) = snap.strip_slots;
         *lock_mutex(&self.strip_muted) = snap.strip_muted;
         *lock_mutex(&self.strip_routes) = snap.strip_routes;
+        self.mix_mic_listeners
+            .store(snap.mix_mic_listeners, Ordering::Relaxed);
     }
 }
 
@@ -303,6 +308,7 @@ impl WindowEngine {
             strip_slots: lock_mutex(&self.view.strip_slots).clone(),
             strip_muted: lock_mutex(&self.view.strip_muted).clone(),
             strip_routes: lock_mutex(&self.view.strip_routes).clone(),
+            mix_mic_listeners: self.view.mix_mic_listeners.load(Ordering::Relaxed),
         }
     }
 
@@ -861,6 +867,7 @@ fn pw_thread(
             metadata_listener: None,
             routes: desktop_route::DesktopRoutes::new(),
             route_status: Vec::new(),
+            devices: HashMap::new(),
             leave: None,
             core: core.as_raw_ptr(),
             registry: registry.as_raw_ptr(),
@@ -1401,6 +1408,7 @@ struct LoopInner {
     metadata_listener: Option<pw::metadata::MetadataListener>,
     routes: desktop_route::DesktopRoutes,
     route_status: Vec<(u64, RouteState)>,
+    devices: HashMap<u32, DeviceRec>,
     leave: Option<Leave>,
     core: *mut pw::sys::pw_core,
     registry: *mut pw::sys::pw_registry,
@@ -1419,6 +1427,13 @@ struct NodeRec {
     level: Option<SourceLevel>,
     logged_muted: Option<bool>,
     props_polls: u8,
+}
+
+struct DeviceRec {
+    keys: Vec<String>,
+    form_factor: String,
+    bus: String,
+    bluez_profile: String,
 }
 
 #[derive(Default)]
@@ -1514,6 +1529,7 @@ enum ProxyKeep {
     Port(pw::port::Port),
     Link(pw::link::Link),
     Metadata(pw::metadata::Metadata),
+    Device(pw::device::Device),
 }
 
 #[allow(dead_code)]
@@ -1523,6 +1539,7 @@ enum ProxyListener {
     Port(pw::port::PortListener),
     Link(pw::link::LinkListener),
     Metadata(pw::metadata::MetadataListener),
+    Device(pw::device::DeviceListener),
 }
 
 struct CueStream {
@@ -1712,6 +1729,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         )
     };
     let strip_routes = inner.route_status.clone();
+    let mix_mic_listeners = mix_mic_listeners(&inner);
     let scene = inner.scene.clone();
     drop(inner);
     if let Some(control) = &shared.control {
@@ -1744,6 +1762,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 strip_scopes: Vec::new(),
                 strip_routes: strip_routes.clone(),
                 scene_epoch: 0,
+                mix_mic_listeners,
             },
         );
         control.discard_if_idle();
@@ -1770,6 +1789,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         strip_slots,
         strip_muted,
         strip_routes,
+        mix_mic_listeners,
     });
 }
 
@@ -2138,6 +2158,11 @@ fn note_global(shared: &Rc<LoopShared>, global: GlobalObject<PropertiesBox>) {
             }
         }
         pw::types::ObjectType::Metadata if prop(&props, "metadata.name") == Some("default") => {}
+        pw::types::ObjectType::Device => {
+            inner
+                .devices
+                .insert(global.id, device_rec(global.id, &props));
+        }
         _ => {}
     }
     let should_bind = match global.type_ {
@@ -2148,6 +2173,7 @@ fn note_global(shared: &Rc<LoopShared>, global: GlobalObject<PropertiesBox>) {
             port.port_id.is_none() || (port.node_id == 0 && port.direction.is_empty())
         }),
         pw::types::ObjectType::Link => !inner.edges.contains_key(&global.id),
+        pw::types::ObjectType::Device => inner.devices.contains_key(&global.id),
         _ => false,
     };
     if should_bind {
@@ -2210,6 +2236,7 @@ fn note_remove(shared: &LoopShared, id: u32) {
     if inner.clients.remove(&id).is_some() {
         route::forget_client(&mut inner.unlinked_clients, id);
     }
+    inner.devices.remove(&id);
     if let Some(tap) = inner.taps.remove(&id) {
         if let Some(slot) = tap.slot {
             inner.retired_slots.push(slot);
@@ -2229,6 +2256,9 @@ fn note_info(shared: &LoopShared, id: u32, props: &[(String, String)]) {
         let bound = NodeIdentity::from_props(props.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         node.identity.merge_bind(&bound);
         node.bound = true;
+    }
+    if let Some(slot) = inner.devices.get_mut(&id) {
+        merge_device(slot, device_rec(id, props));
     }
     note_owned_ids(&mut inner);
     if inner.clients.contains_key(&id) {
@@ -2539,6 +2569,24 @@ fn bind_one(shared: &Rc<LoopShared>, global: &GlobalObject<PropertiesBox>) {
                 id,
                 _listener: ProxyListener::Link(listener),
                 _proxy: ProxyKeep::Link(link),
+            }
+        }
+        pw::types::ObjectType::Device => {
+            let Ok(device) = registry.bind::<pw::device::Device, _>(global) else {
+                return;
+            };
+            let listener = device
+                .add_listener_local()
+                .info(move |info| {
+                    if let Some(props) = info.props() {
+                        push_info(dict_pairs(props));
+                    }
+                })
+                .register();
+            Binding {
+                id,
+                _listener: ProxyListener::Device(listener),
+                _proxy: ProxyKeep::Device(device),
             }
         }
         _ => return,
@@ -3696,6 +3744,88 @@ fn limit_is_factory(settings: LimitSettings) -> bool {
         && settings.lookahead_ms() == LIMIT_LOOKAHEAD_DEFAULT_MS
 }
 
+fn mix_mic_listeners(inner: &LoopInner) -> u32 {
+    let Some(mix) = inner.mix_mic_node else {
+        return 0;
+    };
+    let mut heard = HashSet::new();
+    for edge in inner.edges.values() {
+        if edge.output_node != mix {
+            continue;
+        }
+        if let Some(node) = inner.nodes.get(&edge.input_node)
+            && (node.identity.omamix_owned
+                || node.identity.node_name == desktop_route::DESKTOP_NODE_NAME)
+        {
+            continue;
+        }
+        heard.insert(edge.input_node);
+    }
+    u32::try_from(heard.len()).unwrap_or(u32::MAX)
+}
+
+fn device_rec(global_id: u32, props: &[(String, String)]) -> DeviceRec {
+    let identity = NodeIdentity::from_props(
+        props
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    );
+    let mut keys = Vec::new();
+    if !identity.device_id.is_empty() {
+        keys.push(identity.device_id);
+    }
+    let gid = global_id.to_string();
+    if !keys.iter().any(|key| key == &gid) {
+        keys.push(gid);
+    }
+    DeviceRec {
+        keys,
+        form_factor: identity.form_factor,
+        bus: identity.bus,
+        bluez_profile: identity.bluez_profile,
+    }
+}
+
+fn merge_device(slot: &mut DeviceRec, incoming: DeviceRec) {
+    if slot.form_factor.is_empty() {
+        slot.form_factor = incoming.form_factor;
+    }
+    if slot.bus.is_empty() {
+        slot.bus = incoming.bus;
+    }
+    if slot.bluez_profile.is_empty() {
+        slot.bluez_profile = incoming.bluez_profile;
+    }
+    for key in incoming.keys {
+        if !slot.keys.iter().any(|have| have == &key) {
+            slot.keys.push(key);
+        }
+    }
+}
+
+fn resolved_role(inner: &LoopInner, identity: &NodeIdentity) -> (String, String, String, String) {
+    let mut form_factor = identity.form_factor.clone();
+    let mut bus = identity.bus.clone();
+    let mut bluez_profile = identity.bluez_profile.clone();
+    if !identity.device_id.is_empty()
+        && let Some(found) = inner
+            .devices
+            .values()
+            .find(|device| device.keys.iter().any(|key| key == &identity.device_id))
+    {
+        if form_factor.is_empty() {
+            form_factor.clone_from(&found.form_factor);
+        }
+        if bus.is_empty() {
+            bus.clone_from(&found.bus);
+        }
+        if bluez_profile.is_empty() {
+            bluez_profile.clone_from(&found.bluez_profile);
+        }
+    }
+    (form_factor, identity.device_id.clone(), bus, bluez_profile)
+}
+
 fn catalog_nodes(inner: &LoopInner) -> Vec<route::CatalogNode> {
     inner
         .nodes
@@ -3715,6 +3845,7 @@ fn catalog_nodes(inner: &LoopInner) -> Vec<route::CatalogNode> {
                     binary = route::resolve_binary("", &client.binary);
                 }
             }
+            let (form_factor, device_id, bus, bluez_profile) = resolved_role(inner, &node.identity);
             route::CatalogNode {
                 node_name: node.identity.node_name.clone(),
                 description: node.identity.description.clone(),
@@ -3724,6 +3855,10 @@ fn catalog_nodes(inner: &LoopInner) -> Vec<route::CatalogNode> {
                 client_id: node.identity.client_id,
                 pid: node.identity.pid,
                 omamix_owned: node.identity.omamix_owned,
+                form_factor,
+                device_id,
+                bus,
+                bluez_profile,
             }
         })
         .collect()
@@ -4708,6 +4843,7 @@ mod source_prop_tests {
                 metadata_listener: None,
                 routes: desktop_route::DesktopRoutes::new(),
                 route_status: Vec::new(),
+                devices: HashMap::new(),
                 leave: None,
                 core: std::ptr::null_mut(),
                 registry: std::ptr::null_mut(),
@@ -5030,5 +5166,244 @@ mod source_prop_tests {
             std::mem::size_of::<TargetSlot>(),
             std::mem::size_of::<pw::sys::pw_metadata_methods>()
         );
+    }
+
+    fn sine_block_peak(shared: &crate::filter::ProcessShared) -> f32 {
+        let rate = 48_000u32;
+        let frames = 480usize;
+        let amp = omamix_core::db_to_linear(-20.0);
+        let mut phase = 0.0f32;
+        let step = 1_000.0 / rate as f32;
+        let mut last = 0.0f32;
+        for _ in 0..12 {
+            let mut left = vec![0.0f32; frames];
+            let mut right = vec![0.0f32; frames];
+            for (sample_l, sample_r) in left.iter_mut().zip(right.iter_mut()) {
+                let value = (phase * std::f32::consts::TAU).sin() * amp;
+                *sample_l = value;
+                *sample_r = value;
+                phase += step;
+                if phase >= 1.0 {
+                    phase -= 1.0;
+                }
+            }
+            let mut out_l = vec![0.0f32; frames];
+            let mut out_r = vec![0.0f32; frames];
+            let input = omamix_core::params::StripBlockInput {
+                left: &left,
+                right: &right,
+            };
+            crate::filter::mix_resolved_strips(
+                shared,
+                &[Some(input)],
+                &mut out_l,
+                &mut out_r,
+                frames as u32,
+                rate,
+                1,
+            );
+            last = out_l
+                .iter()
+                .chain(out_r.iter())
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        }
+        omamix_core::linear_to_db(last)
+    }
+
+    #[test]
+    fn replace_scene_fader_change_scales_mix_output() {
+        let mut scene = Scene::empty("mix");
+        scene.strips.push(Strip::new(
+            1,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "mic-node".into(),
+            },
+        ));
+        let (shared, _) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.nodes.insert(4, capture("mic-node", false));
+            inner.taps.insert(4, linked_tap());
+        }
+        let filter = RefCell::new(Some(MixFilter::without_filter()));
+        let monitor = AtomicBool::new(false);
+        let mut quiet = shared.inner.borrow().scene.clone();
+        quiet.strips[0].fader_db = -12.0;
+        shared
+            .inner
+            .borrow()
+            .queue
+            .sender()
+            .submit(EngineCommand::ReplaceScene(Box::new(quiet)));
+        assert!(!drain_commands(&shared, &filter, &monitor));
+        let audio = filter.borrow().as_ref().unwrap().shared();
+        let quiet_peak = sine_block_peak(&audio);
+        assert!((quiet_peak - -32.0).abs() < 0.2, "quiet peak {quiet_peak}");
+        let mut unity = shared.inner.borrow().scene.clone();
+        unity.strips[0].fader_db = 0.0;
+        shared
+            .inner
+            .borrow()
+            .queue
+            .sender()
+            .submit(EngineCommand::ReplaceScene(Box::new(unity)));
+        assert!(!drain_commands(&shared, &filter, &monitor));
+        let unity_peak = sine_block_peak(&audio);
+        assert!((unity_peak - -20.0).abs() < 0.2, "unity peak {unity_peak}");
+    }
+
+    #[test]
+    fn mix_mic_listeners_counts_only_outside_consumers() {
+        let (shared, _) = harness(Scene::empty("mix"));
+        assert_eq!(mix_mic_listeners(&shared.inner.borrow()), 0);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.mix_mic_node = None;
+            inner.edges.insert(
+                1,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 40,
+                },
+            );
+        }
+        assert_eq!(mix_mic_listeners(&shared.inner.borrow()), 0);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.mix_mic_node = Some(9);
+            inner.edges.clear();
+            inner.nodes.insert(30, capture("owned-out", true));
+            inner.edges.insert(
+                1,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 30,
+                },
+            );
+            inner.edges.insert(
+                2,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 30,
+                },
+            );
+            inner
+                .nodes
+                .insert(31, capture(desktop_route::DESKTOP_NODE_NAME, false));
+            inner.edges.insert(
+                3,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 31,
+                },
+            );
+            inner.edges.insert(
+                4,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 31,
+                },
+            );
+        }
+        assert_eq!(mix_mic_listeners(&shared.inner.borrow()), 0);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.nodes.insert(40, capture("foreign-a", false));
+            inner.edges.insert(
+                5,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 40,
+                },
+            );
+            inner.edges.insert(
+                6,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 40,
+                },
+            );
+        }
+        assert_eq!(mix_mic_listeners(&shared.inner.borrow()), 1);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.nodes.insert(41, capture("foreign-b", false));
+            inner.edges.insert(
+                7,
+                LinkEdge {
+                    output_node: 9,
+                    input_node: 41,
+                },
+            );
+        }
+        assert_eq!(mix_mic_listeners(&shared.inner.borrow()), 2);
+    }
+
+    #[test]
+    fn device_registry_fills_only_missing_role() {
+        let (shared, _) = harness(Scene::empty("mix"));
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.devices.insert(
+                7,
+                DeviceRec {
+                    keys: vec!["7".into()],
+                    form_factor: "headset".into(),
+                    bus: "usb".into(),
+                    bluez_profile: "headset-head-unit".into(),
+                },
+            );
+            let mut bare = capture("combo-source", false);
+            bare.identity.device_id = "7".into();
+            inner.nodes.insert(4, bare);
+            let mut named = capture("named-source", false);
+            named.identity.device_id = "7".into();
+            named.identity.form_factor = "microphone".into();
+            inner.nodes.insert(6, named);
+            inner.nodes.insert(8, capture("plain-source", false));
+            let mut speaker = capture("speaker-sink", false);
+            speaker.identity.media_class = "Audio/Sink".into();
+            speaker.identity.form_factor = "speaker".into();
+            speaker.identity.device_id = "out-1".into();
+            inner.nodes.insert(5, speaker);
+        }
+        let nodes = catalog_nodes(&shared.inner.borrow());
+        let combo = nodes
+            .iter()
+            .find(|node| node.node_name == "combo-source")
+            .unwrap();
+        assert_eq!(combo.form_factor, "headset");
+        assert_eq!(combo.bus, "usb");
+        assert_eq!(combo.bluez_profile, "headset-head-unit");
+        assert_eq!(combo.device_id, "7");
+        let named = nodes
+            .iter()
+            .find(|node| node.node_name == "named-source")
+            .unwrap();
+        assert_eq!(named.form_factor, "microphone");
+        assert_eq!(named.bus, "usb");
+        let plain = nodes
+            .iter()
+            .find(|node| node.node_name == "plain-source")
+            .unwrap();
+        assert!(plain.form_factor.is_empty());
+        assert!(plain.device_id.is_empty());
+        assert!(plain.bus.is_empty());
+        assert!(plain.bluez_profile.is_empty());
+        let listed = route::listable_nodes(&nodes, None);
+        let listed_combo = listed
+            .iter()
+            .find(|node| node.node_name == "combo-source")
+            .unwrap();
+        assert_eq!(listed_combo.device_id, "7");
+        assert_eq!(listed_combo.form_factor, "headset");
+        let sinks = route::listed_sinks(&nodes, None);
+        let speaker = sinks
+            .iter()
+            .find(|sink| sink.node_name == "speaker-sink")
+            .unwrap();
+        assert_eq!(speaker.form_factor, "speaker");
+        assert_eq!(speaker.device_id, "out-1");
     }
 }

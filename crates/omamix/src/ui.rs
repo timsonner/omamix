@@ -7,6 +7,7 @@ use omamix_core::comp::{
 };
 use omamix_core::db::{format_db, parse_db_label};
 use omamix_core::desktop_route::RouteState;
+use omamix_core::device_role::{self, resolved_capture_node};
 use omamix_core::duck::{
     DUCK_ATTACK_MAX_MS, DUCK_ATTACK_MIN_MS, DUCK_DEPTH_MAX_DB, DUCK_DEPTH_MIN_DB, DUCK_HOLD_MAX_MS,
     DUCK_HOLD_MIN_MS, DUCK_RELEASE_MAX_MS, DUCK_RELEASE_MIN_MS, DUCK_THRESHOLD_MAX_DB,
@@ -24,7 +25,7 @@ use omamix_core::limit::{
 };
 use omamix_core::loudness::{self, LoudnessReading};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
-use omamix_core::route::{ListedSink, SourceKind};
+use omamix_core::route::{ListedNode, ListedSink, SourceKind};
 
 /// Minimum width of one strip column in the mixer row.
 pub const STRIP_PANEL_MIN_WIDTH: f32 = 168.0;
@@ -267,6 +268,9 @@ pub struct MasterView<'a> {
     pub show_scope: bool,
     pub loudness: LoudnessReading,
     pub scope: &'a Waveform,
+    pub strips: &'a [Strip],
+    pub catalog: &'a [ListedNode],
+    pub default_source: Option<&'a str>,
 }
 
 pub struct StripFace<'a> {
@@ -400,17 +404,7 @@ pub fn strip_panel(
 }
 
 fn sink_picker(ui: &mut egui::Ui, sink: &mut String, sinks: &[ListedSink]) {
-    let caption = if sink.is_empty() {
-        "None".to_string()
-    } else if sink == "default" {
-        "Default sink".to_string()
-    } else {
-        sinks
-            .iter()
-            .find(|item| item.node_name == *sink)
-            .map(sink_label)
-            .unwrap_or_else(|| sink.clone())
-    };
+    let caption = sink_caption(sink, sinks);
     egui::ComboBox::from_id_salt("monitor-sink")
         .selected_text(caption)
         .show_ui(ui, |ui| {
@@ -506,11 +500,21 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             });
             duck_controls(ui, &mut edit.duck, view.sidechains);
             let was_monitor = edit.monitor_mix;
-            ui.checkbox(&mut edit.monitor_mix, "Monitor mix");
+            ui.checkbox(&mut edit.monitor_mix, "Listen");
             if edit.monitor_mix && !was_monitor && edit.monitor_sink.trim().is_empty() {
                 edit.monitor_sink = "default".to_string();
             }
             sink_picker(ui, &mut edit.monitor_sink, view.sinks);
+            for line in listen_lines(
+                edit.monitor_mix,
+                &edit.monitor_sink,
+                view.sinks,
+                view.strips,
+                view.catalog,
+                view.default_source,
+            ) {
+                ui.label(line);
+            }
             ui.label("mix");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1010,7 +1014,105 @@ fn meter_y(rect: egui::Rect, db: f32) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
-pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type.";
+pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type. Faders set this strip's level in Mix Mic. Use Mix Mic as the microphone in OBS or Chrome.";
+
+pub(crate) const NOBODY_LISTENING: &str = "Mix Mic: nobody listening. Faders shape Mix Mic, which OBS and Chrome can use as a microphone. Turn on Listen to hear it.";
+
+pub(crate) const ROUTED_THROUGH_LISTEN: &str = "Routed apps are heard only through Listen.";
+
+const HARDWARE_MONITOR_HINT: &str = "If this device has hardware mic monitoring, set it to playback so you do not hear your voice twice.";
+
+const SPEAKER_WARNING: &str = "This output looks like speakers. A live mic can pick it up.";
+
+const BLUETOOTH_HFP_WARNING: &str =
+    "This Bluetooth link may drop to low-quality mono while the mic is in use.";
+
+pub(crate) struct MixMicCopy {
+    pub count: String,
+    pub nobody: Option<&'static str>,
+    pub routed: Option<&'static str>,
+}
+
+pub(crate) fn mix_mic_copy(listeners: u32, listen_on: bool, any_routed: bool) -> MixMicCopy {
+    MixMicCopy {
+        count: format!("Mix Mic: {listeners} listening"),
+        nobody: if listeners == 0 && !listen_on {
+            Some(NOBODY_LISTENING)
+        } else {
+            None
+        },
+        routed: if any_routed {
+            Some(ROUTED_THROUGH_LISTEN)
+        } else {
+            None
+        },
+    }
+}
+
+fn listen_lines(
+    listen_on: bool,
+    monitor_sink: &str,
+    sinks: &[ListedSink],
+    strips: &[Strip],
+    catalog: &[ListedNode],
+    default_source: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if listen_on && !monitor_sink.trim().is_empty() {
+        lines.push(format!(
+            "Listening on {}",
+            sink_caption(monitor_sink, sinks)
+        ));
+    }
+    let selected = sinks.iter().find(|sink| {
+        !monitor_sink.is_empty() && monitor_sink != "default" && sink.node_name == monitor_sink
+    });
+    let captures: Vec<&ListedNode> = strips
+        .iter()
+        .filter_map(|strip| resolved_capture_node(strip, catalog, default_source))
+        .collect();
+    let capture_exists = strips.iter().any(device_role::is_capture_strip);
+    if listen_on
+        && selected.is_some_and(|sink| {
+            device_role::shares_device_id(
+                &sink.device_id,
+                captures.iter().map(|node| node.device_id.as_str()),
+            )
+        })
+    {
+        lines.push(HARDWARE_MONITOR_HINT.to_string());
+    }
+    if capture_exists
+        && selected.is_some_and(|sink| device_role::form_factor_is_loudspeaker(&sink.form_factor))
+    {
+        lines.push(SPEAKER_WARNING.to_string());
+    }
+    if listen_on {
+        let sink_hfp = selected
+            .is_some_and(|sink| device_role::bluetooth_handsfree(&sink.bus, &sink.bluez_profile));
+        let mic_hfp = captures
+            .iter()
+            .any(|node| device_role::bluetooth_handsfree(&node.bus, &node.bluez_profile));
+        if sink_hfp || mic_hfp {
+            lines.push(BLUETOOTH_HFP_WARNING.to_string());
+        }
+    }
+    lines
+}
+
+fn sink_caption(sink: &str, sinks: &[ListedSink]) -> String {
+    if sink.is_empty() {
+        "None".to_string()
+    } else if sink == "default" {
+        "Default sink".to_string()
+    } else {
+        sinks
+            .iter()
+            .find(|item| item.node_name == sink)
+            .map(sink_label)
+            .unwrap_or_else(|| sink.to_string())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum FaderInputKind {
@@ -1376,6 +1478,8 @@ mod tests {
     fn fader_input_hint_matches_keyboard_not_scroll() {
         assert!(!FADER_INPUT_HINT.to_ascii_lowercase().contains("scroll"));
         assert!(FADER_INPUT_HINT.contains("arrow keys"));
+        assert!(FADER_INPUT_HINT.contains("Faders set this strip's level in Mix Mic."));
+        assert!(FADER_INPUT_HINT.contains("Use Mix Mic as the microphone in OBS or Chrome."));
     }
 
     #[test]
@@ -1654,5 +1758,342 @@ mod tests {
         let mic = header_mic_from_scene(&ambiguous);
         assert_eq!(mic.note, HEADER_MIC_PICK);
         assert_eq!(click_header(&mic), None);
+    }
+
+    fn role_node(name: &str, form: &str, id: &str, bus: &str, profile: &str) -> ListedNode {
+        ListedNode {
+            kind: omamix_core::route::ListedKind::Device,
+            node_name: name.into(),
+            description: String::new(),
+            application_name: String::new(),
+            binary: String::new(),
+            form_factor: form.into(),
+            device_id: id.into(),
+            bus: bus.into(),
+            bluez_profile: profile.into(),
+        }
+    }
+
+    fn role_sink(
+        name: &str,
+        description: &str,
+        form: &str,
+        id: &str,
+        bus: &str,
+        profile: &str,
+    ) -> ListedSink {
+        ListedSink {
+            node_name: name.into(),
+            description: description.into(),
+            form_factor: form.into(),
+            device_id: id.into(),
+            bus: bus.into(),
+            bluez_profile: profile.into(),
+        }
+    }
+
+    fn capture_strip(name: &str) -> omamix_core::Strip {
+        omamix_core::Strip::new(
+            1,
+            name,
+            SourceKind::CaptureDevice {
+                node_name: name.into(),
+            },
+        )
+    }
+
+    fn paint_master(
+        listen: bool,
+        sink: &str,
+        sinks: &[ListedSink],
+        strips: &[omamix_core::Strip],
+        catalog: &[ListedNode],
+        default_source: Option<&str>,
+    ) -> String {
+        let meters = StripMeters::silent();
+        let chain = omamix_core::effect::MasterChain::default();
+        let duck = omamix_core::duck::Ducking::default();
+        let scope = Waveform::new();
+        let eq = omamix_core::eq::EqSettings::flat(48_000);
+        let comp = omamix_core::comp::CompSettings::bypass(48_000);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            master_panel(
+                ui,
+                MasterView {
+                    fader_db: 0.0,
+                    meters: &meters,
+                    eq_enabled: false,
+                    eq,
+                    comp,
+                    chain: &chain,
+                    comp_reduction_db: 0.0,
+                    limit_reduction_db: 0.0,
+                    limit_ceiling_db: -1.0,
+                    limit_lookahead_ms: 5.0,
+                    xruns: 0,
+                    latency_ms: 0.0,
+                    sample_rate: 48_000,
+                    monitor_mix: listen,
+                    monitor_sink: sink,
+                    sinks,
+                    ducking: &duck,
+                    sidechains: &[],
+                    show_lufs: false,
+                    show_scope: false,
+                    loudness: omamix_core::loudness::LoudnessReading::silence(),
+                    scope: &scope,
+                    strips,
+                    catalog,
+                    default_source,
+                },
+            );
+        });
+        let text = painted(&output);
+        output.textures_delta.clear();
+        text
+    }
+
+    #[test]
+    fn listen_role_hints_follow_catalog_properties() {
+        let mic = capture_strip("combo-source");
+        let combo_sink = role_sink("combo-sink", "Combo headphones", "headset", "dev-1", "", "");
+        let combo_source = role_node("combo-source", "headset", "dev-1", "", "");
+        let combo = paint_master(
+            true,
+            "combo-sink",
+            &[combo_sink],
+            std::slice::from_ref(&mic),
+            &[combo_source],
+            None,
+        );
+        assert!(combo.contains("Listen"));
+        assert!(!combo.contains("Monitor mix"));
+        assert!(combo.contains("Listening on Combo headphones (combo-sink)"));
+        assert!(combo.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!combo.contains(super::SPEAKER_WARNING));
+        assert!(!combo.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let empty_factor = paint_master(
+            true,
+            "combo-sink",
+            &[role_sink(
+                "combo-sink",
+                "Combo headphones",
+                "",
+                "dev-1",
+                "",
+                "",
+            )],
+            std::slice::from_ref(&mic),
+            &[role_node("combo-source", "", "dev-1", "", "")],
+            None,
+        );
+        assert!(empty_factor.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!empty_factor.contains(super::SPEAKER_WARNING));
+
+        let listen_off = paint_master(
+            false,
+            "combo-sink",
+            &[role_sink(
+                "combo-sink",
+                "Combo headphones",
+                "headset",
+                "dev-1",
+                "",
+                "",
+            )],
+            std::slice::from_ref(&mic),
+            &[role_node("combo-source", "headset", "dev-1", "", "")],
+            None,
+        );
+        assert!(!listen_off.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!listen_off.contains("Listening on"));
+
+        let speakers = paint_master(
+            true,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Room speakers",
+                "speaker",
+                "out-1",
+                "",
+                "",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "", "")],
+            None,
+        );
+        assert!(speakers.contains(super::SPEAKER_WARNING));
+        assert!(!speakers.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(speakers.contains("Listening on Room speakers (speaker-sink)"));
+
+        let internal = paint_master(
+            true,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Built in",
+                "internal",
+                "",
+                "",
+                "",
+            )],
+            std::slice::from_ref(&mic),
+            &[role_node("combo-source", "", "other", "", "")],
+            None,
+        );
+        assert!(internal.contains(super::SPEAKER_WARNING));
+        assert!(!internal.contains(super::HARDWARE_MONITOR_HINT));
+
+        let app_only = paint_master(
+            true,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Room speakers",
+                "speaker",
+                "",
+                "",
+                "",
+            )],
+            &[omamix_core::Strip::new(
+                2,
+                "browser",
+                SourceKind::Application(omamix_core::route::RouteKey::new("browser", "browser")),
+            )],
+            &[],
+            None,
+        );
+        assert!(!app_only.contains(super::SPEAKER_WARNING));
+
+        let hfp_sink = paint_master(
+            true,
+            "bt-sink",
+            &[role_sink(
+                "bt-sink",
+                "Headset",
+                "headset",
+                "bt-out",
+                "bluetooth",
+                "headset-head-unit",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "usb", "")],
+            None,
+        );
+        assert!(hfp_sink.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let hfp_mic = paint_master(
+            true,
+            "bt-sink",
+            &[role_sink(
+                "bt-sink",
+                "Music",
+                "headphone",
+                "bt-out",
+                "bluetooth",
+                "a2dp-sink",
+            )],
+            &[capture_strip("bt-source")],
+            &[role_node(
+                "bt-source",
+                "headset",
+                "bt-in",
+                "bluetooth",
+                "hfp-hf",
+            )],
+            None,
+        );
+        assert!(hfp_mic.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let a2dp = paint_master(
+            true,
+            "bt-sink",
+            &[role_sink(
+                "bt-sink",
+                "Music",
+                "headphone",
+                "bt-out",
+                "bluetooth",
+                "a2dp-sink",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "usb", "")],
+            None,
+        );
+        assert!(!a2dp.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let a2dp_mic = paint_master(
+            true,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Room speakers",
+                "",
+                "out-1",
+                "",
+                "",
+            )],
+            &[capture_strip("bt-source")],
+            &[role_node(
+                "bt-source",
+                "microphone",
+                "bt-in",
+                "bluetooth",
+                "a2dp-source",
+            )],
+            None,
+        );
+        assert!(!a2dp_mic.contains(super::BLUETOOTH_HFP_WARNING));
+        assert!(!a2dp_mic.contains(super::SPEAKER_WARNING));
+
+        let unknown = paint_master(
+            true,
+            "combo-sink",
+            &[role_sink("combo-sink", "Output", "", "", "", "")],
+            &[capture_strip("combo-source")],
+            &[role_node("combo-source", "", "", "", "")],
+            None,
+        );
+        assert!(unknown.contains("Listening on Output (combo-sink)"));
+        assert!(!unknown.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!unknown.contains(super::SPEAKER_WARNING));
+        assert!(!unknown.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let missing_bus = paint_master(
+            true,
+            "bt-sink",
+            &[role_sink("bt-sink", "Headset", "", "bt-out", "", "hsp-hs")],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "", "in-1", "bluetooth", "")],
+            None,
+        );
+        assert!(!missing_bus.contains(super::BLUETOOTH_HFP_WARNING));
+    }
+
+    #[test]
+    fn mix_mic_copy_nobody_listening_and_routed_apps() {
+        let idle = mix_mic_copy(0, false, false);
+        assert_eq!(idle.count, "Mix Mic: 0 listening");
+        assert_eq!(idle.nobody, Some(NOBODY_LISTENING));
+        assert!(idle.nobody.unwrap().contains("nobody listening"));
+        assert!(idle.routed.is_none());
+        let hearing = mix_mic_copy(1, false, false);
+        assert!(hearing.nobody.is_none());
+        assert_eq!(hearing.count, "Mix Mic: 1 listening");
+        let listen_on = mix_mic_copy(0, true, false);
+        assert!(listen_on.nobody.is_none());
+        let routed = mix_mic_copy(2, true, true);
+        assert_eq!(routed.routed, Some(ROUTED_THROUGH_LISTEN));
+        assert!(routed.nobody.is_none());
     }
 }

@@ -1419,7 +1419,7 @@ impl MixFilter {
     /// port add fails before any C call. Drop does not touch the daemon:
     /// `destroyed` is already set.
     #[cfg(test)]
-    fn without_filter() -> Self {
+    pub(crate) fn without_filter() -> Self {
         let (shared, eq, comp, limit, chain) = ProcessShared::pair();
         shared
             .live_cap
@@ -1780,7 +1780,7 @@ fn note_callback(
 /// so a short block comes out as the delay line, not the current input. Tone
 /// and the master fader run after that chain. The mixer cell is the data
 /// loop's, or a single-threaded test's.
-fn mix_resolved_strips(
+pub(crate) fn mix_resolved_strips(
     shared: &ProcessShared,
     inputs: &[Option<StripBlockInput<'_>>],
     out_l: &mut [f32],

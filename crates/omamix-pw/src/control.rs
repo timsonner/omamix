@@ -121,6 +121,7 @@ pub struct Levels {
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
     pub strip_routes: Vec<(u64, RouteState)>,
     pub scene_epoch: u64,
+    pub mix_mic_listeners: u32,
 }
 
 impl Levels {
@@ -152,6 +153,7 @@ impl Levels {
             strip_scopes: Vec::new(),
             strip_routes: Vec::new(),
             scene_epoch: 0,
+            mix_mic_listeners: 0,
         }
     }
 }
@@ -185,6 +187,7 @@ impl Clone for Levels {
             strip_scopes: self.strip_scopes.clone(),
             strip_routes: self.strip_routes.clone(),
             scene_epoch: self.scene_epoch,
+            mix_mic_listeners: self.mix_mic_listeners,
         }
     }
 }
@@ -1335,13 +1338,20 @@ fn encode_levels(levels: &Levels) -> String {
     }
     for sink in &levels.sinks {
         lines.push(format!(
-            "sink\t{}\t{}",
+            "sink\t{}\t{}\t{}\t{}\t{}\t{}",
             one_line(&sink.node_name),
-            one_line(&sink.description)
+            one_line(&sink.description),
+            one_line(&sink.form_factor),
+            one_line(&sink.device_id),
+            one_line(&sink.bus),
+            one_line(&sink.bluez_profile)
         ));
     }
     for (id, state) in &levels.strip_routes {
         lines.push(format!("route\t{id}\t{}", state.token()));
+    }
+    if levels.mix_mic_listeners != 0 {
+        lines.push(format!("listeners={}", levels.mix_mic_listeners));
     }
     lines.join("\n")
 }
@@ -1499,13 +1509,20 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             };
             levels.catalog.push(node);
         } else if let Some(rest) = line.strip_prefix("sink\t") {
-            let Some((name, description)) = rest.split_once('\t') else {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            if fields.len() < 2 {
                 return Err(ControlError::new(format!("bad sink line {rest}")));
-            };
+            }
             levels.sinks.push(ListedSink {
-                node_name: name.to_string(),
-                description: description.to_string(),
+                node_name: fields[0].to_string(),
+                description: fields[1].to_string(),
+                form_factor: fields.get(2).unwrap_or(&"").to_string(),
+                device_id: fields.get(3).unwrap_or(&"").to_string(),
+                bus: fields.get(4).unwrap_or(&"").to_string(),
+                bluez_profile: fields.get(5).unwrap_or(&"").to_string(),
             });
+        } else if let Some(rest) = line.strip_prefix("listeners=") {
+            levels.mix_mic_listeners = parse_u32(rest)?;
         } else if let Some(rest) = line.strip_prefix("momentary=") {
             levels.momentary_lufs = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("short=") {
@@ -2038,10 +2055,15 @@ fn sample_levels(before: f32) -> Levels {
         description: "A node".to_string(),
         application_name: String::new(),
         binary: String::new(),
+        form_factor: String::new(),
+        device_id: String::new(),
+        bus: String::new(),
+        bluez_profile: String::new(),
     });
     sample.sinks.push(ListedSink {
         node_name: "sink-a".to_string(),
         description: "A sink".to_string(),
+        ..ListedSink::default()
     });
     sample.failure = Some("none yet".to_string());
     sample
@@ -2351,6 +2373,47 @@ mod levels_protocol_tests {
         let without = encode_levels(&sample_levels(-12.0));
         assert!(!without.lines().any(|line| line.starts_with("route\t")));
         assert!(decode_levels(&without).unwrap().strip_routes.is_empty());
+    }
+
+    #[test]
+    fn mix_mic_listeners_round_trip_and_absent_is_zero() {
+        let mut levels = sample_levels(-12.0);
+        levels.mix_mic_listeners = 3;
+        levels.sinks[0].form_factor = "headset".into();
+        levels.sinks[0].device_id = "dev-1".into();
+        levels.sinks[0].bus = "usb".into();
+        levels.catalog[0].form_factor = "headset".into();
+        levels.catalog[0].device_id = "dev-1".into();
+        levels.catalog[0].bus = "usb".into();
+        let encoded = encode_levels(&levels);
+        assert!(encoded.contains("listeners=3"));
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(decoded.mix_mic_listeners, 3);
+        assert_eq!(decoded.sinks[0].form_factor, "headset");
+        assert_eq!(decoded.sinks[0].device_id, "dev-1");
+        assert_eq!(decoded.sinks[0].bus, "usb");
+        assert!(decoded.sinks[0].bluez_profile.is_empty());
+        assert_eq!(decoded.catalog[0].device_id, "dev-1");
+        assert_eq!(decoded.catalog[0].form_factor, "headset");
+        assert_eq!(decoded.catalog[0].bus, "usb");
+        let bare = encoded
+            .lines()
+            .filter(|line| !line.starts_with("listeners="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = decode_levels(&bare).unwrap();
+        assert_eq!(old.mix_mic_listeners, 0);
+        assert_eq!(old.strips, levels.strips);
+        let legacy_sink = decode_levels("published=1\nsink\tsink-a\tA sink\n").unwrap();
+        assert_eq!(legacy_sink.mix_mic_listeners, 0);
+        assert!(legacy_sink.sinks[0].form_factor.is_empty());
+        assert!(legacy_sink.sinks[0].device_id.is_empty());
+        assert!(legacy_sink.sinks[0].bus.is_empty());
+        assert!(legacy_sink.sinks[0].bluez_profile.is_empty());
+        let legacy_node =
+            decode_levels("published=1\nnode\tdevice\tnode-a\tA node\tdevice:node-a\n").unwrap();
+        assert!(legacy_node.catalog[0].device_id.is_empty());
+        assert!(legacy_node.catalog[0].form_factor.is_empty());
     }
 
     #[test]

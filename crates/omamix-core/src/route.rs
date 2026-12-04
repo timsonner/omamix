@@ -131,10 +131,14 @@ pub fn is_playback_sink_class(class: &str) -> bool {
     class == "Audio/Sink" || class.starts_with("Audio/Sink/") || class == "Audio/Duplex"
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListedSink {
     pub node_name: String,
     pub description: String,
+    pub form_factor: String,
+    pub device_id: String,
+    pub bus: String,
+    pub bluez_profile: String,
 }
 
 pub fn listed_sinks(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<ListedSink> {
@@ -157,6 +161,10 @@ pub fn listed_sinks(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<Liste
         out.push(ListedSink {
             node_name: node.node_name.clone(),
             description: node.description.clone(),
+            form_factor: node.form_factor.clone(),
+            device_id: node.device_id.clone(),
+            bus: node.bus.clone(),
+            bluez_profile: node.bluez_profile.clone(),
         });
     }
     out
@@ -184,9 +192,13 @@ pub struct ListedNode {
     pub description: String,
     pub application_name: String,
     pub binary: String,
+    pub form_factor: String,
+    pub device_id: String,
+    pub bus: String,
+    pub bluez_profile: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogNode {
     pub node_name: String,
     pub description: String,
@@ -196,6 +208,10 @@ pub struct CatalogNode {
     pub client_id: Option<u32>,
     pub pid: Option<u32>,
     pub omamix_owned: bool,
+    pub form_factor: String,
+    pub device_id: String,
+    pub bus: String,
+    pub bluez_profile: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,7 +262,7 @@ pub fn strips_token(node: &ListedNode) -> String {
 }
 
 pub fn format_listed_node(node: &ListedNode) -> String {
-    match node.kind {
+    let mut line = match node.kind {
         ListedKind::Device => format!(
             "device\t{}\t{}\t{}",
             listed_field(&node.node_name),
@@ -261,7 +277,22 @@ pub fn format_listed_node(node: &ListedNode) -> String {
             listed_field(&node.binary),
             strips_token(node)
         ),
+    };
+    if !node.form_factor.is_empty()
+        || !node.device_id.is_empty()
+        || !node.bus.is_empty()
+        || !node.bluez_profile.is_empty()
+    {
+        line.push('\t');
+        line.push_str(&listed_field(&node.form_factor));
+        line.push('\t');
+        line.push_str(&listed_field(&node.device_id));
+        line.push('\t');
+        line.push_str(&listed_field(&node.bus));
+        line.push('\t');
+        line.push_str(&listed_field(&node.bluez_profile));
     }
+    line
 }
 
 pub fn format_listed_nodes(nodes: &[ListedNode]) -> String {
@@ -284,29 +315,64 @@ pub fn format_listed_nodes(nodes: &[ListedNode]) -> String {
 
 pub fn parse_listed_line(line: &str) -> Option<ListedNode> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let node = match fields.as_slice() {
-        ["device", node_name, description, _] if !node_name.is_empty() => ListedNode {
-            kind: ListedKind::Device,
-            node_name: (*node_name).to_string(),
-            description: (*description).to_string(),
-            application_name: String::new(),
-            binary: String::new(),
-        },
-        ["app", node_name, description, application_name, binary, _]
-            if !node_name.is_empty() && !application_name.is_empty() && !binary.is_empty() =>
-        {
+    let (mut node, token_index) = if fields.first().copied() == Some("device")
+        && fields.len() >= 4
+        && !fields[1].is_empty()
+    {
+        (
+            ListedNode {
+                kind: ListedKind::Device,
+                node_name: fields[1].to_string(),
+                description: fields[2].to_string(),
+                application_name: String::new(),
+                binary: String::new(),
+                form_factor: String::new(),
+                device_id: String::new(),
+                bus: String::new(),
+                bluez_profile: String::new(),
+            },
+            3,
+        )
+    } else if fields.first().copied() == Some("app")
+        && fields.len() >= 6
+        && !fields[1].is_empty()
+        && !fields[3].is_empty()
+        && !fields[4].is_empty()
+    {
+        (
             ListedNode {
                 kind: ListedKind::App,
-                node_name: (*node_name).to_string(),
-                description: (*description).to_string(),
-                application_name: (*application_name).to_string(),
-                binary: (*binary).to_string(),
-            }
-        }
-        _ => return None,
+                node_name: fields[1].to_string(),
+                description: fields[2].to_string(),
+                application_name: fields[3].to_string(),
+                binary: fields[4].to_string(),
+                form_factor: String::new(),
+                device_id: String::new(),
+                bus: String::new(),
+                bluez_profile: String::new(),
+            },
+            5,
+        )
+    } else {
+        return None;
     };
-    let token = *fields.last()?;
-    if token == strips_token(&node) {
+    let role = &fields[token_index + 1..];
+    if let Some(value) = role.first() {
+        node.form_factor = (*value).to_string();
+    }
+    if let Some(value) = role.get(1) {
+        node.device_id = (*value).to_string();
+    }
+    if let Some(value) = role.get(2) {
+        node.bus = (*value).to_string();
+    }
+    if let Some(value) = role.get(3) {
+        node.bluez_profile = (*value).to_string();
+    }
+    if fields
+        .get(token_index)
+        .is_some_and(|token| *token == strips_token(&node))
+    {
         Some(node)
     } else {
         None
@@ -326,6 +392,10 @@ pub fn listable_nodes(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<Lis
                 description: node.description.clone(),
                 application_name: String::new(),
                 binary: String::new(),
+                form_factor: node.form_factor.clone(),
+                device_id: node.device_id.clone(),
+                bus: node.bus.clone(),
+                bluez_profile: node.bluez_profile.clone(),
             });
         } else if is_playback_stream_class(&node.media_class)
             && !node.application_name.is_empty()
@@ -337,6 +407,10 @@ pub fn listable_nodes(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<Lis
                 description: node.description.clone(),
                 application_name: node.application_name.clone(),
                 binary: node.binary.clone(),
+                form_factor: node.form_factor.clone(),
+                device_id: node.device_id.clone(),
+                bus: node.bus.clone(),
+                bluez_profile: node.bluez_profile.clone(),
             });
         }
     }
@@ -521,6 +595,10 @@ pub struct NodeIdentity {
     pub pid: Option<u32>,
     pub object_serial: Option<u64>,
     pub omamix_owned: bool,
+    pub form_factor: String,
+    pub device_id: String,
+    pub bus: String,
+    pub bluez_profile: String,
 }
 
 impl NodeIdentity {
@@ -538,6 +616,17 @@ impl NodeIdentity {
                 "application.process.id" => identity.pid = value.parse().ok(),
                 "object.serial" => identity.object_serial = value.parse().ok(),
                 "omamix.owned" => identity.omamix_owned = value == "true",
+                "device.form-factor" if !value.is_empty() => {
+                    identity.form_factor = value.to_string()
+                }
+                "device.id" if !value.is_empty() => identity.device_id = value.to_string(),
+                "device.bus" if !value.is_empty() => identity.bus = value.to_string(),
+                "api.bluez5.profile" if !value.is_empty() => {
+                    identity.bluez_profile = value.to_string()
+                }
+                "bluez5.profile" if identity.bluez_profile.is_empty() && !value.is_empty() => {
+                    identity.bluez_profile = value.to_string()
+                }
                 _ => {}
             }
         }
@@ -574,6 +663,18 @@ impl NodeIdentity {
             self.object_serial = bound.object_serial;
         }
         self.omamix_owned |= bound.omamix_owned;
+        if self.form_factor.is_empty() {
+            self.form_factor.clone_from(&bound.form_factor);
+        }
+        if self.device_id.is_empty() {
+            self.device_id.clone_from(&bound.device_id);
+        }
+        if self.bus.is_empty() {
+            self.bus.clone_from(&bound.bus);
+        }
+        if self.bluez_profile.is_empty() {
+            self.bluez_profile.clone_from(&bound.bluez_profile);
+        }
     }
 
     pub fn playback_stream(&self, node_id: u32) -> PlaybackStream {
@@ -1053,13 +1154,8 @@ mod tests {
     fn catalog(name: &str, class: &str) -> CatalogNode {
         CatalogNode {
             node_name: name.to_string(),
-            description: String::new(),
             media_class: class.to_string(),
-            application_name: String::new(),
-            binary: String::new(),
-            client_id: None,
-            pid: None,
-            omamix_owned: false,
+            ..CatalogNode::default()
         }
     }
 
@@ -1095,6 +1191,10 @@ mod tests {
             description: "a\ttone\nline".into(),
             application_name: "tone app".into(),
             binary: "pw-cat".into(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
         };
         let device = ListedNode {
             kind: ListedKind::Device,
@@ -1102,6 +1202,10 @@ mod tests {
             description: "Mic".into(),
             application_name: String::new(),
             binary: String::new(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
         };
         let earlier = ListedNode {
             kind: ListedKind::Device,
@@ -1109,6 +1213,10 @@ mod tests {
             description: String::new(),
             application_name: String::new(),
             binary: String::new(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
         };
         let text = format_listed_nodes(&[app.clone(), device.clone(), earlier.clone()]);
         let lines: Vec<_> = text.lines().collect();
@@ -1216,10 +1324,12 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
                 ListedSink {
                     node_name: "speakers".into(),
                     description: "Speakers".into(),
+                    ..ListedSink::default()
                 },
                 ListedSink {
                     node_name: "combo".into(),
                     description: String::new(),
+                    ..ListedSink::default()
                 },
             ]
         );
@@ -1274,5 +1384,50 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
             SourceKind::CaptureDevice { ref node_name } if node_name == "node-b"
         ));
         assert!(matches!(strips[2].source, SourceKind::DefaultSource));
+    }
+
+    #[test]
+    fn listed_role_fields_round_trip_and_old_lines_stay_empty() {
+        let mut device = ListedNode {
+            kind: ListedKind::Device,
+            node_name: "combo-source".into(),
+            description: "Mic".into(),
+            application_name: String::new(),
+            binary: String::new(),
+            form_factor: "headset".into(),
+            device_id: "dev-1".into(),
+            bus: "usb".into(),
+            bluez_profile: String::new(),
+        };
+        let line = format_listed_node(&device);
+        let parsed = parse_listed_line(&line).unwrap();
+        assert_eq!(parsed.form_factor, "headset");
+        assert_eq!(parsed.device_id, "dev-1");
+        assert_eq!(parsed.bus, "usb");
+        assert!(parsed.bluez_profile.is_empty());
+        let old = parse_listed_line("device\tcombo-source\tMic\tdevice:combo-source").unwrap();
+        assert!(old.form_factor.is_empty());
+        assert!(old.device_id.is_empty());
+        assert!(old.bus.is_empty());
+        assert!(old.bluez_profile.is_empty());
+        device.bluez_profile = "headset-head-unit".into();
+        let again = parse_listed_line(&format_listed_node(&device)).unwrap();
+        assert_eq!(again.bluez_profile, "headset-head-unit");
+        let identity = NodeIdentity::from_props([
+            ("node.name", "combo-source"),
+            ("device.id", "dev-1"),
+            ("bluez5.profile", "hsp-hs"),
+            ("api.bluez5.profile", "headset-head-unit"),
+            ("device.bus", "bluetooth"),
+        ]);
+        assert_eq!(identity.device_id, "dev-1");
+        assert_eq!(identity.bus, "bluetooth");
+        assert_eq!(identity.bluez_profile, "headset-head-unit");
+        assert!(identity.form_factor.is_empty());
+        let absent = NodeIdentity::from_props([("node.name", "plain-source")]);
+        assert!(absent.form_factor.is_empty());
+        assert!(absent.device_id.is_empty());
+        assert!(absent.bus.is_empty());
+        assert!(absent.bluez_profile.is_empty());
     }
 }
