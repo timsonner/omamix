@@ -499,11 +499,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 ui.checkbox(&mut edit.show_scope, "Scope");
             });
             duck_controls(ui, &mut edit.duck, view.sidechains);
-            let was_monitor = edit.monitor_mix;
             ui.checkbox(&mut edit.monitor_mix, "Listen");
-            if edit.monitor_mix && !was_monitor && edit.monitor_sink.trim().is_empty() {
-                edit.monitor_sink = "default".to_string();
-            }
             sink_picker(ui, &mut edit.monitor_sink, view.sinks);
             for line in listen_lines(
                 edit.monitor_mix,
@@ -1027,6 +1023,8 @@ const SPEAKER_WARNING: &str = "This output looks like speakers. A live mic can p
 const BLUETOOTH_HFP_WARNING: &str =
     "This Bluetooth link may drop to low-quality mono while the mic is in use.";
 
+const PICK_OUTPUT: &str = "Pick an output.";
+
 pub(crate) struct MixMicCopy {
     pub count: String,
     pub nobody: Option<&'static str>,
@@ -1058,7 +1056,9 @@ fn listen_lines(
     default_source: Option<&str>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if listen_on && !monitor_sink.trim().is_empty() {
+    if listen_on && monitor_sink.trim().is_empty() {
+        lines.push(PICK_OUTPUT.to_string());
+    } else if listen_on && !monitor_sink.trim().is_empty() {
         lines.push(format!(
             "Listening on {}",
             sink_caption(monitor_sink, sinks)
@@ -1082,7 +1082,8 @@ fn listen_lines(
     {
         lines.push(HARDWARE_MONITOR_HINT.to_string());
     }
-    if capture_exists
+    if listen_on
+        && capture_exists
         && selected.is_some_and(|sink| device_role::form_factor_is_loudspeaker(&sink.form_factor))
     {
         lines.push(SPEAKER_WARNING.to_string());
@@ -1935,6 +1936,27 @@ mod tests {
         assert!(speakers.contains(super::SPEAKER_WARNING));
         assert!(!speakers.contains(super::HARDWARE_MONITOR_HINT));
         assert!(speakers.contains("Listening on Room speakers (speaker-sink)"));
+
+        let speakers_off = paint_master(
+            false,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Room speakers",
+                "speaker",
+                "out-1",
+                "",
+                "",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "", "")],
+            None,
+        );
+        assert!(!speakers_off.contains(super::SPEAKER_WARNING));
+
+        let unpicked = paint_master(true, "", &[], std::slice::from_ref(&mic), &[], None);
+        assert!(unpicked.contains("Pick an output."));
+        assert!(!unpicked.contains("Listening on"));
 
         let internal = paint_master(
             true,

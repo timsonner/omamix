@@ -250,9 +250,6 @@ impl Picker {
             return false;
         }
         self.scene.master.monitor_mix = on;
-        if on {
-            assign_monitor_sink_on_enable(&mut self.scene.master);
-        }
         self.touch(now);
         true
     }
@@ -1454,7 +1451,7 @@ mod tests {
         assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_mix(true, now));
         assert!(picker.scene().master.monitor_mix);
-        assert_eq!(picker.scene().master.monitor_sink, "default");
+        assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_sink("desk", now));
         assert_eq!(picker.scene().master.monitor_sink, "desk");
         assert!(picker.set_headphones(id, true, now));

@@ -262,7 +262,7 @@ pub fn strips_token(node: &ListedNode) -> String {
 }
 
 pub fn format_listed_node(node: &ListedNode) -> String {
-    let mut line = match node.kind {
+    match node.kind {
         ListedKind::Device => format!(
             "device\t{}\t{}\t{}",
             listed_field(&node.node_name),
@@ -277,22 +277,7 @@ pub fn format_listed_node(node: &ListedNode) -> String {
             listed_field(&node.binary),
             strips_token(node)
         ),
-    };
-    if !node.form_factor.is_empty()
-        || !node.device_id.is_empty()
-        || !node.bus.is_empty()
-        || !node.bluez_profile.is_empty()
-    {
-        line.push('\t');
-        line.push_str(&listed_field(&node.form_factor));
-        line.push('\t');
-        line.push_str(&listed_field(&node.device_id));
-        line.push('\t');
-        line.push_str(&listed_field(&node.bus));
-        line.push('\t');
-        line.push_str(&listed_field(&node.bluez_profile));
     }
-    line
 }
 
 pub fn format_listed_nodes(nodes: &[ListedNode]) -> String {
@@ -1386,6 +1371,45 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
         assert!(matches!(strips[2].source, SourceKind::DefaultSource));
     }
 
+    fn parse_listed_line_v33(line: &str) -> Option<ListedNode> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let node = match fields.as_slice() {
+            ["device", node_name, description, _] if !node_name.is_empty() => ListedNode {
+                kind: ListedKind::Device,
+                node_name: (*node_name).to_string(),
+                description: (*description).to_string(),
+                application_name: String::new(),
+                binary: String::new(),
+                form_factor: String::new(),
+                device_id: String::new(),
+                bus: String::new(),
+                bluez_profile: String::new(),
+            },
+            ["app", node_name, description, application_name, binary, _]
+                if !node_name.is_empty() && !application_name.is_empty() && !binary.is_empty() =>
+            {
+                ListedNode {
+                    kind: ListedKind::App,
+                    node_name: (*node_name).to_string(),
+                    description: (*description).to_string(),
+                    application_name: (*application_name).to_string(),
+                    binary: (*binary).to_string(),
+                    form_factor: String::new(),
+                    device_id: String::new(),
+                    bus: String::new(),
+                    bluez_profile: String::new(),
+                }
+            }
+            _ => return None,
+        };
+        let token = *fields.last()?;
+        if token == strips_token(&node) {
+            Some(node)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn listed_role_fields_round_trip_and_old_lines_stay_empty() {
         let mut device = ListedNode {
@@ -1400,19 +1424,27 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
             bluez_profile: String::new(),
         };
         let line = format_listed_node(&device);
-        let parsed = parse_listed_line(&line).unwrap();
-        assert_eq!(parsed.form_factor, "headset");
-        assert_eq!(parsed.device_id, "dev-1");
-        assert_eq!(parsed.bus, "usb");
+        assert_eq!(line, "device\tcombo-source\tMic\tdevice:combo-source");
+        let parsed = parse_listed_line_v33(&line).unwrap();
+        assert!(parsed.form_factor.is_empty());
+        assert!(parsed.device_id.is_empty());
+        assert!(parsed.bus.is_empty());
         assert!(parsed.bluez_profile.is_empty());
+        assert!(
+            parse_listed_line_v33(
+                "device\tcombo-source\tMic\tdevice:combo-source\theadset\tdev-1\tusb\t"
+            )
+            .is_none()
+        );
         let old = parse_listed_line("device\tcombo-source\tMic\tdevice:combo-source").unwrap();
         assert!(old.form_factor.is_empty());
         assert!(old.device_id.is_empty());
         assert!(old.bus.is_empty());
         assert!(old.bluez_profile.is_empty());
         device.bluez_profile = "headset-head-unit".into();
-        let again = parse_listed_line(&format_listed_node(&device)).unwrap();
-        assert_eq!(again.bluez_profile, "headset-head-unit");
+        let again = format_listed_node(&device);
+        assert_eq!(again, "device\tcombo-source\tMic\tdevice:combo-source");
+        assert!(parse_listed_line_v33(&again).is_some());
         let identity = NodeIdentity::from_props([
             ("node.name", "combo-source"),
             ("device.id", "dev-1"),

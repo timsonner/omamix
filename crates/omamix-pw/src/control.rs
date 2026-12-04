@@ -1287,6 +1287,51 @@ fn finish_levels(state: &ControlState, body: String) -> String {
     format!("{body}\nscene={}", state.scene_epoch())
 }
 
+fn listed_node_has_role(node: &route::ListedNode) -> bool {
+    !node.form_factor.is_empty()
+        || !node.device_id.is_empty()
+        || !node.bus.is_empty()
+        || !node.bluez_profile.is_empty()
+}
+
+fn listed_sink_has_role(sink: &ListedSink) -> bool {
+    !sink.form_factor.is_empty()
+        || !sink.device_id.is_empty()
+        || !sink.bus.is_empty()
+        || !sink.bluez_profile.is_empty()
+}
+
+fn apply_node_role(catalog: &mut [route::ListedNode], rest: &str) {
+    let fields: Vec<&str> = rest.split('\t').collect();
+    let Some(token) = fields.first().copied().filter(|token| !token.is_empty()) else {
+        return;
+    };
+    let Some(node) = catalog
+        .iter_mut()
+        .find(|node| route::strips_token(node) == token)
+    else {
+        return;
+    };
+    node.form_factor = fields.get(1).copied().unwrap_or("").to_string();
+    node.device_id = fields.get(2).copied().unwrap_or("").to_string();
+    node.bus = fields.get(3).copied().unwrap_or("").to_string();
+    node.bluez_profile = fields.get(4).copied().unwrap_or("").to_string();
+}
+
+fn apply_sink_role(sinks: &mut [ListedSink], rest: &str) {
+    let fields: Vec<&str> = rest.split('\t').collect();
+    let Some(name) = fields.first().copied().filter(|name| !name.is_empty()) else {
+        return;
+    };
+    let Some(sink) = sinks.iter_mut().find(|sink| sink.node_name == name) else {
+        return;
+    };
+    sink.form_factor = fields.get(1).copied().unwrap_or("").to_string();
+    sink.device_id = fields.get(2).copied().unwrap_or("").to_string();
+    sink.bus = fields.get(3).copied().unwrap_or("").to_string();
+    sink.bluez_profile = fields.get(4).copied().unwrap_or("").to_string();
+}
+
 fn encode_levels(levels: &Levels) -> String {
     let mut lines = Vec::new();
     lines.push(format!("published={}", flag(levels.published)));
@@ -1335,17 +1380,33 @@ fn encode_levels(levels: &Levels) -> String {
     }
     for node in &levels.catalog {
         lines.push(format!("node\t{}", route::format_listed_node(node)));
+        if listed_node_has_role(node) {
+            lines.push(format!(
+                "noderole\t{}\t{}\t{}\t{}\t{}",
+                route::strips_token(node),
+                one_line(&node.form_factor),
+                one_line(&node.device_id),
+                one_line(&node.bus),
+                one_line(&node.bluez_profile)
+            ));
+        }
     }
     for sink in &levels.sinks {
         lines.push(format!(
-            "sink\t{}\t{}\t{}\t{}\t{}\t{}",
+            "sink\t{}\t{}",
             one_line(&sink.node_name),
-            one_line(&sink.description),
-            one_line(&sink.form_factor),
-            one_line(&sink.device_id),
-            one_line(&sink.bus),
-            one_line(&sink.bluez_profile)
+            one_line(&sink.description)
         ));
+        if listed_sink_has_role(sink) {
+            lines.push(format!(
+                "sinkrole\t{}\t{}\t{}\t{}\t{}",
+                one_line(&sink.node_name),
+                one_line(&sink.form_factor),
+                one_line(&sink.device_id),
+                one_line(&sink.bus),
+                one_line(&sink.bluez_profile)
+            ));
+        }
     }
     for (id, state) in &levels.strip_routes {
         lines.push(format!("route\t{id}\t{}", state.token()));
@@ -1503,11 +1564,15 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             let id = parse_u64(parts.next().unwrap_or(""))?;
             let muted = parse_flag(parts.next().unwrap_or(""))?;
             levels.strip_muted.push((id, muted));
+        } else if let Some(rest) = line.strip_prefix("noderole\t") {
+            apply_node_role(&mut levels.catalog, rest);
         } else if let Some(rest) = line.strip_prefix("node\t") {
             let Some(node) = route::parse_listed_line(rest) else {
                 return Err(ControlError::new(format!("bad catalog line {rest}")));
             };
             levels.catalog.push(node);
+        } else if let Some(rest) = line.strip_prefix("sinkrole\t") {
+            apply_sink_role(&mut levels.sinks, rest);
         } else if let Some(rest) = line.strip_prefix("sink\t") {
             let fields: Vec<&str> = rest.split('\t').collect();
             if fields.len() < 2 {
@@ -2396,6 +2461,33 @@ mod levels_protocol_tests {
         assert_eq!(decoded.catalog[0].device_id, "dev-1");
         assert_eq!(decoded.catalog[0].form_factor, "headset");
         assert_eq!(decoded.catalog[0].bus, "usb");
+        let node_line = encoded
+            .lines()
+            .find(|line| line.starts_with("node\t"))
+            .unwrap();
+        assert_eq!(node_line, "node\tdevice\tnode-a\tA node\tdevice:node-a");
+        assert!(encoded.contains("noderole\tdevice:node-a\theadset\tdev-1\tusb\t"));
+        assert!(
+            encoded.contains("sink\tsink-a\tA sink\n")
+                || encoded.lines().any(|line| line == "sink\tsink-a\tA sink")
+        );
+        assert!(encoded.contains("sinkrole\tsink-a\theadset\tdev-1\tusb\t"));
+        let old_client = encoded
+            .lines()
+            .filter(|line| {
+                !line.starts_with("noderole\t")
+                    && !line.starts_with("sinkrole\t")
+                    && !line.starts_with("listeners=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = decode_levels(&old_client).unwrap();
+        assert_eq!(old.catalog[0].node_name, "node-a");
+        assert!(old.catalog[0].form_factor.is_empty());
+        assert!(old.catalog[0].device_id.is_empty());
+        assert_eq!(old.sinks[0].description, "A sink");
+        assert!(old.sinks[0].form_factor.is_empty());
+        assert_eq!(old.mix_mic_listeners, 0);
         let bare = encoded
             .lines()
             .filter(|line| !line.starts_with("listeners="))
