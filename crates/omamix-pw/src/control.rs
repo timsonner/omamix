@@ -15,6 +15,7 @@ use omamix_core::scope::SCOPE_FRAMES;
 pub use crate::display::DisplayAsk;
 
 use omamix_core::comp::CompUpdate;
+use omamix_core::desktop_route::RouteState;
 use omamix_core::effect::MasterChain;
 use omamix_core::eq::EqUpdate;
 use omamix_core::graph::Scene;
@@ -118,6 +119,7 @@ pub struct Levels {
     pub master_scope_l: Vec<f32>,
     pub master_scope_r: Vec<f32>,
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
+    pub strip_routes: Vec<(u64, RouteState)>,
 }
 
 impl Levels {
@@ -147,6 +149,7 @@ impl Levels {
             master_scope_l: Vec::new(),
             master_scope_r: Vec::new(),
             strip_scopes: Vec::new(),
+            strip_routes: Vec::new(),
         }
     }
 }
@@ -178,6 +181,7 @@ impl Clone for Levels {
             master_scope_l: self.master_scope_l.clone(),
             master_scope_r: self.master_scope_r.clone(),
             strip_scopes: self.strip_scopes.clone(),
+            strip_routes: self.strip_routes.clone(),
         }
     }
 }
@@ -1216,6 +1220,9 @@ fn encode_levels(levels: &Levels) -> String {
             one_line(&sink.description)
         ));
     }
+    for (id, state) in &levels.strip_routes {
+        lines.push(format!("route\t{id}\t{}", state.token()));
+    }
     lines.join("\n")
 }
 
@@ -1385,6 +1392,13 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.sample_peak = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("integrated_lufs=") {
             levels.integrated_lufs = Some(parse_f32(rest)?);
+        } else if let Some(rest) = line.strip_prefix("route\t") {
+            let mut parts = rest.split('\t');
+            let id = parse_u64(parts.next().unwrap_or(""))?;
+            let Some(state) = RouteState::from_token(parts.next().unwrap_or("")) else {
+                return Err(ControlError::new(format!("bad route line {rest}")));
+            };
+            levels.strip_routes.push((id, state));
         } else if let Some(rest) = line.strip_prefix("scope\t") {
             decode_scope_line(rest, &mut levels)?;
         }
@@ -2185,6 +2199,36 @@ mod levels_protocol_tests {
         let again = decode_levels(&legacy).unwrap();
         assert_eq!(again.xruns, 0);
         assert_eq!(again.master_limit_gr, 0.0);
+    }
+
+    #[test]
+    fn strip_routes_round_trip_and_absent_lines_are_empty() {
+        let mut levels = sample_levels(-12.0);
+        levels.strip_routes = vec![
+            (1, RouteState::Routed),
+            (4, RouteState::CouldNotMove),
+            (9, RouteState::ReleasedLoopGuard),
+        ];
+        let encoded = encode_levels(&levels);
+        assert!(encoded.contains("route\t1\trouted"));
+        assert!(encoded.contains("route\t4\tpinned"));
+        assert!(encoded.contains("route\t9\tloop"));
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(decoded.strip_routes, levels.strip_routes);
+        assert_eq!(decoded.xruns, levels.xruns);
+        assert_eq!(decoded.default_source, levels.default_source);
+        let bare = encoded
+            .lines()
+            .filter(|line| !line.starts_with("route\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = decode_levels(&bare).unwrap();
+        assert!(old.strip_routes.is_empty());
+        assert_eq!(old.strips, levels.strips);
+        assert_eq!(old.sinks, levels.sinks);
+        let without = encode_levels(&sample_levels(-12.0));
+        assert!(!without.lines().any(|line| line.starts_with("route\t")));
+        assert!(decode_levels(&without).unwrap().strip_routes.is_empty());
     }
 
     #[test]

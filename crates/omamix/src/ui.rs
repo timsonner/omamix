@@ -6,6 +6,7 @@ use omamix_core::comp::{
     COMP_THRESHOLD_MIN_DB, CompSettings,
 };
 use omamix_core::db::{format_db, parse_db_label};
+use omamix_core::desktop_route::RouteState;
 use omamix_core::duck::{
     DUCK_ATTACK_MAX_MS, DUCK_ATTACK_MIN_MS, DUCK_DEPTH_MAX_DB, DUCK_DEPTH_MIN_DB, DUCK_HOLD_MAX_MS,
     DUCK_HOLD_MIN_MS, DUCK_RELEASE_MAX_MS, DUCK_RELEASE_MIN_MS, DUCK_THRESHOLD_MAX_DB,
@@ -167,6 +168,7 @@ pub struct StripEdit {
     pub mute: bool,
     pub solo: bool,
     pub headphones: bool,
+    pub route_to_omamix: bool,
     pub duck_exclude: bool,
     pub remove: bool,
     pub nr: NrEdit,
@@ -231,6 +233,8 @@ pub struct MasterView<'a> {
 pub struct StripFace<'a> {
     pub source_muted: bool,
     pub scope: Option<&'a Waveform>,
+    pub route: Option<RouteState>,
+    pub monitor_mix: bool,
 }
 
 pub fn strip_panel(
@@ -243,6 +247,8 @@ pub fn strip_panel(
     face: StripFace<'_>,
 ) -> StripEdit {
     let source_muted = face.source_muted;
+    let route = face.route;
+    let monitor_mix = face.monitor_mix;
     let show_scope = face.scope.is_some();
     let empty = Waveform::new();
     let scope = face.scope.unwrap_or(&empty);
@@ -253,6 +259,7 @@ pub fn strip_panel(
         mute: strip.mute,
         solo: strip.solo,
         headphones: strip.monitor_headphones,
+        route_to_omamix: strip.route_to_omamix,
         duck_exclude: strip.duck_exclude,
         remove: false,
         nr: NrEdit {
@@ -309,7 +316,22 @@ pub fn strip_panel(
                     edit.remove = true;
                 }
             });
-            ui.checkbox(&mut edit.headphones, "Headphones");
+            if matches!(strip.source, SourceKind::Application(_)) {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut edit.headphones, "Headphones");
+                    ui.checkbox(&mut edit.route_to_omamix, "Route to omamix");
+                });
+                if let Some(state) = route {
+                    ui.label(route_status_line(state));
+                    if state == RouteState::Routed && !monitor_mix {
+                        ui.label(
+                            "Listen is off, so you will not hear this app. Mix Mic still gets it.",
+                        );
+                    }
+                }
+            } else {
+                ui.checkbox(&mut edit.headphones, "Headphones");
+            }
             ui.checkbox(&mut edit.duck_exclude, "Exclude");
             let effects =
                 egui::CollapsingHeader::new("Effects").id_salt(("strip-effects", strip.id.0));
@@ -1297,6 +1319,16 @@ fn sanitize_pan(pan: f32) -> f32 {
     }
 }
 
+fn route_status_line(state: RouteState) -> &'static str {
+    match state {
+        RouteState::Moving => "moving",
+        RouteState::Routed => "routed",
+        RouteState::CouldNotMove => "could not move (the app pins its output)",
+        RouteState::ReleasedLoopGuard => "released: loop guard",
+        RouteState::ReleasedStripRemoved => "released: strip removed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,5 +1419,110 @@ mod tests {
         };
         run_fader_frame(&ctx, &mut db, raw, false);
         assert_eq!(db, -11.5);
+    }
+
+    fn painted(output: &egui::FullOutput) -> String {
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn collect_shape(shape: &egui::epaint::Shape, text: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(painted) => {
+                text.push_str(painted.galley.text());
+                text.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape(shape, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_strip(
+        strip: &omamix_core::Strip,
+        route: Option<RouteState>,
+        monitor_mix: bool,
+    ) -> String {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            strip_panel(
+                ui,
+                strip,
+                &StripMeters::silent(),
+                0.0,
+                48_000,
+                false,
+                StripFace {
+                    source_muted: false,
+                    scope: None,
+                    route,
+                    monitor_mix,
+                },
+            );
+        });
+        let text = painted(&output);
+        output.textures_delta.clear();
+        text
+    }
+
+    #[test]
+    fn route_checkbox_is_only_on_application_strips_and_states_render() {
+        use omamix_core::route::{RouteKey, SourceKind};
+        let app = omamix_core::Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(RouteKey::new("browser", "browser")),
+        );
+        let off = paint_strip(&app, None, true);
+        assert!(off.contains("Route to omamix"));
+        assert!(off.contains("Headphones"));
+        assert!(!off.contains("moving"));
+        assert!(!off.contains("Listen is off"));
+        let moving = paint_strip(&app, Some(RouteState::Moving), true);
+        assert!(moving.contains("moving"));
+        let routed = paint_strip(&app, Some(RouteState::Routed), true);
+        assert!(routed.contains("routed"));
+        assert!(
+            !routed
+                .contains("Listen is off, so you will not hear this app. Mix Mic still gets it.")
+        );
+        let quiet = paint_strip(&app, Some(RouteState::Routed), false);
+        assert!(quiet.contains("routed"));
+        assert!(
+            quiet.contains("Listen is off, so you will not hear this app. Mix Mic still gets it.")
+        );
+        let pinned = paint_strip(&app, Some(RouteState::CouldNotMove), true);
+        assert!(pinned.contains("could not move (the app pins its output)"));
+        let released = paint_strip(&app, Some(RouteState::ReleasedLoopGuard), true);
+        assert!(released.contains("released: loop guard"));
+        let removed = paint_strip(&app, Some(RouteState::ReleasedStripRemoved), true);
+        assert!(removed.contains("released: strip removed"));
+        let device = omamix_core::Strip::new(
+            2,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "mic-node".into(),
+            },
+        );
+        let device_text = paint_strip(&device, Some(RouteState::Routed), false);
+        assert!(!device_text.contains("Route to omamix"));
+        assert!(!device_text.contains("routed"));
+        let other = omamix_core::Strip::new(3, "other", SourceKind::OtherDesktopAudio);
+        assert!(!paint_strip(&other, None, true).contains("Route to omamix"));
+        let default_strip = omamix_core::Strip::new(4, "default", SourceKind::DefaultSource);
+        assert!(!paint_strip(&default_strip, None, false).contains("Route to omamix"));
     }
 }

@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use omamix_core::comp::CompUpdate;
+use omamix_core::desktop_route::{self, RouteState};
 use omamix_core::effect::{EffectKind, MasterChain};
 use omamix_core::eq::EqUpdate;
 use omamix_core::graph::{
@@ -156,6 +157,7 @@ pub struct WindowSnapshot {
     pub strip_slots: Vec<(u64, u16)>,
     /// Per strip id: true when every feeding source with a Props reading is muted.
     pub strip_muted: Vec<(u64, bool)>,
+    pub strip_routes: Vec<(u64, RouteState)>,
 }
 
 struct WindowView {
@@ -176,6 +178,7 @@ struct WindowView {
     quantum: AtomicU32,
     strip_slots: Mutex<Vec<(u64, u16)>>,
     strip_muted: Mutex<Vec<(u64, bool)>>,
+    strip_routes: Mutex<Vec<(u64, RouteState)>>,
     audio: Mutex<Option<Arc<ProcessShared>>>,
 }
 
@@ -199,6 +202,7 @@ impl WindowView {
             quantum: AtomicU32::new(0),
             strip_slots: Mutex::new(Vec::new()),
             strip_muted: Mutex::new(Vec::new()),
+            strip_routes: Mutex::new(Vec::new()),
             audio: Mutex::new(None),
         }
     }
@@ -232,6 +236,7 @@ impl WindowView {
         self.quantum.store(snap.quantum, Ordering::Relaxed);
         *lock_mutex(&self.strip_slots) = snap.strip_slots;
         *lock_mutex(&self.strip_muted) = snap.strip_muted;
+        *lock_mutex(&self.strip_routes) = snap.strip_routes;
     }
 }
 
@@ -296,6 +301,7 @@ impl WindowEngine {
             quantum: self.view.quantum.load(Ordering::Relaxed),
             strip_slots: lock_mutex(&self.view.strip_slots).clone(),
             strip_muted: lock_mutex(&self.view.strip_muted).clone(),
+            strip_routes: lock_mutex(&self.view.strip_routes).clone(),
         }
     }
 
@@ -836,6 +842,13 @@ fn pw_thread(
             links: HashMap::new(),
             next_link_key: 1,
             adapter: None,
+            desktop: None,
+            desktop_node: None,
+            metadata: None,
+            metadata_listener: None,
+            routes: desktop_route::DesktopRoutes::new(),
+            route_status: Vec::new(),
+            leave: None,
             core: core.as_raw_ptr(),
             registry: registry.as_raw_ptr(),
             stats_logged: None,
@@ -937,7 +950,15 @@ fn apply_loop_msg(
     monitor_on: &AtomicBool,
 ) -> bool {
     match msg {
-        LoopMsg::Shutdown => true,
+        LoopMsg::Shutdown => {
+            let mut inner = shared.inner.borrow_mut();
+            if inner.leave.is_none() {
+                inner.leave = Some(Leave::Restore {
+                    since: Instant::now(),
+                });
+            }
+            false
+        }
         LoopMsg::SetMasterFaderDb(db) => {
             if let Some(filter) = filter.borrow().as_ref() {
                 filter.shared().params.set_master_db(*db);
@@ -1221,6 +1242,12 @@ enum Pending {
         key: String,
         value: Option<String>,
     },
+    TargetMeta {
+        subject: u32,
+        key: String,
+        spa_type: String,
+        value: Option<String>,
+    },
     CoreDone {
         id: u32,
         seq: pw::spa::utils::result::AsyncSeq,
@@ -1228,6 +1255,17 @@ enum Pending {
     Props {
         id: u32,
         bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Leave {
+    Restore {
+        since: Instant,
+    },
+    Sync {
+        seq: pw::spa::utils::result::AsyncSeq,
+        since: Instant,
     },
 }
 
@@ -1275,6 +1313,13 @@ struct LoopInner {
     links: HashMap<u64, LiveLink>,
     next_link_key: u64,
     adapter: Option<pw::node::Node>,
+    desktop: Option<pw::node::Node>,
+    desktop_node: Option<u32>,
+    metadata: Option<pw::metadata::Metadata>,
+    metadata_listener: Option<pw::metadata::MetadataListener>,
+    routes: desktop_route::DesktopRoutes,
+    route_status: Vec<(u64, RouteState)>,
+    leave: Option<Leave>,
     core: *mut pw::sys::pw_core,
     registry: *mut pw::sys::pw_registry,
     stats_logged: Option<Instant>,
@@ -1457,6 +1502,11 @@ fn tick(
     if shared.inner.borrow().quit {
         return true;
     }
+    if shared.inner.borrow().leave.is_some() {
+        let quit = advance_leave(shared);
+        publish_view(shared, filter);
+        return quit || shared.inner.borrow().quit;
+    }
     advance_settle(shared);
     if list_if_ready(shared) {
         return true;
@@ -1482,6 +1532,7 @@ fn tick(
     log_strip_meters(shared, filter);
     log_callback_stats(shared, filter, false);
     publish_ready(shared);
+    service_routes(shared, &mut PwRoute { shared }, Instant::now(), false);
     publish_view(shared, filter);
     quit || shared.inner.borrow().quit
 }
@@ -1578,6 +1629,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
             Vec::new(),
         )
     };
+    let strip_routes = inner.route_status.clone();
     let scene = inner.scene.clone();
     drop(inner);
     if let Some(control) = &shared.control {
@@ -1608,6 +1660,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 master_scope_l: Vec::new(),
                 master_scope_r: Vec::new(),
                 strip_scopes: Vec::new(),
+                strip_routes: strip_routes.clone(),
             },
         );
         control.discard_if_idle();
@@ -1633,6 +1686,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         quantum,
         strip_slots,
         strip_muted,
+        strip_routes,
     });
 }
 
@@ -1936,6 +1990,12 @@ fn apply_event(shared: &Rc<LoopShared>, event: Pending) {
         Pending::Info { id, props } => note_info(shared, id, &props),
         Pending::LinkState { key, active, error } => note_link_state(shared, key, active, error),
         Pending::Metadata { key, value } => note_metadata(shared, &key, value.as_deref()),
+        Pending::TargetMeta {
+            subject,
+            key,
+            spa_type,
+            value,
+        } => note_target(shared, subject, &key, &spa_type, value.as_deref()),
         Pending::CoreDone { id, seq } => note_core_done(shared, id, seq),
         Pending::Props { id, bytes } => note_props(shared, id, &bytes),
     }
@@ -2060,6 +2120,9 @@ fn note_remove(shared: &LoopShared, id: u32) {
     }
     if inner.filter_node == Some(id) {
         inner.filter_node = None;
+    }
+    if inner.desktop_node == Some(id) {
+        inner.desktop_node = None;
     }
     if inner.clients.remove(&id).is_some() {
         route::forget_client(&mut inner.unlinked_clients, id);
@@ -2349,7 +2412,7 @@ fn bind_one(shared: &Rc<LoopShared>, global: &GlobalObject<PropertiesBox>) {
             let shared_loop = Rc::clone(shared);
             let listener = metadata
                 .add_listener_local()
-                .property(move |_subject, key, _type, value| {
+                .property(move |subject, key, spa_type, value| {
                     let Some(key) = key else {
                         return 0;
                     };
@@ -2358,15 +2421,20 @@ fn bind_one(shared: &Rc<LoopShared>, global: &GlobalObject<PropertiesBox>) {
                             key: key.to_string(),
                             value: value.map(str::to_string),
                         });
+                        pending.push(Pending::TargetMeta {
+                            subject,
+                            key: key.to_string(),
+                            spa_type: spa_type.unwrap_or("").to_string(),
+                            value: value.map(str::to_string),
+                        });
                     }
                     0
                 })
                 .register();
-            Binding {
-                id,
-                _listener: ProxyListener::Metadata(listener),
-                _proxy: ProxyKeep::Metadata(metadata),
-            }
+            let mut inner = shared.inner.borrow_mut();
+            inner.metadata = Some(metadata);
+            inner.metadata_listener = Some(listener);
+            return;
         }
         pw::types::ObjectType::Link => {
             let Ok(link) = registry.bind::<pw::link::Link, _>(global) else {
@@ -2651,6 +2719,11 @@ fn wanted_peers(inner: &LoopInner) -> Vec<u32> {
                     if id == mix {
                         continue;
                     }
+                    if inner.nodes.get(&id).is_some_and(|node| {
+                        node.identity.node_name == desktop_route::DESKTOP_NODE_NAME
+                    }) {
+                        continue;
+                    }
                     let stream = playback_of(inner, id);
                     if route::strip_should_attach(strip, &stream, Some(&own), Some(&graph)) {
                         peers.push(id);
@@ -2676,6 +2749,13 @@ fn wanted_peers(inner: &LoopInner) -> Vec<u32> {
             .other_desktop_streams(&streams, Some(&own), Some(&graph))
         {
             if let Some(id) = stream.node_id {
+                if inner
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|node| node.identity.node_name == desktop_route::DESKTOP_NODE_NAME)
+                {
+                    continue;
+                }
                 peers.push(id);
             }
         }
@@ -2693,7 +2773,10 @@ fn push_named_device(
     node_name: &str,
 ) {
     for (id, node) in &inner.nodes {
-        if *id == mix || node.identity.node_name != node_name {
+        if *id == mix
+            || node.identity.node_name != node_name
+            || node.identity.node_name == desktop_route::DESKTOP_NODE_NAME
+        {
             continue;
         }
         if !route::is_capture_device_class(&node.identity.media_class) {
@@ -3013,6 +3096,12 @@ fn note_owned_ids(inner: &mut LoopInner) {
         own_id,
         contract::FILTER_NODE_NAME,
     );
+    inner.desktop_node = select_owned_id(
+        &inner.nodes,
+        inner.desktop_node,
+        own_id,
+        desktop_route::DESKTOP_NODE_NAME,
+    );
 }
 
 /// Keep an id from `pw_filter_get_node_id` until the registry describes that
@@ -3305,6 +3394,9 @@ fn advance_settle(shared: &LoopShared) {
 
 fn issue_sync(shared: &LoopShared) -> Option<pw::spa::utils::result::AsyncSeq> {
     let core_ptr = shared.inner.borrow().core;
+    if core_ptr.is_null() {
+        return None;
+    }
     let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
     core.sync(0).ok()
 }
@@ -3317,6 +3409,9 @@ fn note_core_done(shared: &LoopShared, id: u32, seq: pw::spa::utils::result::Asy
     if inner.settle_pending == Some(seq) {
         inner.saw_settle_done = true;
         inner.settle_pending = None;
+    }
+    if matches!(inner.leave, Some(Leave::Sync { seq: pending, .. }) if pending == seq) {
+        inner.quit = true;
     }
 }
 
@@ -3969,6 +4064,279 @@ fn relink_if_edges_gone(shared: &LoopShared, peer: u32) {
     }
 }
 
+struct PwRoute<'a> {
+    shared: &'a LoopShared,
+}
+
+impl desktop_route::RouteIo for PwRoute<'_> {
+    fn sink_id(&self) -> Option<u32> {
+        self.shared.inner.borrow().desktop_node
+    }
+
+    fn ensure_sink(&mut self) {
+        ensure_desktop(self.shared);
+    }
+
+    fn drop_sink(&mut self) {
+        drop_desktop(self.shared);
+    }
+
+    fn write_target(
+        &mut self,
+        subject: u32,
+        value: Option<&str>,
+        spa_type: &str,
+        prior: Option<&str>,
+    ) {
+        if metadata::allow_stream_target_write(
+            subject,
+            desktop_route::TARGET_OBJECT_KEY,
+            value,
+            prior,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let inner = self.shared.inner.borrow();
+        let Some(metadata) = inner.metadata.as_ref() else {
+            return;
+        };
+        assign_stream_target(metadata, subject, value, spa_type);
+    }
+}
+
+fn note_target(shared: &LoopShared, subject: u32, key: &str, spa_type: &str, value: Option<&str>) {
+    if key != desktop_route::TARGET_OBJECT_KEY {
+        return;
+    }
+    shared
+        .inner
+        .borrow_mut()
+        .routes
+        .note_prior(subject, value, spa_type);
+}
+
+fn service_routes(
+    shared: &LoopShared,
+    io: &mut impl desktop_route::RouteIo,
+    now: Instant,
+    shutdown: bool,
+) {
+    let mut routes = std::mem::take(&mut shared.inner.borrow_mut().routes);
+    let (streams, edges) = {
+        let inner = shared.inner.borrow();
+        let mut ids = std::collections::BTreeSet::new();
+        for id in routes.subjects() {
+            ids.insert(id);
+        }
+        for id in inner.taps.keys() {
+            ids.insert(*id);
+        }
+        for edge in inner.edges.values() {
+            if Some(edge.input_node) == inner.desktop_node {
+                ids.insert(edge.output_node);
+            }
+        }
+        let desktop = inner.desktop_node;
+        let streams = ids
+            .into_iter()
+            .filter(|id| *id != 0)
+            .map(|node| {
+                let strip = strip_for_peer(&inner, node);
+                desktop_route::StreamIn {
+                    node,
+                    strip_id: strip.as_ref().map(|item| item.id.0),
+                    flag: strip
+                        .as_ref()
+                        .map(|item| item.route_to_omamix)
+                        .unwrap_or(false),
+                    live_tap: inner.taps.contains_key(&node),
+                    loop_refused: inner.refused.contains_key(&node),
+                }
+            })
+            .collect::<Vec<_>>();
+        let edges = inner
+            .edges
+            .values()
+            .filter_map(|edge| {
+                if Some(edge.input_node) == desktop {
+                    Some(edge.output_node)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        (streams, edges)
+    };
+    routes.drive(
+        io,
+        &desktop_route::DriveIn {
+            now,
+            streams: &streams,
+            edges_from: &edges,
+            shutdown,
+        },
+    );
+    let status = routes.statuses();
+    let mut inner = shared.inner.borrow_mut();
+    inner.routes = routes;
+    inner.route_status = status;
+}
+
+fn ensure_desktop(shared: &LoopShared) {
+    let core_ptr = {
+        let inner = shared.inner.borrow();
+        if inner.desktop.is_some() || inner.quit {
+            return;
+        }
+        inner.core
+    };
+    if core_ptr.is_null() {
+        return;
+    }
+    let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
+    let mut props = PropertiesBox::new();
+    for (key, value) in contract::desktop_sink_properties() {
+        props.insert(key, value);
+    }
+    props.insert("factory.name", "support.null-audio-sink");
+    if let Ok(node) = core.create_object::<pw::node::Node>("adapter", &props) {
+        shared.inner.borrow_mut().desktop = Some(node);
+    }
+}
+
+fn drop_desktop(shared: &LoopShared) {
+    let mut inner = shared.inner.borrow_mut();
+    inner.desktop = None;
+    inner.desktop_node = None;
+}
+
+fn advance_leave(shared: &LoopShared) -> bool {
+    let phase = shared.inner.borrow().leave;
+    match phase {
+        Some(Leave::Restore { since }) => {
+            service_routes(shared, &mut PwRoute { shared }, Instant::now(), true);
+            let (busy, edges, elapsed) = {
+                let inner = shared.inner.borrow();
+                let edges = inner.edges.values().any(|edge| {
+                    Some(edge.input_node) == inner.desktop_node && edge.output_node != 0
+                });
+                (inner.routes.busy(), edges, since.elapsed())
+            };
+            if (busy || edges) && elapsed < desktop_route::CONFIRM_WAIT {
+                return false;
+            }
+            drop_desktop(shared);
+            match issue_sync(shared) {
+                Some(seq) => {
+                    shared.inner.borrow_mut().leave = Some(Leave::Sync {
+                        seq,
+                        since: Instant::now(),
+                    });
+                    false
+                }
+                None => {
+                    shared.inner.borrow_mut().quit = true;
+                    true
+                }
+            }
+        }
+        Some(Leave::Sync { since, .. }) => {
+            if since.elapsed() >= desktop_route::CONFIRM_WAIT {
+                shared.inner.borrow_mut().quit = true;
+                true
+            } else {
+                shared.inner.borrow().quit
+            }
+        }
+        None => false,
+    }
+}
+
+#[repr(C)]
+struct TargetSlot {
+    _version: u32,
+    _listen: usize,
+    assign: Option<
+        unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            u32,
+            *const std::os::raw::c_char,
+            *const std::os::raw::c_char,
+            *const std::os::raw::c_char,
+        ) -> i32,
+    >,
+    _clear: usize,
+}
+
+#[repr(C)]
+struct SpaIface {
+    _kind: *const std::os::raw::c_char,
+    _version: u32,
+    funcs: *const TargetSlot,
+    data: *mut std::ffi::c_void,
+}
+
+fn assign_stream_target(
+    metadata: &pw::metadata::Metadata,
+    subject: u32,
+    value: Option<&str>,
+    spa_type: &str,
+) {
+    if std::mem::size_of::<pw::proxy::Proxy>() != std::mem::size_of::<*mut u8>()
+        || std::mem::align_of::<pw::proxy::Proxy>() != std::mem::align_of::<*mut u8>()
+        || std::mem::size_of::<pw::metadata::Metadata>() != std::mem::size_of::<pw::proxy::Proxy>()
+    {
+        return;
+    }
+    let proxy = pw::proxy::ProxyT::upcast_ref(metadata);
+    let raw = unsafe {
+        std::ptr::read((proxy as *const pw::proxy::Proxy).cast::<*mut pw::sys::pw_proxy>())
+    };
+    unsafe { call_target_slot(raw, subject, value, spa_type) };
+}
+
+unsafe fn call_target_slot(
+    proxy: *mut pw::sys::pw_proxy,
+    subject: u32,
+    value: Option<&str>,
+    spa_type: &str,
+) {
+    if proxy.is_null() {
+        return;
+    }
+    let iface = proxy.cast::<SpaIface>();
+    let funcs = unsafe { (*iface).funcs };
+    if funcs.is_null() {
+        return;
+    }
+    let Some(assign) = (unsafe { (*funcs).assign }) else {
+        return;
+    };
+    let Some(key) = std::ffi::CString::new(desktop_route::TARGET_OBJECT_KEY).ok() else {
+        return;
+    };
+    let ty = if value.is_none() || spa_type.is_empty() {
+        None
+    } else {
+        std::ffi::CString::new(spa_type).ok()
+    };
+    let val = value.and_then(|text| std::ffi::CString::new(text).ok());
+    if value.is_some() && val.is_none() {
+        return;
+    }
+    let ty_ptr = ty
+        .as_ref()
+        .map(|text| text.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let val_ptr = val
+        .as_ref()
+        .map(|text| text.as_ptr())
+        .unwrap_or(std::ptr::null());
+    unsafe { assign((*iface).data, subject, key.as_ptr(), ty_ptr, val_ptr) };
+}
+
 #[cfg(test)]
 mod owned_id_tests {
     use super::*;
@@ -4251,6 +4619,13 @@ mod source_prop_tests {
                 links: HashMap::new(),
                 next_link_key: 1,
                 adapter: None,
+                desktop: None,
+                desktop_node: None,
+                metadata: None,
+                metadata_listener: None,
+                routes: desktop_route::DesktopRoutes::new(),
+                route_status: Vec::new(),
+                leave: None,
                 core: std::ptr::null_mut(),
                 registry: std::ptr::null_mut(),
                 stats_logged: None,
@@ -4379,5 +4754,198 @@ mod source_prop_tests {
         let refused = resolve_requested_devices(&mut explicit_shared.inner.borrow_mut());
         assert!(refused.is_err());
         assert!(!explicit_shared.inner.borrow().quit);
+    }
+
+    struct FakeRoute {
+        sink: Option<u32>,
+        writes: Vec<(u32, Option<String>, String)>,
+    }
+
+    impl desktop_route::RouteIo for FakeRoute {
+        fn sink_id(&self) -> Option<u32> {
+            self.sink
+        }
+
+        fn ensure_sink(&mut self) {}
+
+        fn drop_sink(&mut self) {}
+
+        fn write_target(
+            &mut self,
+            subject: u32,
+            value: Option<&str>,
+            spa_type: &str,
+            _prior: Option<&str>,
+        ) {
+            self.writes
+                .push((subject, value.map(str::to_string), spa_type.to_string()));
+        }
+    }
+
+    fn app_node(name: &str, app: &str, binary: &str) -> NodeRec {
+        NodeRec {
+            identity: NodeIdentity {
+                node_name: name.to_string(),
+                media_class: "Stream/Output/Audio".into(),
+                application_name: app.to_string(),
+                binary: binary.to_string(),
+                client_id: Some(11),
+                ..NodeIdentity::default()
+            },
+            bound: true,
+            level: None,
+            logged_muted: None,
+            props_polls: 0,
+        }
+    }
+
+    fn linked_tap() -> Tap {
+        Tap {
+            phase: LinkPhase::Linked,
+            slot: Some(0),
+            linked: true,
+            saw_edges: true,
+            link_keys: Vec::new(),
+            tries: 0,
+            wait: 0,
+            revivals: 0,
+            relinks: 0,
+            stop_logged: false,
+        }
+    }
+
+    #[test]
+    fn replace_scene_routes_one_write_and_one_restore() {
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(route::RouteKey::new("browser", "browser")),
+        ));
+        let (shared, _) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner
+                .nodes
+                .insert(21, app_node("out", "browser", "browser"));
+            inner.taps.insert(21, linked_tap());
+        }
+        note_target(
+            &shared,
+            21,
+            desktop_route::TARGET_OBJECT_KEY,
+            "Spa:Id",
+            Some("-1"),
+        );
+        let mut flagged = shared.inner.borrow().scene.clone();
+        flagged.strips[0].route_to_omamix = true;
+        let filter = RefCell::new(None);
+        let monitor = AtomicBool::new(false);
+        shared
+            .inner
+            .borrow()
+            .queue
+            .sender()
+            .submit(EngineCommand::ReplaceScene(Box::new(flagged)));
+        assert!(!drain_commands(&shared, &filter, &monitor));
+        let mut io = FakeRoute {
+            sink: Some(40),
+            writes: Vec::new(),
+        };
+        let now = Instant::now();
+        service_routes(&shared, &mut io, now, false);
+        assert_eq!(io.writes.len(), 1);
+        assert_eq!(io.writes[0].0, 21);
+        assert_eq!(
+            io.writes[0].1.as_deref(),
+            Some(desktop_route::DESKTOP_NODE_NAME)
+        );
+        assert_eq!(io.writes[0].2, desktop_route::SPA_STRING);
+        service_routes(&shared, &mut io, now, false);
+        assert_eq!(io.writes.len(), 1);
+        let mut clear = shared.inner.borrow().scene.clone();
+        clear.strips[0].route_to_omamix = false;
+        shared
+            .inner
+            .borrow()
+            .queue
+            .sender()
+            .submit(EngineCommand::ReplaceScene(Box::new(clear)));
+        assert!(!drain_commands(&shared, &filter, &monitor));
+        service_routes(&shared, &mut io, now, false);
+        assert_eq!(io.writes.len(), 2);
+        assert_eq!(io.writes[1].1.as_deref(), Some("-1"));
+        assert_eq!(io.writes[1].2, "Spa:Id");
+    }
+
+    #[test]
+    fn loop_guard_refusal_restores_and_reports_release() {
+        let mut scene = Scene::empty("t");
+        let mut strip = Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(route::RouteKey::new("browser", "browser")),
+        );
+        strip.route_to_omamix = true;
+        scene.strips.push(strip);
+        let (shared, _) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner
+                .nodes
+                .insert(21, app_node("out", "browser", "browser"));
+            inner.taps.insert(21, linked_tap());
+        }
+        let mut io = FakeRoute {
+            sink: Some(40),
+            writes: Vec::new(),
+        };
+        let now = Instant::now();
+        service_routes(&shared, &mut io, now, false);
+        assert_eq!(io.writes.len(), 1);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.taps.remove(&21);
+            inner.refused.insert(21, true);
+        }
+        service_routes(&shared, &mut io, now, false);
+        assert_eq!(io.writes.len(), 2);
+        assert!(io.writes[1].1.is_none());
+        assert_eq!(
+            shared.inner.borrow().route_status,
+            vec![(1, RouteState::ReleasedLoopGuard)]
+        );
+    }
+
+    #[test]
+    fn wanted_peers_does_not_tap_the_desktop_node() {
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(route::RouteKey::new("browser", "browser")),
+        ));
+        let (shared, _) = harness(scene);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner
+                .nodes
+                .insert(21, app_node("browser-out", "browser", "browser"));
+            inner.nodes.insert(
+                22,
+                app_node(desktop_route::DESKTOP_NODE_NAME, "browser", "browser"),
+            );
+        }
+        let peers = wanted_peers(&shared.inner.borrow());
+        assert!(peers.contains(&21));
+        assert!(!peers.contains(&22));
+    }
+
+    #[test]
+    fn stream_target_slot_matches_the_binding() {
+        assert_eq!(
+            std::mem::size_of::<TargetSlot>(),
+            std::mem::size_of::<pw::sys::pw_metadata_methods>()
+        );
     }
 }
