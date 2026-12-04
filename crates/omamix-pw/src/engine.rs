@@ -498,11 +498,10 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
         }
         if let Some(path) = &scene_path
             && let Some(scene) = control.take_autosave(SCENE_SAVE_DEBOUNCE)
+            && let Err(err) = omamix_core::save_scene_file(path, &scene)
         {
-            if let Err(err) = omamix_core::save_scene_file(path, &scene) {
-                eprintln!("omamix: save failed: {err}");
-                control.mark_scene_dirty();
-            }
+            eprintln!("omamix: save failed: {err}");
+            control.mark_scene_dirty();
         }
     }
 
