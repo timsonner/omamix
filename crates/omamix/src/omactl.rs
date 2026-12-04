@@ -1,0 +1,160 @@
+use std::process::ExitCode;
+
+mod micctl;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let socket = match omamix_pw::default_socket_path() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("omactl: {err}. No Mix Mic was published");
+            return ExitCode::FAILURE;
+        }
+    };
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    match micctl::run(&borrowed, &socket) {
+        Ok(text) => {
+            if !text.is_empty() {
+                print!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("omactl: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::micctl;
+    use omamix_core::graph::Scene;
+    use omamix_core::route::SourceKind;
+    use omamix_pw::{ControlClient, ControlServer, ControlState};
+    use std::sync::Arc;
+
+    struct Socket {
+        path: std::path::PathBuf,
+        state: Arc<ControlState>,
+        server: ControlServer,
+    }
+
+    impl Socket {
+        fn open(label: &str, scene: Scene) -> Self {
+            let dir = omamix_core::test_temp_dir(label);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("omamix.sock");
+            let state = ControlState::new(scene, omamix_pw::rt::CommandQueue::new().sender());
+            let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
+            Self {
+                path,
+                state,
+                server,
+            }
+        }
+    }
+
+    fn close(socket: Socket) {
+        let dir = socket.path.parent().map(std::path::Path::to_path_buf);
+        let _held = socket.server;
+        drop(_held);
+        drop(socket.state);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn voice_scene() -> Scene {
+        let mut scene = Scene::empty("service");
+        scene.strips.push(omamix_core::Strip::new(
+            4,
+            "voice",
+            SourceKind::DefaultSource,
+        ));
+        scene
+    }
+
+    fn two_captures() -> Scene {
+        let mut scene = Scene::empty("service");
+        scene.strips.push(omamix_core::Strip::new(
+            1,
+            "left",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        scene.strips.push(omamix_core::Strip::new(
+            2,
+            "right",
+            SourceKind::CaptureDevice {
+                node_name: "node-b".into(),
+            },
+        ));
+        scene
+    }
+
+    #[test]
+    fn toggle_mute_then_unmute_restores_the_default_source() {
+        let socket = Socket::open("omactl-toggle", voice_scene());
+        micctl::run(&["toggle-mute"], &socket.path).unwrap();
+        assert!(socket.state.scene().strips[0].mute);
+        let mut client = ControlClient::connect(&socket.path).unwrap();
+        assert!(client.hello().unwrap().strips[0].mute);
+        micctl::run(&["unmute"], &socket.path).unwrap();
+        assert!(!socket.state.scene().strips[0].mute);
+        assert!(!client.hello().unwrap().strips[0].mute);
+        drop(client);
+        close(socket);
+    }
+
+    #[test]
+    fn two_capture_strips_without_a_selector_change_nothing() {
+        let socket = Socket::open("omactl-ambiguous", two_captures());
+        let err = micctl::run(&["toggle-mute"], &socket.path).unwrap_err();
+        assert!(err.contains("more than one mic strip"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        let scene = socket.state.scene();
+        assert!(!scene.strips[0].mute);
+        assert!(!scene.strips[1].mute);
+        micctl::run(&["mute", "--strip", "left"], &socket.path).unwrap();
+        let scene = socket.state.scene();
+        assert!(scene.strips[0].mute);
+        assert!(!scene.strips[1].mute);
+        close(socket);
+    }
+
+    #[test]
+    fn status_prints_the_role_and_not_the_node_name() {
+        let mut scene = Scene::empty("service");
+        scene.strips.push(omamix_core::Strip::new(
+            8,
+            "voice",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        let socket = Socket::open("omactl-status", scene);
+        let text = micctl::run(&["status"], &socket.path).unwrap();
+        assert!(text.contains("muted false"), "{text}");
+        assert!(text.contains("id 8"), "{text}");
+        assert!(text.contains("role CaptureDevice"), "{text}");
+        assert!(text.contains("name voice"), "{text}");
+        assert!(!text.contains("node-a"), "{text}");
+        close(socket);
+    }
+
+    #[test]
+    fn a_missing_socket_fails_and_does_not_publish() {
+        let dir = omamix_core::test_temp_dir("omactl-missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omamix.sock");
+        let err = micctl::run(&["toggle-mute"], &path).unwrap_err();
+        assert!(err.contains("no engine is listening"), "{err}");
+        assert!(err.contains("No Mix Mic was published"), "{err}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

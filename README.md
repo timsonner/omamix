@@ -110,6 +110,24 @@ Do not run the GUI (`omamix` with no `--headless` and no `--attach`) and this se
 
 The service listens on `$XDG_RUNTIME_DIR/omamix.sock` (mode 0600) while Mix Mic is up. The window does not connect to that socket unless `--attach` is set. Listening does not change the mix. The unit file stays `ExecStart=/usr/bin/omamix --headless --mix-mic`.
 
+Mute the mic from the window header or from `omactl`. The header button sits next to the engine line. It follows the one `DefaultSource` strip, or the one capture strip when there is no default strip. If several capture strips are in the scene and none is the unique default, the button is disabled and the header says to pick the mic strip's M. The per-strip M and S buttons stay. `omactl` is a second binary. It builds without the pipewire feature and it does not open a PipeWire client. It only talks to the socket the headless service already opened:
+
+```sh
+omactl status
+omactl mute
+omactl unmute
+omactl toggle-mute
+omactl toggle-mute --strip voice
+```
+
+`status` prints whether that strip is muted, plus its id and role (`DefaultSource` or `CaptureDevice`) and its scene name. `--strip` takes that id or that scene name when the mic strip is not unique. A missing socket prints an error and exits non-zero. It does not start an engine and it does not publish Mix Mic. `omamix toggle-mute` is the same toggle. The header and `omactl` set the strip mute flag. They do not write a source volume, a source mute, or any `default.*` metadata key.
+
+This is a sample Hyprland bind. omamix does not install it and does not edit your binds. Add it yourself if you want Super+M to toggle the mic:
+
+```
+bind = SUPER, M, exec, omactl toggle-mute
+```
+
 ## Usage
 
 ```text

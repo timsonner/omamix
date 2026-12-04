@@ -113,6 +113,45 @@ impl StripMeters {
     }
 }
 
+pub const HEADER_MIC_OFF: &str = "Mic mute";
+pub const HEADER_MIC_ON: &str = "Mic muted";
+pub const HEADER_MIC_PICK: &str = "pick the mic strip's M";
+
+pub struct HeaderMic {
+    pub mute: bool,
+    pub note: String,
+}
+
+pub fn header_mic_from_scene(scene: &omamix_core::Scene) -> HeaderMic {
+    match omamix_core::graph::resolve_mic_strip(&scene.strips, None) {
+        Ok(index) => HeaderMic {
+            mute: scene.strips[index].mute,
+            note: String::new(),
+        },
+        Err(_) => HeaderMic {
+            mute: false,
+            note: HEADER_MIC_PICK.to_string(),
+        },
+    }
+}
+
+pub fn header_mic_control(ui: &mut egui::Ui, mic: &HeaderMic) -> Option<bool> {
+    header_mic_widget(ui, mic).0
+}
+
+fn header_mic_widget(ui: &mut egui::Ui, mic: &HeaderMic) -> (Option<bool>, egui::Response) {
+    if !mic.note.is_empty() {
+        let response = ui.add_enabled(false, egui::Button::new(HEADER_MIC_OFF));
+        ui.label(&mic.note);
+        return (None, response);
+    }
+    let mut mute = mic.mute;
+    let label = if mute { HEADER_MIC_ON } else { HEADER_MIC_OFF };
+    let response = ui.toggle_value(&mut mute, label);
+    let next = if response.changed() { Some(mute) } else { None };
+    (next, response)
+}
+
 pub fn source_label(source: &SourceKind) -> String {
     match source {
         SourceKind::DefaultSource => "default source".to_string(),
@@ -1524,5 +1563,96 @@ mod tests {
         assert!(!paint_strip(&other, None, true).contains("Route to omamix"));
         let default_strip = omamix_core::Strip::new(4, "default", SourceKind::DefaultSource);
         assert!(!paint_strip(&default_strip, None, false).contains("Route to omamix"));
+    }
+
+    fn click_header(mic: &HeaderMic) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw.viewport_id = egui::ViewportId::ROOT;
+        let mut rect = egui::Rect::NOTHING;
+        let mut placed = ctx.run_ui(raw, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("engine: null");
+                rect = header_mic_widget(ui, mic).1.rect;
+            });
+        });
+        placed.textures_delta.clear();
+        let pointer = rect.center();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut toggled = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("engine: null");
+                toggled = header_mic_control(ui, mic);
+            });
+        });
+        output.textures_delta.clear();
+        toggled
+    }
+
+    #[test]
+    fn header_mic_follows_the_default_source_and_disables_when_ambiguous() {
+        let mut scene = omamix_core::Scene::empty("window");
+        scene.strips.push(omamix_core::Strip::new(
+            1,
+            "voice",
+            SourceKind::DefaultSource,
+        ));
+        scene.strips.push(omamix_core::Strip::new(
+            2,
+            "left",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        scene.strips[1].mute = true;
+        let mic = header_mic_from_scene(&scene);
+        assert!(mic.note.is_empty());
+        assert!(!mic.mute);
+        assert_eq!(click_header(&mic), Some(true));
+        scene.strips[0].mute = true;
+        let mic = header_mic_from_scene(&scene);
+        assert!(mic.mute);
+        assert_eq!(click_header(&mic), Some(false));
+        let mut ambiguous = omamix_core::Scene::empty("window");
+        ambiguous.strips.push(omamix_core::Strip::new(
+            3,
+            "left",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        ambiguous.strips.push(omamix_core::Strip::new(
+            4,
+            "right",
+            SourceKind::CaptureDevice {
+                node_name: "node-b".into(),
+            },
+        ));
+        let mic = header_mic_from_scene(&ambiguous);
+        assert_eq!(mic.note, HEADER_MIC_PICK);
+        assert_eq!(click_header(&mic), None);
     }
 }

@@ -192,6 +192,62 @@ pub enum StripParamUpdate {
     Enabled(bool),
 }
 
+pub fn apply_strip_update(strip: &mut crate::graph::Strip, update: StripParamUpdate) -> bool {
+    match update {
+        StripParamUpdate::TrimDb(db) => {
+            let previous = strip.input_gain_db;
+            strip.set_input_gain_db(db);
+            strip.input_gain_db != previous
+        }
+        StripParamUpdate::FaderDb(db) => {
+            let next = fader::sanitize_fader_db(db);
+            if strip.fader_db == next {
+                false
+            } else {
+                strip.fader_db = next;
+                true
+            }
+        }
+        StripParamUpdate::Pan(pan) => {
+            let next = if pan.is_finite() {
+                pan.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            if strip.pan == next {
+                false
+            } else {
+                strip.pan = next;
+                true
+            }
+        }
+        StripParamUpdate::Mute(on) => {
+            if strip.mute == on {
+                false
+            } else {
+                strip.mute = on;
+                true
+            }
+        }
+        StripParamUpdate::Solo(on) => {
+            if strip.solo == on {
+                false
+            } else {
+                strip.solo = on;
+                true
+            }
+        }
+        StripParamUpdate::Enabled(on) => {
+            if strip.enabled == on {
+                false
+            } else {
+                strip.enabled = on;
+                true
+            }
+        }
+    }
+}
+
 /// One strip. Four atomics: trim dB, fader dB, pan, and the mute/solo/enable bits.
 #[derive(Debug)]
 struct AtomicStripParams {

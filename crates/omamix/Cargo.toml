@@ -11,6 +11,10 @@ description = "PipeWire live mixer with one virtual microphone"
 name = "omamix"
 path = "src/main.rs"
 
+[[bin]]
+name = "omactl"
+path = "src/omactl.rs"
+
 [features]
 default = ["gui"]
 gui = ["dep:eframe", "dep:egui"]

@@ -360,6 +360,79 @@ pub fn owned_output_feeds_mix_mic(output: &OwnedOutput) -> bool {
         .any(|(key, value)| *key == OMAMIX_OWNED_KEY && *value == "true")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicResolveError {
+    None,
+    Ambiguous,
+    Missing,
+}
+
+pub fn strip_role_label(source: &SourceKind) -> &'static str {
+    match source {
+        SourceKind::DefaultSource => "DefaultSource",
+        SourceKind::CaptureDevice { .. } => "CaptureDevice",
+        SourceKind::Application(_) => "Application",
+        SourceKind::OtherDesktopAudio => "OtherDesktop",
+    }
+}
+
+pub fn resolve_mic_strip(
+    strips: &[Strip],
+    selector: Option<&str>,
+) -> Result<usize, MicResolveError> {
+    if let Some(selector) = selector {
+        return resolve_named_strip(strips, selector);
+    }
+    let defaults = strip_indexes(strips, |strip| {
+        matches!(strip.source, SourceKind::DefaultSource)
+    });
+    if defaults.len() == 1 {
+        return Ok(defaults[0]);
+    }
+    let captures = strip_indexes(strips, |strip| {
+        matches!(strip.source, SourceKind::CaptureDevice { .. })
+    });
+    if captures.len() == 1 {
+        return Ok(captures[0]);
+    }
+    if defaults.is_empty() && captures.is_empty() {
+        Err(MicResolveError::None)
+    } else {
+        Err(MicResolveError::Ambiguous)
+    }
+}
+
+fn strip_indexes(strips: &[Strip], keep: impl Fn(&Strip) -> bool) -> Vec<usize> {
+    strips
+        .iter()
+        .enumerate()
+        .filter(|(_, strip)| keep(strip))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn resolve_named_strip(strips: &[Strip], selector: &str) -> Result<usize, MicResolveError> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err(MicResolveError::Missing);
+    }
+    if let Ok(id) = selector.parse::<u64>() {
+        let matches = strip_indexes(strips, |strip| strip.id.0 == id);
+        if matches.len() == 1 {
+            return Ok(matches[0]);
+        }
+        if matches.len() > 1 {
+            return Err(MicResolveError::Ambiguous);
+        }
+    }
+    let matches = strip_indexes(strips, |strip| strip.name == selector);
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(MicResolveError::Missing),
+        _ => Err(MicResolveError::Ambiguous),
+    }
+}
+
 pub fn capture_sidechain_role(source: &SourceKind) -> Option<String> {
     match source {
         SourceKind::DefaultSource => Some("default".to_string()),
@@ -808,6 +881,45 @@ mod tests {
             props
                 .iter()
                 .any(|(key, value)| { *key == "media.class" && *value == "Audio/Sink/Virtual" })
+        );
+    }
+
+    #[test]
+    fn mic_strip_prefers_one_default_then_one_capture() {
+        let mut strips = vec![
+            Strip::new(
+                2,
+                "left",
+                SourceKind::CaptureDevice {
+                    node_name: "node-a".into(),
+                },
+            ),
+            Strip::new(4, "voice", SourceKind::DefaultSource),
+            Strip::new(
+                6,
+                "right",
+                SourceKind::CaptureDevice {
+                    node_name: "node-b".into(),
+                },
+            ),
+        ];
+        assert_eq!(resolve_mic_strip(&strips, None), Ok(1));
+        assert_eq!(strip_role_label(&strips[1].source), "DefaultSource");
+        assert_eq!(resolve_mic_strip(&strips, Some("6")), Ok(2));
+        assert_eq!(resolve_mic_strip(&strips, Some("left")), Ok(0));
+        strips.remove(1);
+        assert_eq!(
+            resolve_mic_strip(&strips, None),
+            Err(MicResolveError::Ambiguous)
+        );
+        strips.pop();
+        assert_eq!(resolve_mic_strip(&strips, None), Ok(0));
+        assert_eq!(strip_role_label(&strips[0].source), "CaptureDevice");
+        strips.clear();
+        assert_eq!(resolve_mic_strip(&strips, None), Err(MicResolveError::None));
+        assert_eq!(
+            resolve_mic_strip(&strips, Some("voice")),
+            Err(MicResolveError::Missing)
         );
     }
 }

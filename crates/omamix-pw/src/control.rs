@@ -120,6 +120,7 @@ pub struct Levels {
     pub master_scope_r: Vec<f32>,
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
     pub strip_routes: Vec<(u64, RouteState)>,
+    pub scene_epoch: u64,
 }
 
 impl Levels {
@@ -150,6 +151,7 @@ impl Levels {
             master_scope_r: Vec::new(),
             strip_scopes: Vec::new(),
             strip_routes: Vec::new(),
+            scene_epoch: 0,
         }
     }
 }
@@ -182,6 +184,7 @@ impl Clone for Levels {
             master_scope_r: self.master_scope_r.clone(),
             strip_scopes: self.strip_scopes.clone(),
             strip_routes: self.strip_routes.clone(),
+            scene_epoch: self.scene_epoch,
         }
     }
 }
@@ -191,6 +194,9 @@ pub struct ControlState {
     levels: Mutex<Levels>,
     commands: CommandSender,
     displays: Arc<display::Displays>,
+    scene_epoch: AtomicU64,
+    mute_hold: AtomicBool,
+    dirty_at: Mutex<Option<Instant>>,
 }
 
 impl ControlState {
@@ -200,6 +206,9 @@ impl ControlState {
             levels: Mutex::new(Levels::silent()),
             commands,
             displays: display::Displays::new(),
+            scene_epoch: AtomicU64::new(0),
+            mute_hold: AtomicBool::new(false),
+            dirty_at: Mutex::new(None),
         })
     }
 
@@ -259,10 +268,60 @@ impl ControlState {
         lock(&self.levels).clone()
     }
 
-    pub fn publish(&self, scene: Scene, levels: Levels) {
+    pub fn publish(&self, mut scene: Scene, mut levels: Levels) {
         self.displays.set_slots(levels.strip_slots.clone());
-        *lock(&self.scene) = scene;
+        {
+            let mut current = lock(&self.scene);
+            if self.mute_hold.load(Ordering::Acquire) {
+                if mute_flags(&current) == mute_flags(&scene) {
+                    self.mute_hold.store(false, Ordering::Release);
+                    *current = scene;
+                } else {
+                    let kept = mute_flags(&current);
+                    for strip in &mut scene.strips {
+                        if let Some((_, mute)) = kept.iter().find(|(id, _)| *id == strip.id.0) {
+                            strip.mute = *mute;
+                        }
+                    }
+                    *current = scene;
+                }
+            } else {
+                *current = scene;
+            }
+        }
+        levels.scene_epoch = self.scene_epoch.load(Ordering::Acquire);
         *lock(&self.levels) = levels;
+    }
+
+    pub fn scene_epoch(&self) -> u64 {
+        self.scene_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn take_autosave(&self, debounce: Duration) -> Option<Scene> {
+        let epoch = self.scene_epoch.load(Ordering::Acquire);
+        {
+            let dirty = lock(&self.dirty_at);
+            match *dirty {
+                Some(at) if at.elapsed() >= debounce => {}
+                _ => return None,
+            }
+        }
+        let scene = self.scene();
+        if self.scene_epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        {
+            let mut dirty = lock(&self.dirty_at);
+            if self.scene_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
+            *dirty = None;
+        }
+        Some(scene)
+    }
+
+    pub fn mark_scene_dirty(&self) {
+        *lock(&self.dirty_at) = Some(Instant::now());
     }
 
     pub fn submit(&self, command: EngineCommand) -> Result<(), ControlError> {
@@ -271,20 +330,74 @@ impl ControlState {
                 "an attached client cannot stop the engine",
             ));
         }
-        match &command {
-            EngineCommand::ReplaceScene(scene) => {
-                *lock(&self.scene) = (**scene).clone();
+        let levels = self.levels();
+        let changed_mute = {
+            let mut scene = lock(&self.scene);
+            let before = mute_flags(&scene);
+            match &command {
+                EngineCommand::ReplaceScene(next) => {
+                    *scene = (**next).clone();
+                }
+                EngineCommand::SetMasterFaderDb(db) => {
+                    scene.master.set_fader_db(*db);
+                }
+                EngineCommand::SetMonitorMix(on) => {
+                    scene.master.monitor_mix = *on;
+                }
+                EngineCommand::SetStripParam { slot, update } => {
+                    let _ = apply_strip_param(&mut scene, &levels, *slot, *update);
+                }
+                _ => {}
             }
-            EngineCommand::SetMasterFaderDb(db) => {
-                lock(&self.scene).master.set_fader_db(*db);
-            }
-            EngineCommand::SetMonitorMix(on) => {
-                lock(&self.scene).master.monitor_mix = *on;
-            }
-            _ => {}
+            before != mute_flags(&scene)
+        };
+        if changed_mute {
+            self.scene_epoch.fetch_add(1, Ordering::AcqRel);
+            self.mute_hold.store(true, Ordering::Release);
+            self.mark_scene_dirty();
         }
         self.commands.submit(command);
         Ok(())
+    }
+}
+
+fn mute_flags(scene: &Scene) -> Vec<(u64, bool)> {
+    scene
+        .strips
+        .iter()
+        .map(|strip| (strip.id.0, strip.mute))
+        .collect()
+}
+
+fn apply_strip_param(
+    scene: &mut Scene,
+    levels: &Levels,
+    slot: u16,
+    update: StripParamUpdate,
+) -> bool {
+    let Some(index) = strip_param_index(scene, levels, slot) else {
+        return false;
+    };
+    let Some(strip) = scene.strips.get_mut(index) else {
+        return false;
+    };
+    omamix_core::params::apply_strip_update(strip, update)
+}
+
+fn strip_param_index(scene: &Scene, levels: &Levels, slot: u16) -> Option<usize> {
+    if let Some((id, _)) = levels
+        .strip_slots
+        .iter()
+        .find(|(_, mapped)| *mapped == slot)
+        && let Some(index) = scene.strips.iter().position(|strip| strip.id.0 == *id)
+    {
+        return Some(index);
+    }
+    let index = usize::from(slot);
+    if index < scene.strips.len() {
+        Some(index)
+    } else {
+        None
     }
 }
 
@@ -507,6 +620,10 @@ impl ControlSession {
         lock(&self.levels).clone()
     }
 
+    pub fn hello(&self) -> Result<Scene, ControlError> {
+        lock(&self.client).hello()
+    }
+
     pub fn failure(&self) -> Option<String> {
         lock(&self.failure).clone()
     }
@@ -538,16 +655,12 @@ fn poll_levels(
 ) {
     while !stop.load(Ordering::Relaxed) {
         let wanted = lock(&ask).clone();
-        let read = if wanted.wants() {
-            let first = lock(&client).levels_v2(&wanted);
-            match first {
-                Err(err) if err.to_string().contains("unknown control request") => {
-                    lock(&client).levels()
-                }
-                other => other,
+        let first = lock(&client).levels_v2(&wanted);
+        let read = match first {
+            Err(err) if err.to_string().contains("unknown control request") => {
+                lock(&client).levels()
             }
-        } else {
-            lock(&client).levels()
+            other => other,
         };
         match read {
             Ok(next) => *lock(&levels) = next,
@@ -691,7 +804,10 @@ fn dispatch(frame: &str, state: &ControlState, client: u64) -> String {
             Ok(ask) => {
                 state.set_display_ask(client, ask.clone());
                 let levels = state.levels_for_ask(&ask);
-                format!("levels\n{}", encode_levels_for(&levels, &ask))
+                format!(
+                    "levels\n{}",
+                    finish_levels(state, encode_levels_for(&levels, &ask))
+                )
             }
             Err(err) => format!("err\n{err}"),
         };
@@ -1164,6 +1280,10 @@ fn flag(on: bool) -> &'static str {
     if on { "1" } else { "0" }
 }
 
+fn finish_levels(state: &ControlState, body: String) -> String {
+    format!("{body}\nscene={}", state.scene_epoch())
+}
+
 fn encode_levels(levels: &Levels) -> String {
     let mut lines = Vec::new();
     lines.push(format!("published={}", flag(levels.published)));
@@ -1366,6 +1486,8 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             let id = parse_u64(parts.next().unwrap_or(""))?;
             let slot = parse_slot(parts.next().unwrap_or(""))?;
             levels.strip_slots.push((id, slot));
+        } else if let Some(rest) = line.strip_prefix("scene=") {
+            levels.scene_epoch = parse_u64(rest)?;
         } else if let Some(rest) = line.strip_prefix("muted\t") {
             let mut parts = rest.split('\t');
             let id = parse_u64(parts.next().unwrap_or(""))?;
@@ -2295,6 +2417,77 @@ mod levels_protocol_tests {
         let mut bad = encode_levels(&Levels::silent());
         bad.push_str("\nintegrated_lufs=zz\n");
         assert!(decode_levels(&bad).is_err());
+    }
+
+    #[test]
+    fn set_strip_mute_updates_the_published_scene() {
+        let dir = omamix_core::test_temp_dir("set_strip_mute_updates_the_published_scene");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omamix.sock");
+        let mut scene = Scene::empty("service");
+        scene.strips.push(omamix_core::Strip::new(
+            4,
+            "voice",
+            omamix_core::route::SourceKind::DefaultSource,
+        ));
+        let queue = crate::rt::CommandQueue::new();
+        let state = ControlState::new(scene, queue.sender());
+        let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
+        let mut client = ControlClient::connect(&path).unwrap();
+        client
+            .submit(EngineCommand::SetStripParam {
+                slot: 0,
+                update: StripParamUpdate::Mute(true),
+            })
+            .unwrap();
+        assert!(
+            state.scene().strips[0].mute,
+            "published scene mute stayed false"
+        );
+        match queue.try_recv() {
+            Some(EngineCommand::SetStripParam { slot, update }) => {
+                assert_eq!(slot, 0);
+                assert_eq!(update, StripParamUpdate::Mute(true));
+            }
+            other => panic!("mute command was {other:?}"),
+        }
+        let hello = client.hello().unwrap();
+        assert!(hello.strips[0].mute, "hello mute stayed false");
+        assert!(
+            state.scene_epoch() >= 1,
+            "scene epoch {}",
+            state.scene_epoch()
+        );
+        let levels = client.levels_v2(&DisplayAsk::off()).expect("levels v2");
+        assert!(
+            levels.scene_epoch >= 1,
+            "scene epoch {}",
+            levels.scene_epoch
+        );
+        let saved = state
+            .take_autosave(std::time::Duration::ZERO)
+            .expect("mute should mark the scene dirty");
+        assert!(saved.strips[0].mute);
+        let mut stale = state.scene();
+        stale.strips[0].mute = false;
+        state.publish(stale, Levels::silent());
+        assert!(
+            state.scene().strips[0].mute,
+            "a later publish cleared the socket mute"
+        );
+        assert!(client.hello().unwrap().strips[0].mute);
+        let mut caught = state.scene();
+        caught.strips[0].mute = true;
+        state.publish(caught, Levels::silent());
+        let mut later = state.scene();
+        later.strips[0].mute = false;
+        state.publish(later, Levels::silent());
+        assert!(!state.scene().strips[0].mute);
+        assert!(client.submit(EngineCommand::Shutdown).is_err());
+        drop(client);
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

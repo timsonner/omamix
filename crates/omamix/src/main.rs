@@ -22,11 +22,16 @@ use eframe::egui;
 use omamix_core::graph::Scene;
 use omamix_core::route::{RouteKey, SourceKind, StripRequest};
 
+mod micctl;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("toggle-mute") {
+        return toggle_mute_alias(&args);
     }
     let cli = match parse_args(&args) {
         Ok(cli) => cli,
@@ -126,6 +131,29 @@ fn main() -> ExitCode {
     }
 }
 
+fn toggle_mute_alias(args: &[String]) -> ExitCode {
+    let socket = match omamix_pw::default_socket_path() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("omamix: {err}. No Mix Mic was published");
+            return ExitCode::FAILURE;
+        }
+    };
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    match micctl::run(&borrowed, &socket) {
+        Ok(text) => {
+            if !text.is_empty() {
+                print!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("omamix: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "\
@@ -146,6 +174,10 @@ window leaves that Mix Mic up.
 --headless does not open a window. The headless Mix Mic engine listens
 on that socket (mode 0600) without changing the mix. The window does
 not connect unless --attach is set.
+omactl status, mute, unmute, and toggle-mute talk to that socket.
+omamix toggle-mute is the same mute toggle. A missing socket prints
+an error and does not publish Mix Mic. Pass --strip with a strip id
+or a strip name when more than one mic strip is in the scene.
 A build without the gui feature has no window. Pass --headless, or
 rebuild with --features gui.
 --mix-mic publishes the Mix Mic Audio/Source/Virtual. Without it, --headless
@@ -448,12 +480,20 @@ fn run_headless(cli: Cli) -> ExitCode {
 
 #[cfg(feature = "pipewire")]
 fn start_headless(cli: Cli, scene: Scene, fallback_missing_devices: bool) -> ExitCode {
+    let scene_path = match scene_path_for(&cli) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            eprintln!("omamix: warning: {err}");
+            None
+        }
+    };
     let options = omamix_pw::HeadlessOptions {
         scene,
         duration: cli.duration,
         publish_mix_mic: cli.mix_mic,
         tone: cli.tone,
         fallback_missing_devices,
+        scene_path,
     };
     match omamix_pw::run_headless(options) {
         Ok(_report) => ExitCode::SUCCESS,
