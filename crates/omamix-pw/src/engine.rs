@@ -3964,6 +3964,10 @@ fn ensure_published(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilte
     }
 }
 
+fn monitor_stream_wanted(monitor_mix: bool, sink: &str) -> bool {
+    monitor_mix && !graph::monitor_sink_is_empty(sink)
+}
+
 fn sync_cues(
     shared: &Rc<LoopShared>,
     filter: &Rc<RefCell<Option<MixFilter>>>,
@@ -4012,19 +4016,20 @@ fn sync_cues(
     audio.cue_mask.store(mask, Ordering::Release);
 
     let core_ptr = shared.inner.borrow().core;
-    let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
+    let monitor_on = monitor_stream_wanted(monitor_mix, &sink_setting);
     {
         let mut keep = cues.borrow_mut();
         let have_ids: HashSet<u64> = keep.headphones.keys().copied().collect();
         let want_ids: HashSet<u64> = wanted.keys().copied().collect();
-        let changed = keep.monitor.is_some() != monitor_mix || have_ids != want_ids;
+        let changed = keep.monitor.is_some() != monitor_on || have_ids != want_ids;
         if changed {
             let mut inner = shared.inner.borrow_mut();
             drop_cue_links(&mut keep, &mut inner);
         }
-        if monitor_mix && keep.monitor.is_none() {
+        if monitor_on && keep.monitor.is_none() {
+            let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
             keep.monitor = spawn_cue(core, MONITOR_NODE_NAME, true, Arc::clone(&audio));
-        } else if !monitor_mix {
+        } else if !monitor_on {
             keep.monitor = None;
         }
         keep.headphones.retain(|id, _| wanted.contains_key(id));
@@ -4033,6 +4038,7 @@ fn sync_cues(
                 continue;
             }
             let name = graph::headphone_node_name(*id);
+            let core = unsafe { &*core_ptr.cast::<pw::core::Core>() };
             if let Some(stream) = spawn_cue(core, &name, false, Arc::clone(&audio)) {
                 keep.headphones.insert(*id, stream);
             }
@@ -5405,5 +5411,28 @@ mod source_prop_tests {
             .unwrap();
         assert_eq!(speaker.form_factor, "speaker");
         assert_eq!(speaker.device_id, "out-1");
+    }
+
+    #[test]
+    fn empty_listen_sink_does_not_spawn_the_monitor() {
+        assert!(!monitor_stream_wanted(true, ""));
+        assert!(!monitor_stream_wanted(true, "   "));
+        assert!(monitor_stream_wanted(true, "speakers"));
+        assert!(!monitor_stream_wanted(false, "speakers"));
+        let mut scene = Scene::empty("mix");
+        scene.master.monitor_mix = true;
+        let (shared, _) = harness(scene);
+        let shared = Rc::new(shared);
+        let filter = Rc::new(RefCell::new(Some(MixFilter::without_filter())));
+        let cues = Rc::new(RefCell::new(CueKeep::new()));
+        sync_cues(&shared, &filter, &cues);
+        assert!(cues.borrow().monitor.is_none());
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.scene.master.monitor_sink.clear();
+            inner.scene.master.monitor_mix = true;
+        }
+        sync_cues(&shared, &filter, &cues);
+        assert!(cues.borrow().monitor.is_none());
     }
 }
