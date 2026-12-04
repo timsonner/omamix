@@ -848,6 +848,15 @@ mod tests {
         );
         assert_eq!(headphone_node_name(4), "omamix.headphone.4");
 
+        let listen = MasterBus {
+            monitor_mix: true,
+            ..MasterBus::default()
+        };
+        assert!(monitor_sink_is_empty(&listen.monitor_sink));
+        assert_eq!(
+            MonitorSinkLock::new().target(&listen.monitor_sink, Some("speakers")),
+            MonitorLink::None
+        );
         let mut master = MasterBus::default();
         assign_monitor_sink_on_enable(&mut master);
         assert_eq!(master.monitor_sink, MONITOR_SINK_DEFAULT);

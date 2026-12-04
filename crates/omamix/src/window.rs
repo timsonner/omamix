@@ -45,6 +45,7 @@ pub struct WindowHost {
     tone_seeded: bool,
     remote_epoch: Option<u64>,
     seen_epoch: Option<u64>,
+    mix_mic_listeners: u32,
 }
 
 enum Audio {
@@ -76,6 +77,120 @@ fn screenshot_routes() -> Vec<(u64, RouteState)> {
     vec![(1, state)]
 }
 
+struct ListenFixture {
+    listen: bool,
+    sink: String,
+    sinks: Vec<omamix_core::route::ListedSink>,
+    catalog: Vec<omamix_core::route::ListedNode>,
+    default_source: Option<String>,
+    listeners: u32,
+}
+
+fn listen_fixture(kind: &str) -> Option<ListenFixture> {
+    match kind {
+        "off" => Some(ListenFixture {
+            listen: false,
+            sink: String::new(),
+            sinks: Vec::new(),
+            catalog: Vec::new(),
+            default_source: None,
+            listeners: 0,
+        }),
+        "combo" => Some(listen_case(
+            FixtureSide {
+                name: "combo-sink",
+                label: "Combo headphones",
+                form: "headset",
+                id: "dev-1",
+                bus: "",
+                profile: "",
+            },
+            FixtureSide {
+                name: "combo-source",
+                label: "",
+                form: "headset",
+                id: "dev-1",
+                bus: "",
+                profile: "",
+            },
+        )),
+        "speakers" => Some(listen_case(
+            FixtureSide {
+                name: "speaker-sink",
+                label: "Room speakers",
+                form: "speaker",
+                id: "out-1",
+                bus: "",
+                profile: "",
+            },
+            FixtureSide {
+                name: "mic-source",
+                label: "",
+                form: "microphone",
+                id: "in-1",
+                bus: "",
+                profile: "",
+            },
+        )),
+        "hfp" => Some(listen_case(
+            FixtureSide {
+                name: "bt-sink",
+                label: "Headset",
+                form: "headset",
+                id: "bt-out",
+                bus: "bluetooth",
+                profile: "headset-head-unit",
+            },
+            FixtureSide {
+                name: "mic-source",
+                label: "",
+                form: "microphone",
+                id: "in-1",
+                bus: "usb",
+                profile: "",
+            },
+        )),
+        _ => None,
+    }
+}
+
+struct FixtureSide {
+    name: &'static str,
+    label: &'static str,
+    form: &'static str,
+    id: &'static str,
+    bus: &'static str,
+    profile: &'static str,
+}
+
+fn listen_case(sink: FixtureSide, source: FixtureSide) -> ListenFixture {
+    ListenFixture {
+        listen: true,
+        sink: sink.name.to_string(),
+        sinks: vec![omamix_core::route::ListedSink {
+            node_name: sink.name.to_string(),
+            description: sink.label.to_string(),
+            form_factor: sink.form.to_string(),
+            device_id: sink.id.to_string(),
+            bus: sink.bus.to_string(),
+            bluez_profile: sink.profile.to_string(),
+        }],
+        catalog: vec![omamix_core::route::ListedNode {
+            kind: omamix_core::route::ListedKind::Device,
+            node_name: source.name.to_string(),
+            description: String::new(),
+            application_name: String::new(),
+            binary: String::new(),
+            form_factor: source.form.to_string(),
+            device_id: source.id.to_string(),
+            bus: source.bus.to_string(),
+            bluez_profile: source.profile.to_string(),
+        }],
+        default_source: Some(source.name.to_string()),
+        listeners: 1,
+    }
+}
+
 struct ScopePull {
     take_master: bool,
     take_strips: bool,
@@ -103,6 +218,7 @@ struct LevelSnap {
     default_source: Option<String>,
     catalog_ready: bool,
     strip_routes: Vec<(u64, RouteState)>,
+    mix_mic_listeners: u32,
 }
 
 impl WindowHost {
@@ -164,6 +280,7 @@ impl WindowHost {
             tone_seeded: false,
             remote_epoch: None,
             seen_epoch: None,
+            mix_mic_listeners: 0,
         }
     }
 
@@ -336,6 +453,8 @@ impl WindowHost {
         self.strip_slots = levels.strip_slots;
         self.strip_muted = levels.strip_muted;
         self.strip_routes = levels.strip_routes;
+        self.mix_mic_listeners = levels.mix_mic_listeners;
+        self.apply_listen_fixture();
         for (id, display) in &mut self.strips {
             let (peak, rms) = levels
                 .strips
@@ -348,6 +467,21 @@ impl WindowHost {
         }
         self.apply_pull(show_lufs, show_scope, pull);
         self.seed_screenshot_tone();
+    }
+
+    fn apply_listen_fixture(&mut self) {
+        let Ok(kind) = std::env::var("OMAMIX_LISTEN_FIXTURE") else {
+            return;
+        };
+        let Some(fixture) = listen_fixture(kind.trim()) else {
+            return;
+        };
+        let now = Instant::now();
+        let _ = self.picker.set_monitor_sink(&fixture.sink, now);
+        let _ = self.picker.set_monitor_mix(fixture.listen, now);
+        self.picker.set_sinks(fixture.sinks);
+        self.picker.refresh(fixture.catalog, fixture.default_source);
+        self.mix_mic_listeners = fixture.listeners;
     }
 
     fn apply_pull(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
@@ -926,6 +1060,7 @@ impl Audio {
                     default_source: snap.default_source,
                     catalog_ready: snap.catalog_ready,
                     strip_routes: snap.strip_routes,
+                    mix_mic_listeners: snap.mix_mic_listeners,
                 }
             }
             Audio::Remote(session) => {
@@ -959,6 +1094,7 @@ impl Audio {
                     default_source: snap.default_source,
                     catalog_ready: snap.catalog_ready,
                     strip_routes: snap.strip_routes,
+                    mix_mic_listeners: snap.mix_mic_listeners,
                 }
             }
             Audio::Idle { .. } => {
@@ -982,6 +1118,7 @@ impl Audio {
                     default_source: None,
                     catalog_ready: false,
                     strip_routes: screenshot_routes(),
+                    mix_mic_listeners: 0,
                 }
             }
         }
@@ -1098,6 +1235,9 @@ impl eframe::App for WindowHost {
             sidechains: &sidechains,
             show_lufs: self.picker.scene().master.show_lufs,
             show_scope: self.picker.scene().master.show_scope,
+            strips: &self.picker.scene().strips,
+            catalog: self.picker.catalog(),
+            default_source: self.picker.default_source(),
             loudness: match &self.remote_reading {
                 Some(reading) => LoudnessReading {
                     momentary_lufs: reading.momentary_lufs,
@@ -1198,6 +1338,15 @@ impl eframe::App for WindowHost {
         );
         self.note_limit(&master_edit.inner.limit, now, &mut commands, &mut changed);
         self.note_chain(&master_edit.inner.chain, now, &mut commands, &mut changed);
+        let copy = ui::mix_mic_copy(
+            self.mix_mic_listeners,
+            self.picker.scene().master.monitor_mix,
+            self.picker
+                .scene()
+                .strips
+                .iter()
+                .any(|strip| strip.route_to_omamix),
+        );
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::both()
                 .id_salt("omamix-left")
@@ -1213,7 +1362,14 @@ impl eframe::App for WindowHost {
                         ui.label(format!("xruns {}", self.xruns));
                         ui.separator();
                         ui.label(self.audio.detail());
+                        ui.label(&copy.count);
                     });
+                    if let Some(text) = copy.nobody {
+                        ui.label(text);
+                    }
+                    if let Some(text) = copy.routed {
+                        ui.label(text);
+                    }
                     if !self.retarget_note.is_empty() {
                         ui.label(&self.retarget_note);
                     }

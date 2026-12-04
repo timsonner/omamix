@@ -121,6 +121,7 @@ pub struct Levels {
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
     pub strip_routes: Vec<(u64, RouteState)>,
     pub scene_epoch: u64,
+    pub mix_mic_listeners: u32,
 }
 
 impl Levels {
@@ -152,6 +153,7 @@ impl Levels {
             strip_scopes: Vec::new(),
             strip_routes: Vec::new(),
             scene_epoch: 0,
+            mix_mic_listeners: 0,
         }
     }
 }
@@ -185,6 +187,7 @@ impl Clone for Levels {
             strip_scopes: self.strip_scopes.clone(),
             strip_routes: self.strip_routes.clone(),
             scene_epoch: self.scene_epoch,
+            mix_mic_listeners: self.mix_mic_listeners,
         }
     }
 }
@@ -1284,6 +1287,51 @@ fn finish_levels(state: &ControlState, body: String) -> String {
     format!("{body}\nscene={}", state.scene_epoch())
 }
 
+fn listed_node_has_role(node: &route::ListedNode) -> bool {
+    !node.form_factor.is_empty()
+        || !node.device_id.is_empty()
+        || !node.bus.is_empty()
+        || !node.bluez_profile.is_empty()
+}
+
+fn listed_sink_has_role(sink: &ListedSink) -> bool {
+    !sink.form_factor.is_empty()
+        || !sink.device_id.is_empty()
+        || !sink.bus.is_empty()
+        || !sink.bluez_profile.is_empty()
+}
+
+fn apply_node_role(catalog: &mut [route::ListedNode], rest: &str) {
+    let fields: Vec<&str> = rest.split('\t').collect();
+    let Some(token) = fields.first().copied().filter(|token| !token.is_empty()) else {
+        return;
+    };
+    let Some(node) = catalog
+        .iter_mut()
+        .find(|node| route::strips_token(node) == token)
+    else {
+        return;
+    };
+    node.form_factor = fields.get(1).copied().unwrap_or("").to_string();
+    node.device_id = fields.get(2).copied().unwrap_or("").to_string();
+    node.bus = fields.get(3).copied().unwrap_or("").to_string();
+    node.bluez_profile = fields.get(4).copied().unwrap_or("").to_string();
+}
+
+fn apply_sink_role(sinks: &mut [ListedSink], rest: &str) {
+    let fields: Vec<&str> = rest.split('\t').collect();
+    let Some(name) = fields.first().copied().filter(|name| !name.is_empty()) else {
+        return;
+    };
+    let Some(sink) = sinks.iter_mut().find(|sink| sink.node_name == name) else {
+        return;
+    };
+    sink.form_factor = fields.get(1).copied().unwrap_or("").to_string();
+    sink.device_id = fields.get(2).copied().unwrap_or("").to_string();
+    sink.bus = fields.get(3).copied().unwrap_or("").to_string();
+    sink.bluez_profile = fields.get(4).copied().unwrap_or("").to_string();
+}
+
 fn encode_levels(levels: &Levels) -> String {
     let mut lines = Vec::new();
     lines.push(format!("published={}", flag(levels.published)));
@@ -1332,6 +1380,16 @@ fn encode_levels(levels: &Levels) -> String {
     }
     for node in &levels.catalog {
         lines.push(format!("node\t{}", route::format_listed_node(node)));
+        if listed_node_has_role(node) {
+            lines.push(format!(
+                "noderole\t{}\t{}\t{}\t{}\t{}",
+                route::strips_token(node),
+                one_line(&node.form_factor),
+                one_line(&node.device_id),
+                one_line(&node.bus),
+                one_line(&node.bluez_profile)
+            ));
+        }
     }
     for sink in &levels.sinks {
         lines.push(format!(
@@ -1339,9 +1397,22 @@ fn encode_levels(levels: &Levels) -> String {
             one_line(&sink.node_name),
             one_line(&sink.description)
         ));
+        if listed_sink_has_role(sink) {
+            lines.push(format!(
+                "sinkrole\t{}\t{}\t{}\t{}\t{}",
+                one_line(&sink.node_name),
+                one_line(&sink.form_factor),
+                one_line(&sink.device_id),
+                one_line(&sink.bus),
+                one_line(&sink.bluez_profile)
+            ));
+        }
     }
     for (id, state) in &levels.strip_routes {
         lines.push(format!("route\t{id}\t{}", state.token()));
+    }
+    if levels.mix_mic_listeners != 0 {
+        lines.push(format!("listeners={}", levels.mix_mic_listeners));
     }
     lines.join("\n")
 }
@@ -1493,19 +1564,30 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             let id = parse_u64(parts.next().unwrap_or(""))?;
             let muted = parse_flag(parts.next().unwrap_or(""))?;
             levels.strip_muted.push((id, muted));
+        } else if let Some(rest) = line.strip_prefix("noderole\t") {
+            apply_node_role(&mut levels.catalog, rest);
         } else if let Some(rest) = line.strip_prefix("node\t") {
             let Some(node) = route::parse_listed_line(rest) else {
                 return Err(ControlError::new(format!("bad catalog line {rest}")));
             };
             levels.catalog.push(node);
+        } else if let Some(rest) = line.strip_prefix("sinkrole\t") {
+            apply_sink_role(&mut levels.sinks, rest);
         } else if let Some(rest) = line.strip_prefix("sink\t") {
-            let Some((name, description)) = rest.split_once('\t') else {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            if fields.len() < 2 {
                 return Err(ControlError::new(format!("bad sink line {rest}")));
-            };
+            }
             levels.sinks.push(ListedSink {
-                node_name: name.to_string(),
-                description: description.to_string(),
+                node_name: fields[0].to_string(),
+                description: fields[1].to_string(),
+                form_factor: fields.get(2).unwrap_or(&"").to_string(),
+                device_id: fields.get(3).unwrap_or(&"").to_string(),
+                bus: fields.get(4).unwrap_or(&"").to_string(),
+                bluez_profile: fields.get(5).unwrap_or(&"").to_string(),
             });
+        } else if let Some(rest) = line.strip_prefix("listeners=") {
+            levels.mix_mic_listeners = parse_u32(rest)?;
         } else if let Some(rest) = line.strip_prefix("momentary=") {
             levels.momentary_lufs = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("short=") {
@@ -2038,10 +2120,15 @@ fn sample_levels(before: f32) -> Levels {
         description: "A node".to_string(),
         application_name: String::new(),
         binary: String::new(),
+        form_factor: String::new(),
+        device_id: String::new(),
+        bus: String::new(),
+        bluez_profile: String::new(),
     });
     sample.sinks.push(ListedSink {
         node_name: "sink-a".to_string(),
         description: "A sink".to_string(),
+        ..ListedSink::default()
     });
     sample.failure = Some("none yet".to_string());
     sample
@@ -2351,6 +2438,74 @@ mod levels_protocol_tests {
         let without = encode_levels(&sample_levels(-12.0));
         assert!(!without.lines().any(|line| line.starts_with("route\t")));
         assert!(decode_levels(&without).unwrap().strip_routes.is_empty());
+    }
+
+    #[test]
+    fn mix_mic_listeners_round_trip_and_absent_is_zero() {
+        let mut levels = sample_levels(-12.0);
+        levels.mix_mic_listeners = 3;
+        levels.sinks[0].form_factor = "headset".into();
+        levels.sinks[0].device_id = "dev-1".into();
+        levels.sinks[0].bus = "usb".into();
+        levels.catalog[0].form_factor = "headset".into();
+        levels.catalog[0].device_id = "dev-1".into();
+        levels.catalog[0].bus = "usb".into();
+        let encoded = encode_levels(&levels);
+        assert!(encoded.contains("listeners=3"));
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(decoded.mix_mic_listeners, 3);
+        assert_eq!(decoded.sinks[0].form_factor, "headset");
+        assert_eq!(decoded.sinks[0].device_id, "dev-1");
+        assert_eq!(decoded.sinks[0].bus, "usb");
+        assert!(decoded.sinks[0].bluez_profile.is_empty());
+        assert_eq!(decoded.catalog[0].device_id, "dev-1");
+        assert_eq!(decoded.catalog[0].form_factor, "headset");
+        assert_eq!(decoded.catalog[0].bus, "usb");
+        let node_line = encoded
+            .lines()
+            .find(|line| line.starts_with("node\t"))
+            .unwrap();
+        assert_eq!(node_line, "node\tdevice\tnode-a\tA node\tdevice:node-a");
+        assert!(encoded.contains("noderole\tdevice:node-a\theadset\tdev-1\tusb\t"));
+        assert!(
+            encoded.contains("sink\tsink-a\tA sink\n")
+                || encoded.lines().any(|line| line == "sink\tsink-a\tA sink")
+        );
+        assert!(encoded.contains("sinkrole\tsink-a\theadset\tdev-1\tusb\t"));
+        let old_client = encoded
+            .lines()
+            .filter(|line| {
+                !line.starts_with("noderole\t")
+                    && !line.starts_with("sinkrole\t")
+                    && !line.starts_with("listeners=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = decode_levels(&old_client).unwrap();
+        assert_eq!(old.catalog[0].node_name, "node-a");
+        assert!(old.catalog[0].form_factor.is_empty());
+        assert!(old.catalog[0].device_id.is_empty());
+        assert_eq!(old.sinks[0].description, "A sink");
+        assert!(old.sinks[0].form_factor.is_empty());
+        assert_eq!(old.mix_mic_listeners, 0);
+        let bare = encoded
+            .lines()
+            .filter(|line| !line.starts_with("listeners="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = decode_levels(&bare).unwrap();
+        assert_eq!(old.mix_mic_listeners, 0);
+        assert_eq!(old.strips, levels.strips);
+        let legacy_sink = decode_levels("published=1\nsink\tsink-a\tA sink\n").unwrap();
+        assert_eq!(legacy_sink.mix_mic_listeners, 0);
+        assert!(legacy_sink.sinks[0].form_factor.is_empty());
+        assert!(legacy_sink.sinks[0].device_id.is_empty());
+        assert!(legacy_sink.sinks[0].bus.is_empty());
+        assert!(legacy_sink.sinks[0].bluez_profile.is_empty());
+        let legacy_node =
+            decode_levels("published=1\nnode\tdevice\tnode-a\tA node\tdevice:node-a\n").unwrap();
+        assert!(legacy_node.catalog[0].device_id.is_empty());
+        assert!(legacy_node.catalog[0].form_factor.is_empty());
     }
 
     #[test]

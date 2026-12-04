@@ -250,9 +250,6 @@ impl Picker {
             return false;
         }
         self.scene.master.monitor_mix = on;
-        if on {
-            assign_monitor_sink_on_enable(&mut self.scene.master);
-        }
         self.touch(now);
         true
     }
@@ -958,6 +955,10 @@ fn catalog_from_listed(nodes: &[ListedNode]) -> Vec<CatalogNode> {
                 client_id: None,
                 pid: None,
                 omamix_owned: false,
+                form_factor: node.form_factor.clone(),
+                device_id: node.device_id.clone(),
+                bus: node.bus.clone(),
+                bluez_profile: node.bluez_profile.clone(),
             }
         })
         .collect()
@@ -976,6 +977,10 @@ mod tests {
             description: String::new(),
             application_name: String::new(),
             binary: String::new(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
         }
     }
 
@@ -986,6 +991,10 @@ mod tests {
             description: String::new(),
             application_name: name.to_string(),
             binary: binary.to_string(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
         }
     }
 
@@ -1442,7 +1451,7 @@ mod tests {
         assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_mix(true, now));
         assert!(picker.scene().master.monitor_mix);
-        assert_eq!(picker.scene().master.monitor_sink, "default");
+        assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_sink("desk", now));
         assert_eq!(picker.scene().master.monitor_sink, "desk");
         assert!(picker.set_headphones(id, true, now));

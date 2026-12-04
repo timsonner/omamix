@@ -672,13 +672,14 @@ write_scene(
 log = os.path.join(work, "empty.log")
 proc, handle = start_mix([empty, "--monitor-mix"], log)
 try:
-    data, node = wait_node(proc, log, "omamix.monitor")
-    data, node = wait_outputs(proc, log, "omamix.monitor")
-    owned_outputs(data, node)
-    if linked_to(data, "omamix.monitor", "private-sink"):
-        fail("empty monitor sink still linked the monitor")
+    time.sleep(1.5)
+    if proc.poll() is not None:
+        fail("empty sink run exited early\n" + read_log(log)[-2000:])
+    data = dump()
+    if find_name(data, "omamix.monitor") is not None:
+        fail("empty monitor sink published omamix.monitor")
     assert_not_into_mix(data)
-    print("cue-proof: empty sink leaves omamix.monitor up and unlinked")
+    print("cue-proof: empty sink does not publish omamix.monitor")
 finally:
     stop_mix(proc, handle)
 
