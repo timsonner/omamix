@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -891,15 +892,17 @@ fn lock_socket(path: &Path) -> Result<fs::File, ControlError> {
         omamix_core::ensure_dir(parent)
             .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
     }
-    let _private = UmaskGuard::private();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|err| ControlError::new(format!("control socket: {err}")))?;
+    let file = {
+        let _private = UmaskGuard::private();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|err| ControlError::new(format!("control socket: {err}")))?
+    };
     let mut permissions = file
         .metadata()
         .map_err(|err| ControlError::new(format!("control socket: {err}")))?
@@ -924,23 +927,49 @@ fn socket_lock_path(path: &Path) -> PathBuf {
     }
 }
 
-struct UmaskGuard(rustix::fs::Mode);
+struct UmaskGuard {
+    previous: rustix::fs::Mode,
+    lock: Option<MutexGuard<'static, ()>>,
+}
+
+fn umask_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+thread_local! {
+    static UMASK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 impl UmaskGuard {
     fn private() -> Self {
-        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(
-            0o177,
-        )))
+        Self::enter(0o177)
     }
 
     fn clear() -> Self {
-        Self(rustix::process::umask(rustix::fs::Mode::from_raw_mode(0)))
+        Self::enter(0)
+    }
+
+    fn enter(mode: u32) -> Self {
+        let lock = UMASK_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current.saturating_add(1));
+            if current == 0 {
+                Some(umask_lock().lock().unwrap_or_else(|err| err.into_inner()))
+            } else {
+                None
+            }
+        });
+        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mode));
+        Self { previous, lock }
     }
 }
 
 impl Drop for UmaskGuard {
     fn drop(&mut self) {
-        let _ = rustix::process::umask(self.0);
+        let _ = rustix::process::umask(self.previous);
+        UMASK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.lock.take());
     }
 }
 
