@@ -46,6 +46,9 @@ pub struct WindowHost {
     remote_epoch: Option<u64>,
     seen_epoch: Option<u64>,
     mix_mic_listeners: u32,
+    setup_open: bool,
+    setup: omamix_core::setup::SetupState,
+    setup_fixture_once: bool,
 }
 
 enum Audio {
@@ -191,6 +194,189 @@ fn listen_case(sink: FixtureSide, source: FixtureSide) -> ListenFixture {
     }
 }
 
+struct SetupFixture {
+    open: bool,
+    scene: Option<Scene>,
+    sinks: Vec<omamix_core::route::ListedSink>,
+    catalog: Vec<omamix_core::route::ListedNode>,
+    default_source: Option<String>,
+    state: omamix_core::setup::SetupState,
+}
+
+fn setup_fixture(kind: &str) -> Option<SetupFixture> {
+    match kind {
+        "combo" => Some(setup_case(false, Some("combo-sink"))),
+        "speakers" => Some(setup_case(true, Some("speaker-sink"))),
+        "hfp" => Some(setup_hfp()),
+        "confirmed" => {
+            let state = omamix_core::setup::SetupState::new();
+            Some(SetupFixture {
+                open: false,
+                scene: Some(omamix_core::setup::scene_from_confirm(&state)),
+                sinks: Vec::new(),
+                catalog: Vec::new(),
+                default_source: None,
+                state,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn setup_case(speaker: bool, sink: Option<&str>) -> SetupFixture {
+    let mut state = omamix_core::setup::SetupState::new();
+    state.sink = sink.map(str::to_string);
+    state.sink_chosen = speaker;
+    SetupFixture {
+        open: true,
+        scene: None,
+        sinks: vec![
+            fixture_sink("combo-sink", "Headset output", "", "shared-1", "usb", ""),
+            fixture_sink("speaker-sink", "Room output", "speaker", "out-1", "", ""),
+        ],
+        catalog: vec![
+            fixture_device(
+                "combo-source",
+                "Headset microphone",
+                "",
+                "shared-1",
+                "usb",
+                "",
+            ),
+            fixture_device(
+                "usb-mic",
+                "Analog microphone",
+                "microphone",
+                "in-1",
+                "usb",
+                "",
+            ),
+        ],
+        default_source: Some("combo-source".to_string()),
+        state,
+    }
+}
+
+fn setup_hfp() -> SetupFixture {
+    let mut state = omamix_core::setup::SetupState::new();
+    state.sink = Some("bt-hfp-sink".to_string());
+    state.sink_chosen = true;
+    SetupFixture {
+        open: true,
+        scene: None,
+        sinks: vec![
+            fixture_sink(
+                "bt-hfp-sink",
+                "Headset output",
+                "headset",
+                "bt-h",
+                "bluetooth",
+                "hfp-hf",
+            ),
+            fixture_sink("speaker-sink", "Room output", "speaker", "out-1", "", ""),
+        ],
+        catalog: vec![fixture_device(
+            "usb-mic",
+            "Analog microphone",
+            "microphone",
+            "in-1",
+            "usb",
+            "",
+        )],
+        default_source: Some("usb-mic".to_string()),
+        state,
+    }
+}
+
+fn fixture_sink(
+    name: &str,
+    description: &str,
+    form: &str,
+    id: &str,
+    bus: &str,
+    profile: &str,
+) -> omamix_core::route::ListedSink {
+    omamix_core::route::ListedSink {
+        node_name: name.to_string(),
+        description: description.to_string(),
+        form_factor: form.to_string(),
+        device_id: id.to_string(),
+        bus: bus.to_string(),
+        bluez_profile: profile.to_string(),
+    }
+}
+
+fn fixture_device(
+    name: &str,
+    description: &str,
+    form: &str,
+    id: &str,
+    bus: &str,
+    profile: &str,
+) -> omamix_core::route::ListedNode {
+    omamix_core::route::ListedNode {
+        kind: omamix_core::route::ListedKind::Device,
+        node_name: name.to_string(),
+        description: description.to_string(),
+        application_name: String::new(),
+        binary: String::new(),
+        form_factor: form.to_string(),
+        device_id: id.to_string(),
+        bus: bus.to_string(),
+        bluez_profile: profile.to_string(),
+    }
+}
+
+fn setup_devices_from_catalog(
+    nodes: &[omamix_core::route::ListedNode],
+) -> Vec<omamix_core::setup::SetupDevice> {
+    nodes
+        .iter()
+        .filter(|node| node.kind == omamix_core::route::ListedKind::Device)
+        .map(|node| {
+            omamix_core::setup::SetupDevice::new(
+                node.node_name.clone(),
+                node.description.clone(),
+                node.form_factor.clone(),
+                node.device_id.clone(),
+                node.bus.clone(),
+                node.bluez_profile.clone(),
+            )
+        })
+        .collect()
+}
+
+fn setup_devices_from_sinks(
+    sinks: &[omamix_core::route::ListedSink],
+) -> Vec<omamix_core::setup::SetupDevice> {
+    sinks
+        .iter()
+        .map(|sink| {
+            omamix_core::setup::SetupDevice::new(
+                sink.node_name.clone(),
+                sink.description.clone(),
+                sink.form_factor.clone(),
+                sink.device_id.clone(),
+                sink.bus.clone(),
+                sink.bluez_profile.clone(),
+            )
+        })
+        .collect()
+}
+
+fn first_run_open_for(attached: bool, scene_path: Option<&std::path::Path>) -> bool {
+    let scene_file_exists = scene_path.is_some_and(|path| path.is_file());
+    let setup_done = if scene_file_exists {
+        scene_path
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| omamix_core::setup_marked_done(&text))
+            .unwrap_or(true)
+    } else {
+        scene_path.is_none()
+    };
+    omamix_core::setup::first_run_open(attached, scene_file_exists, setup_done)
+}
+
 struct ScopePull {
     take_master: bool,
     take_strips: bool,
@@ -240,6 +426,7 @@ impl WindowHost {
         session: Option<omamix_pw::ControlSession>,
     ) -> Self {
         let attached = session.is_some();
+        let setup_open = first_run_open_for(attached, scene_path.as_deref());
         let audio = match session {
             Some(session) => Audio::Remote(session),
             None => open_audio(scene.clone()),
@@ -281,6 +468,9 @@ impl WindowHost {
             remote_epoch: None,
             seen_epoch: None,
             mix_mic_listeners: 0,
+            setup_open,
+            setup: omamix_core::setup::SetupState::new(),
+            setup_fixture_once: false,
         }
     }
 
@@ -455,6 +645,7 @@ impl WindowHost {
         self.strip_routes = levels.strip_routes;
         self.mix_mic_listeners = levels.mix_mic_listeners;
         self.apply_listen_fixture();
+        self.apply_setup_fixture();
         for (id, display) in &mut self.strips {
             let (peak, rms) = levels
                 .strips
@@ -482,6 +673,49 @@ impl WindowHost {
         self.picker.set_sinks(fixture.sinks);
         self.picker.refresh(fixture.catalog, fixture.default_source);
         self.mix_mic_listeners = fixture.listeners;
+    }
+
+    fn apply_setup_fixture(&mut self) {
+        let Ok(kind) = std::env::var("OMAMIX_SETUP_FIXTURE") else {
+            return;
+        };
+        let Some(fixture) = setup_fixture(kind.trim()) else {
+            return;
+        };
+        if fixture.open {
+            self.setup_open = true;
+            self.picker.set_sinks(fixture.sinks);
+            self.picker.refresh(fixture.catalog, fixture.default_source);
+            self.setup = fixture.state;
+            return;
+        }
+        if self.setup_fixture_once {
+            return;
+        }
+        self.setup_fixture_once = true;
+        self.setup_open = false;
+        if let Some(scene) = fixture.scene {
+            self.picker.replace_scene(scene, Instant::now());
+        }
+    }
+
+    fn refresh_setup_from_picker(&mut self) {
+        let captures = setup_devices_from_catalog(self.picker.catalog());
+        let sinks = setup_devices_from_sinks(self.picker.sinks());
+        omamix_core::setup::refresh_setup(
+            &mut self.setup,
+            &captures,
+            &sinks,
+            self.picker.default_source(),
+        );
+    }
+
+    fn confirm_setup(&mut self, now: Instant) {
+        let scene = omamix_core::setup::scene_from_confirm(&self.setup);
+        self.picker.replace_scene(scene, now);
+        self.pusher_after_replace();
+        self.save_now();
+        self.setup_open = false;
     }
 
     fn apply_pull(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
@@ -1207,6 +1441,45 @@ impl eframe::App for WindowHost {
             .unwrap_or(0.0);
         self.last_frame = Some(now);
         self.sync_levels(dt);
+        if self.setup_open {
+            if std::env::var("OMAMIX_SETUP_FIXTURE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .is_none()
+            {
+                self.refresh_setup_from_picker();
+            }
+            let default_source = self.picker.default_source().map(str::to_string);
+            let captures = setup_devices_from_catalog(self.picker.catalog());
+            let sinks = setup_devices_from_sinks(self.picker.sinks());
+            let action = egui::CentralPanel::default()
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("omamix-setup")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui::setup_panel(
+                                ui,
+                                ui::SetupView {
+                                    captures: &captures,
+                                    sinks: &sinks,
+                                    default_source: default_source.as_deref(),
+                                    state: &mut self.setup,
+                                },
+                            )
+                        })
+                        .inner
+                })
+                .inner;
+            if action.confirm {
+                self.confirm_setup(now);
+            } else if action.skip {
+                self.setup_open = false;
+            }
+            self.capture_shot(ui);
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            return;
+        }
         self.pull_remote_mutes(now);
         self.save_if_due(now);
         let mut changed = false;

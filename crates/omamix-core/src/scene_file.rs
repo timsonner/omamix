@@ -220,6 +220,16 @@ pub fn scene_to_toml(scene: &Scene) -> Result<String, SceneFileError> {
     toml::to_string_pretty(&document).map_err(|err| SceneFileError::Format(err.to_string()))
 }
 
+pub fn setup_marked_done(text: &str) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return true;
+    };
+    match value.get("setup_done") {
+        Some(toml::Value::Boolean(done)) => *done,
+        _ => true,
+    }
+}
+
 pub fn scene_from_toml(text: &str) -> Result<Scene, SceneFileError> {
     let mut value: toml::Value =
         toml::from_str(text).map_err(|err| SceneFileError::Format(err.to_string()))?;
@@ -340,6 +350,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_setup_done() -> bool {
+    true
+}
+
 fn default_duck_threshold() -> f32 {
     DUCK_THRESHOLD_DEFAULT_DB
 }
@@ -372,6 +386,8 @@ struct SceneDocument {
     strips: Vec<StripDocument>,
     #[serde(default)]
     ducking: DuckDocument,
+    #[serde(default = "default_setup_done")]
+    setup_done: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -666,6 +682,7 @@ impl SceneDocument {
             master: MasterDocument::from_master(&scene.master),
             strips: scene.strips.iter().map(StripDocument::from_strip).collect(),
             ducking: DuckDocument::from_ducking(&scene.ducking),
+            setup_done: true,
         }
     }
 
@@ -1411,5 +1428,19 @@ bypass = true
                 .iter()
                 .any(|line| line.contains("plate") && line.contains("unknown effect"))
         );
+    }
+
+    #[test]
+    fn a_scene_file_without_setup_done_counts_as_done() {
+        let text = "version = 1\nname = \"kept\"\n";
+        assert!(setup_marked_done(text));
+        let scene = scene_from_toml(text).unwrap();
+        assert_eq!(scene.name, "kept");
+        assert!(scene.strips.is_empty());
+        let written = scene_to_toml(&scene).unwrap();
+        assert!(setup_marked_done(&written));
+        assert!(written.contains("setup_done = true"));
+        assert!(setup_marked_done("not toml"));
+        assert!(!setup_marked_done("setup_done = false\n"));
     }
 }
