@@ -172,4 +172,41 @@ mod ensure_dir_tests {
         assert!(mode == 0o644, "mode {mode:05o}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ensure_dir_walk_keeps_setuid_and_setgid_on_an_existing_ancestor() {
+        let root = test_temp_dir("ensure-dir-walk-setuid-setgid");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        set_mode(&root, 0o6250);
+        let nested = root.join("a").join("b");
+        ensure_dir(&nested).unwrap();
+        let root_mode = mode_bits(&root);
+        assert!(root_mode == 0o6350, "mode {root_mode:05o}");
+        let a = root.join("a");
+        let b = root.join("a").join("b");
+        assert!(a.is_dir());
+        assert!(b.is_dir());
+        let a_mode = mode_bits(&a);
+        let b_mode = mode_bits(&b);
+        assert!(a_mode & 0o100 != 0, "mode {a_mode:05o}");
+        assert!(b_mode & 0o100 != 0, "mode {b_mode:05o}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grant_owner_traverse_leaves_a_symlinked_directory_alone() {
+        let base = test_temp_dir("grant-traverse-symlink");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o2600);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        grant_owner_traverse(&link).unwrap();
+        let mode = mode_bits(&target);
+        assert!(mode == 0o2600, "mode {mode:05o}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
