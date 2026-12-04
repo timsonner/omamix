@@ -24,6 +24,7 @@ pub mod params;
 pub mod route;
 pub mod scene_file;
 pub mod scope;
+pub mod setup;
 
 #[cfg(test)]
 mod scene_check;
@@ -114,6 +115,7 @@ pub use scene_file::{
     load_scene_file, load_scene_preset, load_scene_preset_at, omamix_config_dir,
     sanitize_preset_name, save_scene_file, save_scene_preset, save_scene_preset_at,
     scene_config_path, scene_from_toml, scene_preset_path, scene_to_toml, scenes_config_dir,
+    setup_marked_done,
 };
 
 #[cfg(test)]

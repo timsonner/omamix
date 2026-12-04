@@ -26,6 +26,7 @@ use omamix_core::limit::{
 use omamix_core::loudness::{self, LoudnessReading};
 use omamix_core::meter::{METER_BAR_FLOOR_DB, MeterDisplay};
 use omamix_core::route::{ListedNode, ListedSink, SourceKind};
+use omamix_core::setup::{self, MicChoice, SetupDevice, SetupState};
 
 /// Minimum width of one strip column in the mixer row.
 pub const STRIP_PANEL_MIN_WIDTH: f32 = 168.0;
@@ -1471,6 +1472,143 @@ fn route_status_line(state: RouteState) -> &'static str {
     }
 }
 
+pub struct SetupView<'a> {
+    pub captures: &'a [SetupDevice],
+    pub sinks: &'a [SetupDevice],
+    pub default_source: Option<&'a str>,
+    pub state: &'a mut SetupState,
+}
+
+pub struct SetupAction {
+    pub confirm: bool,
+    pub skip: bool,
+}
+
+pub fn setup_panel(ui: &mut egui::Ui, view: SetupView<'_>) -> SetupAction {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    let sink_before = view.state.sink.clone();
+    let mut action = SetupAction {
+        confirm: false,
+        skip: false,
+    };
+    ui.heading("Set up omamix");
+    ui.label("Choose a microphone and a Listen output. Labels use device properties.");
+    ui.add_space(8.0);
+    let width = ui.available_width();
+    let column = ((width - 12.0) / 2.0).max(240.0);
+    let capture_ids: Vec<&str> = view
+        .captures
+        .iter()
+        .map(|device| device.device_id.as_str())
+        .collect();
+    let sink_ids: Vec<&str> = view
+        .sinks
+        .iter()
+        .map(|device| device.device_id.as_str())
+        .collect();
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(column);
+            ui.strong("Microphone");
+            let default_device = view
+                .default_source
+                .and_then(|name| view.captures.iter().find(|device| device.node_name == name));
+            let default_label = match default_device {
+                Some(device) => {
+                    let shares = omamix_core::device_role::shares_device_id(
+                        &device.device_id,
+                        sink_ids.iter().copied(),
+                    );
+                    let role = setup::device_role_label(device, true, shares);
+                    format!(
+                        "Default source, {}",
+                        setup::entry_label(role, &device.description, &device.node_name)
+                    )
+                }
+                None => "Default source".to_string(),
+            };
+            ui.radio_value(&mut view.state.mic, MicChoice::Default, default_label);
+            for device in view.captures {
+                let shares = omamix_core::device_role::shares_device_id(
+                    &device.device_id,
+                    sink_ids.iter().copied(),
+                );
+                let role = setup::device_role_label(device, true, shares);
+                let label = setup::entry_label(role, &device.description, &device.node_name);
+                ui.radio_value(
+                    &mut view.state.mic,
+                    MicChoice::Device(device.node_name.clone()),
+                    label,
+                );
+            }
+        });
+        ui.vertical(|ui| {
+            ui.set_max_width(column);
+            ui.strong("Listen output");
+            for device in view.sinks {
+                let shares = omamix_core::device_role::shares_device_id(
+                    &device.device_id,
+                    capture_ids.iter().copied(),
+                );
+                let role = setup::device_role_label(device, false, shares);
+                let label = setup::entry_label(role, &device.description, &device.node_name);
+                ui.radio_value(&mut view.state.sink, Some(device.node_name.clone()), label);
+            }
+            ui.radio_value(
+                &mut view.state.sink,
+                Some("default".to_string()),
+                "Default sink",
+            );
+        });
+    });
+    let notice = setup::setup_notice(view.state, view.captures, view.sinks, view.default_source);
+    if notice.combo {
+        ui.label(HARDWARE_MONITOR_HINT);
+    }
+    if notice.speaker {
+        ui.label(SPEAKER_WARNING);
+    }
+    if notice.hfp {
+        ui.label(BLUETOOTH_HFP_WARNING);
+    }
+    ui.add_space(8.0);
+    let sink_ready = view
+        .state
+        .sink
+        .as_ref()
+        .is_some_and(|sink| !sink.is_empty());
+    ui.add_enabled_ui(sink_ready, |ui| {
+        ui.checkbox(
+            &mut view.state.listen,
+            "Turn Listen on for the chosen output",
+        );
+    });
+    if !sink_ready {
+        view.state.listen = false;
+    }
+    ui.checkbox(&mut view.state.other_desktop, "Add other desktop audio");
+    ui.checkbox(
+        &mut view.state.highpass,
+        "High-pass the microphone at 80 Hz",
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Confirm").clicked() {
+            action.confirm = true;
+        }
+        if ui.button("Skip").clicked() {
+            action.skip = true;
+        }
+    });
+    if view.state.sink != sink_before {
+        view.state.sink_chosen = true;
+    }
+    if view.state.sink.is_some() && view.state.listen {
+        view.state.sink_chosen = true;
+    }
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2117,5 +2255,165 @@ mod tests {
         let routed = mix_mic_copy(2, true, true);
         assert_eq!(routed.routed, Some(ROUTED_THROUGH_LISTEN));
         assert!(routed.nobody.is_none());
+    }
+
+    fn setup_device(
+        name: &str,
+        description: &str,
+        form: &str,
+        id: &str,
+        bus: &str,
+        profile: &str,
+    ) -> omamix_core::setup::SetupDevice {
+        omamix_core::setup::SetupDevice::new(name, description, form, id, bus, profile)
+    }
+
+    fn paint_setup(
+        captures: &[omamix_core::setup::SetupDevice],
+        sinks: &[omamix_core::setup::SetupDevice],
+        default_source: Option<&str>,
+        state: &mut omamix_core::setup::SetupState,
+    ) -> String {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            setup_panel(
+                ui,
+                SetupView {
+                    captures,
+                    sinks,
+                    default_source,
+                    state,
+                },
+            );
+        });
+        let text = painted(&output);
+        output.textures_delta.clear();
+        text
+    }
+
+    #[test]
+    fn first_run_hints_match_listen_rules_and_follow_catalog_changes() {
+        let captures = vec![
+            setup_device(
+                "combo-source",
+                "Headset microphone",
+                "",
+                "shared-1",
+                "usb",
+                "",
+            ),
+            setup_device(
+                "usb-mic",
+                "Analog microphone",
+                "microphone",
+                "in-1",
+                "usb",
+                "",
+            ),
+        ];
+        let combo = vec![
+            setup_device("combo-sink", "Headset output", "", "shared-1", "usb", ""),
+            setup_device("speaker-sink", "Room output", "speaker", "out-1", "", ""),
+        ];
+        let mut state = omamix_core::setup::SetupState::new();
+        omamix_core::setup::refresh_setup(&mut state, &captures, &combo, Some("combo-source"));
+        let painted_combo = paint_setup(&captures, &combo, Some("combo-source"), &mut state);
+        assert!(painted_combo.contains("USB headset, mic and headphones"));
+        assert!(painted_combo.contains("Headset output"));
+        assert!(painted_combo.contains("combo-sink"));
+        assert!(painted_combo.contains("usb-mic"));
+        assert!(painted_combo.contains("USB microphone"));
+        assert!(painted_combo.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!painted_combo.contains(super::SPEAKER_WARNING));
+        assert!(!painted_combo.contains(super::BLUETOOTH_HFP_WARNING));
+        assert!(painted_combo.contains("Turn Listen on for the chosen output"));
+        assert!(painted_combo.contains("Confirm"));
+        assert!(painted_combo.contains("Skip"));
+
+        let mut speaker = state.clone();
+        speaker.sink = Some("speaker-sink".to_string());
+        speaker.sink_chosen = true;
+        let painted_speaker = paint_setup(&captures, &combo, Some("combo-source"), &mut speaker);
+        assert!(painted_speaker.contains(super::SPEAKER_WARNING));
+        assert!(painted_speaker.contains("Speakers, feedback risk"));
+        assert!(!painted_speaker.contains(super::HARDWARE_MONITOR_HINT));
+
+        let hfp_sinks = vec![setup_device(
+            "bt-hfp-sink",
+            "Headset output",
+            "headset",
+            "bt-h",
+            "bluetooth",
+            "hfp-hf",
+        )];
+        let mut hfp = omamix_core::setup::SetupState::new();
+        hfp.sink = Some("bt-hfp-sink".to_string());
+        hfp.sink_chosen = true;
+        let painted_hfp = paint_setup(&captures, &hfp_sinks, Some("combo-source"), &mut hfp);
+        assert!(painted_hfp.contains(super::BLUETOOTH_HFP_WARNING));
+        assert!(
+            painted_hfp.contains("Bluetooth headphones, call quality may drop when the mic is on")
+        );
+        assert!(!painted_hfp.contains(super::SPEAKER_WARNING));
+
+        let unknown_sinks = vec![setup_device("plain-sink", "Output", "", "", "", "")];
+        let mut unknown = omamix_core::setup::SetupState::new();
+        unknown.sink = Some("plain-sink".to_string());
+        unknown.sink_chosen = true;
+        let painted_unknown = paint_setup(
+            &captures,
+            &unknown_sinks,
+            Some("combo-source"),
+            &mut unknown,
+        );
+        assert!(painted_unknown.contains("Playback device"));
+        assert!(painted_unknown.contains("plain-sink"));
+        assert!(!painted_unknown.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!painted_unknown.contains(super::SPEAKER_WARNING));
+        assert!(!painted_unknown.contains(super::BLUETOOTH_HFP_WARNING));
+
+        let mut hot = omamix_core::setup::SetupState::new();
+        omamix_core::setup::refresh_setup(&mut hot, &captures, &combo, Some("combo-source"));
+        let before = paint_setup(&captures, &combo, Some("combo-source"), &mut hot);
+        assert!(before.contains("combo-sink"));
+        assert!(before.contains(super::HARDWARE_MONITOR_HINT));
+        let removed = vec![setup_device(
+            "speaker-sink",
+            "Room output",
+            "speaker",
+            "out-1",
+            "",
+            "",
+        )];
+        omamix_core::setup::refresh_setup(&mut hot, &captures, &removed, Some("combo-source"));
+        let after_remove = paint_setup(&captures, &removed, Some("combo-source"), &mut hot);
+        assert!(!after_remove.contains("combo-sink"));
+        assert!(after_remove.contains("speaker-sink"));
+        assert!(!after_remove.contains(super::HARDWARE_MONITOR_HINT));
+        assert!(!after_remove.contains(super::SPEAKER_WARNING));
+        let added = vec![
+            setup_device("speaker-sink", "Room output", "speaker", "out-1", "", ""),
+            setup_device(
+                "phone-sink",
+                "Headphone output",
+                "headphone",
+                "out-9",
+                "usb",
+                "",
+            ),
+        ];
+        omamix_core::setup::refresh_setup(&mut hot, &captures, &added, Some("combo-source"));
+        let after_add = paint_setup(&captures, &added, Some("combo-source"), &mut hot);
+        assert!(after_add.contains("phone-sink"));
+        assert!(after_add.contains("speaker-sink"));
+        assert!(after_add.contains("Headphones"));
+        assert!(!after_add.contains(super::SPEAKER_WARNING));
     }
 }
