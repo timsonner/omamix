@@ -87,6 +87,7 @@ pub const STRIP_SLOT_COUNT: usize = 38;
 const FLAG_MUTE: u32 = 1 << 0;
 const FLAG_SOLO: u32 = 1 << 1;
 const FLAG_ENABLED: u32 = 1 << 2;
+const FLAG_MIX_MINUS: u32 = 1 << 3;
 
 /// `1 - exp(-1 / (tau * sample_rate))`.
 ///
@@ -190,6 +191,7 @@ pub enum StripParamUpdate {
     Mute(bool),
     Solo(bool),
     Enabled(bool),
+    MixMinusExclude(bool),
 }
 
 pub fn apply_strip_update(strip: &mut crate::graph::Strip, update: StripParamUpdate) -> bool {
@@ -242,6 +244,14 @@ pub fn apply_strip_update(strip: &mut crate::graph::Strip, update: StripParamUpd
                 false
             } else {
                 strip.enabled = on;
+                true
+            }
+        }
+        StripParamUpdate::MixMinusExclude(on) => {
+            if strip.mix_minus_exclude == on {
+                false
+            } else {
+                strip.mix_minus_exclude = on;
                 true
             }
         }
@@ -349,6 +359,7 @@ impl StripParamBank {
             StripParamUpdate::Mute(on) => strip.set_flag(FLAG_MUTE, on),
             StripParamUpdate::Solo(on) => strip.set_flag(FLAG_SOLO, on),
             StripParamUpdate::Enabled(on) => strip.set_flag(FLAG_ENABLED, on),
+            StripParamUpdate::MixMinusExclude(on) => strip.set_flag(FLAG_MIX_MINUS, on),
         }
         true
     }
@@ -364,6 +375,7 @@ impl StripParamBank {
         strip.set_flag(FLAG_MUTE, false);
         strip.set_flag(FLAG_SOLO, false);
         strip.set_flag(FLAG_ENABLED, true);
+        strip.set_flag(FLAG_MIX_MINUS, false);
     }
 
     pub fn trim_db(&self, slot: usize) -> f32 {
@@ -410,6 +422,22 @@ impl StripParamBank {
         self.strips
             .get(slot)
             .is_some_and(|strip| strip.flag(FLAG_ENABLED))
+    }
+
+    pub fn mix_minus_exclude(&self, slot: usize) -> bool {
+        self.strips
+            .get(slot)
+            .is_some_and(|strip| strip.flag(FLAG_MIX_MINUS))
+    }
+
+    pub fn mix_minus_exclude_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (slot, strip) in self.strips.iter().enumerate() {
+            if slot < 64 && strip.flag(FLAG_MIX_MINUS) {
+                mask |= 1_u64 << slot;
+            }
+        }
+        mask
     }
 
     /// Linear amplitude the smoother aims at for this block.
@@ -491,6 +519,8 @@ pub struct StripBlockInput<'a> {
 
 pub const CUE_FRAME_CAP: usize = 2048;
 
+const MIX_MINUS_CAP: usize = 16_384;
+
 #[derive(Debug)]
 pub struct CueScratch {
     mask: u64,
@@ -560,6 +590,12 @@ pub struct StripMixer {
     comp: CompRuntime,
     /// Master limiter delay and gain. The bank is shared; this is not.
     limit: LimitRuntime,
+    limit_minus: LimitRuntime,
+    publish_mix_minus: bool,
+    minus_live: bool,
+    minus_frames: usize,
+    minus_l: Box<[f32]>,
+    minus_r: Box<[f32]>,
     /// Last chain snapshot. The standard chain is compressor then limiter.
     chain: ChainSnap,
     nr: NrRuntime,
@@ -581,6 +617,12 @@ impl StripMixer {
             eq: EqRuntime::new(),
             comp: CompRuntime::new(),
             limit: LimitRuntime::new(),
+            limit_minus: LimitRuntime::new(),
+            publish_mix_minus: false,
+            minus_live: false,
+            minus_frames: 0,
+            minus_l: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
+            minus_r: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
             chain: ChainSnap::standard(),
             nr: NrRuntime::new(sample_rate),
             sample_rate,
@@ -677,6 +719,46 @@ impl StripMixer {
         self.nr.adopt(bank, self.sample_rate);
     }
 
+    pub fn set_publish_mix_minus(&mut self, on: bool) {
+        self.publish_mix_minus = on;
+    }
+
+    pub fn scale_mix_minus(&mut self, gain: f32) {
+        if !self.publish_mix_minus || self.minus_frames == 0 || gain == 1.0 {
+            return;
+        }
+        let n = self.minus_frames;
+        for sample in self.minus_l[..n]
+            .iter_mut()
+            .chain(self.minus_r[..n].iter_mut())
+        {
+            *sample *= gain;
+        }
+    }
+
+    pub fn copy_mix_minus(&self, left: &mut [f32], right: &mut [f32]) {
+        let n = self.minus_frames.min(left.len()).min(right.len());
+        if self.publish_mix_minus && n > 0 {
+            left[..n].copy_from_slice(&self.minus_l[..n]);
+            right[..n].copy_from_slice(&self.minus_r[..n]);
+        }
+        if n < left.len() {
+            left[n..].fill(0.0);
+        }
+        if n < right.len() {
+            right[n..].fill(0.0);
+        }
+    }
+
+    pub fn mix_minus_samples(&self) -> (&[f32], &[f32]) {
+        let n = self.minus_frames;
+        (&self.minus_l[..n], &self.minus_r[..n])
+    }
+
+    pub fn mix_minus_limiter_renders(&self) -> u64 {
+        self.limit_minus.renders()
+    }
+
     pub fn smoothed_gain(&self, slot: usize) -> f32 {
         self.gains.get(slot).map(|pole| pole.y).unwrap_or(0.0)
     }
@@ -754,6 +836,30 @@ impl StripMixer {
         self.eq.begin(eq, slots, frames, sample_rate);
         self.comp.begin(comp, slots, frames, sample_rate);
         self.limit.begin(limit, frames, sample_rate);
+        let publish = self.publish_mix_minus;
+        let minus_n = if publish {
+            frames.min(self.minus_l.len())
+        } else {
+            0
+        };
+        if publish {
+            let first = !self.minus_live;
+            self.limit_minus
+                .follow(self.limit.cue(), first, frames, sample_rate);
+            self.minus_live = true;
+            self.minus_l[..minus_n].fill(0.0);
+            self.minus_r[..minus_n].fill(0.0);
+        } else if self.minus_live {
+            self.limit_minus.silence_bus();
+            self.minus_live = false;
+            self.minus_frames = 0;
+        }
+        let mut minus_keep = [false; STRIP_SLOT_COUNT];
+        if minus_n > 0 {
+            for slot in 0..slots {
+                minus_keep[slot] = gain_target[slot] != 0.0 && !bank.mix_minus_exclude(slot);
+            }
+        }
 
         for frame in 0..frames {
             let mut left = 0.0f32;
@@ -785,6 +891,10 @@ impl StripMixer {
                 right += y_r;
                 let y_l = finite_or(y_l, 0.0);
                 let y_r = finite_or(y_r, 0.0);
+                if minus_keep[slot] && frame < minus_n {
+                    self.minus_l[frame] += y_l;
+                    self.minus_r[frame] += y_r;
+                }
                 let abs_l = y_l.abs();
                 let abs_r = y_r.abs();
                 if abs_l > peak_l[slot] {
@@ -826,6 +936,15 @@ impl StripMixer {
                 limit_reader: limit,
             },
         );
+        if minus_n > 0 {
+            for frame in 0..minus_n {
+                self.minus_l[frame] = finite_or(self.minus_l[frame], 0.0);
+                self.minus_r[frame] = finite_or(self.minus_r[frame], 0.0);
+            }
+            self.limit_minus
+                .render_bus(&mut self.minus_l[..minus_n], &mut self.minus_r[..minus_n]);
+            self.minus_frames = minus_n;
+        }
 
         for slot in 0..slots {
             scopes.commit(slot);
@@ -2948,5 +3067,130 @@ mod tests {
         assert_ne!(retired_raw, 0);
         drop(NrState::from_raw(warmup_back as *mut u8));
         drop(NrState::from_raw(retired_raw as *mut u8));
+    }
+
+    fn sine(freq: f32, amp: f32, frames: usize, rate: u32) -> Vec<f32> {
+        (0..frames)
+            .map(|index| {
+                let phase = freq * index as f32 / rate as f32;
+                (phase * std::f32::consts::TAU).sin() * amp
+            })
+            .collect()
+    }
+
+    fn mix_pair(
+        mixer: &mut StripMixer,
+        bank: &StripParamBank,
+        left_a: &[f32],
+        left_b: &[f32],
+        rate: u32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut limit = LimitReader::bypassed();
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let inputs = [
+            Some(StripBlockInput {
+                left: left_a,
+                right: left_a,
+            }),
+            Some(StripBlockInput {
+                left: left_b,
+                right: left_b,
+            }),
+        ];
+        let mut left = vec![0.0; left_a.len()];
+        let mut right = vec![0.0; left_a.len()];
+        let meters = StripMeterBank::new();
+        let mut scopes = ScopeBank::with_capacity(left_a.len());
+        mixer.process(
+            bank,
+            &mut eq,
+            &mut comp,
+            &mut limit,
+            &meters,
+            &mut scopes,
+            &inputs,
+            &mut left,
+            &mut right,
+            rate,
+        );
+        (left, right)
+    }
+
+    fn peak_abs(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn mix_minus_keeps_strip_a_and_drops_strip_b() {
+        let rate = 48_000;
+        let frames = 256;
+        let amp = 0.2;
+        let strip_a = sine(440.0, amp, frames, rate);
+        let strip_b = sine(880.0, amp, frames, rate);
+        let bank = StripParamBank::new();
+        assert!(bank.apply(1, StripParamUpdate::MixMinusExclude(true)));
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 2);
+        mixer.set_publish_mix_minus(true);
+        let (mix_l, mix_r) = mix_pair(&mut mixer, &bank, &strip_a, &strip_b, rate);
+        let (minus_l, minus_r) = mixer.mix_minus_samples();
+        let residual_floor = amp * 10.0f32.powf(-60.0 / 20.0);
+        assert!(residual_floor > 1.0e-4);
+        for index in 0..frames {
+            let sum = strip_a[index] + strip_b[index];
+            near(mix_l[index], sum, 1.0e-4);
+            near(mix_r[index], sum, 1.0e-4);
+            near(minus_l[index], strip_a[index], 1.0e-4);
+            near(minus_r[index], strip_a[index], 1.0e-4);
+        }
+        let mut residual = vec![0.0; frames];
+        for index in 0..frames {
+            residual[index] = minus_l[index] - strip_a[index];
+        }
+        assert!(
+            peak_abs(&residual) < 1.0e-4,
+            "strip B residual {} exceeds 1e-4 (below -60 dB against amplitude {amp})",
+            peak_abs(&residual)
+        );
+        assert!(mixer.mix_minus_limiter_renders() >= 1);
+
+        let mut off = StripMixer::new(rate);
+        off.align_to_targets(&bank, 2);
+        let before = off.mix_minus_limiter_renders();
+        let (off_l, off_r) = mix_pair(&mut off, &bank, &strip_a, &strip_b, rate);
+        assert_eq!(off.mix_minus_limiter_renders(), before);
+        assert_eq!(off.mix_minus_samples().0.len(), 0);
+        for index in 0..frames {
+            near(off_l[index], mix_l[index], 1.0e-4);
+            near(off_r[index], mix_r[index], 1.0e-4);
+        }
+        let gain = 0.5;
+        mixer.scale_mix_minus(gain);
+        let (scaled_l, _) = mixer.mix_minus_samples();
+        let probe = strip_a
+            .iter()
+            .position(|sample| sample.abs() > 0.05)
+            .expect("sine");
+        near(scaled_l[probe], strip_a[probe] * gain, 1.0e-4);
+    }
+
+    #[test]
+    fn publish_off_does_not_run_the_second_limiter() {
+        let rate = 48_000;
+        let frames = 128;
+        let input = vec![0.8f32; frames];
+        let bank = StripParamBank::new();
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 1);
+        assert!(!mixer.publish_mix_minus);
+        let before = mixer.mix_minus_limiter_renders();
+        let _ = mix_pair(&mut mixer, &bank, &input, &input, rate);
+        assert_eq!(mixer.mix_minus_limiter_renders(), before);
+        assert_eq!(mixer.mix_minus_samples().0.len(), 0);
+        assert!(mixer.minus_l.iter().all(|sample| *sample == 0.0));
+        assert!(mixer.minus_r.iter().all(|sample| *sample == 0.0));
     }
 }

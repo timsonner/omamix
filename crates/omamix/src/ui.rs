@@ -211,6 +211,7 @@ pub struct StripEdit {
     pub headphones: bool,
     pub route_to_omamix: bool,
     pub duck_exclude: bool,
+    pub mix_minus_exclude: bool,
     pub remove: bool,
     pub nr: NrEdit,
     pub eq: EqEdit,
@@ -244,6 +245,7 @@ pub struct MasterEdit {
     pub show_lufs: bool,
     pub show_scope: bool,
     pub reset_integrated: bool,
+    pub publish_mix_minus: bool,
 }
 
 pub struct MasterView<'a> {
@@ -272,6 +274,7 @@ pub struct MasterView<'a> {
     pub strips: &'a [Strip],
     pub catalog: &'a [ListedNode],
     pub default_source: Option<&'a str>,
+    pub publish_mix_minus: bool,
 }
 
 pub struct StripFace<'a> {
@@ -305,6 +308,7 @@ pub fn strip_panel(
         headphones: strip.monitor_headphones,
         route_to_omamix: strip.route_to_omamix,
         duck_exclude: strip.duck_exclude,
+        mix_minus_exclude: strip.mix_minus_exclude,
         remove: false,
         nr: NrEdit {
             enabled: strip.nr_enabled,
@@ -376,7 +380,10 @@ pub fn strip_panel(
             } else {
                 ui.checkbox(&mut edit.headphones, "Headphones");
             }
-            ui.checkbox(&mut edit.duck_exclude, "Exclude");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut edit.duck_exclude, "Exclude");
+                ui.checkbox(&mut edit.mix_minus_exclude, "Exclude from mix minus");
+            });
             let effects =
                 egui::CollapsingHeader::new("Effects").id_salt(("strip-effects", strip.id.0));
             let effects = if expand_effects {
@@ -488,6 +495,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         show_lufs: view.show_lufs,
         show_scope: view.show_scope,
         reset_integrated: false,
+        publish_mix_minus: view.publish_mix_minus,
     };
     ui.group(|ui| {
         let width = ui.available_width();
@@ -498,7 +506,11 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 ui.strong("Master");
                 ui.checkbox(&mut edit.show_lufs, "LUFS");
                 ui.checkbox(&mut edit.show_scope, "Scope");
+                ui.checkbox(&mut edit.publish_mix_minus, "Mix minus");
             });
+            if edit.publish_mix_minus {
+                ui.label("Point the call app at Mix Minus, not Mix Mic.");
+            }
             duck_controls(ui, &mut edit.duck, view.sidechains);
             ui.checkbox(&mut edit.monitor_mix, "Listen");
             sink_picker(ui, &mut edit.monitor_sink, view.sinks);
@@ -1808,6 +1820,80 @@ mod tests {
         assert!(!paint_strip(&default_strip, None, false).contains("Route to omamix"));
     }
 
+    #[test]
+    fn mix_minus_checkbox_and_call_hint_render() {
+        use omamix_core::route::{RouteKey, SourceKind};
+        let app = omamix_core::Strip::new(
+            1,
+            "call",
+            SourceKind::Application(RouteKey::new("call", "call")),
+        );
+        let app_text = paint_strip(&app, None, true);
+        assert!(app_text.contains("Exclude from mix minus"));
+        let device = omamix_core::Strip::new(
+            2,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "mic-node".into(),
+            },
+        );
+        assert!(paint_strip(&device, None, true).contains("Exclude from mix minus"));
+        let off = paint_master(true, "", &[], &[], &[], None);
+        assert!(off.contains("Mix minus"));
+        assert!(!off.contains("Point the call app at Mix Minus, not Mix Mic."));
+        let meters = StripMeters::silent();
+        let chain = omamix_core::effect::MasterChain::default();
+        let duck = omamix_core::duck::Ducking::default();
+        let scope = Waveform::new();
+        let eq = omamix_core::eq::EqSettings::flat(48_000);
+        let comp = omamix_core::comp::CompSettings::bypass(48_000);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            master_panel(
+                ui,
+                MasterView {
+                    fader_db: 0.0,
+                    meters: &meters,
+                    eq_enabled: false,
+                    eq,
+                    comp,
+                    chain: &chain,
+                    comp_reduction_db: 0.0,
+                    limit_reduction_db: 0.0,
+                    limit_ceiling_db: -1.0,
+                    limit_lookahead_ms: 5.0,
+                    xruns: 0,
+                    latency_ms: 0.0,
+                    sample_rate: 48_000,
+                    monitor_mix: false,
+                    monitor_sink: "",
+                    sinks: &[],
+                    ducking: &duck,
+                    sidechains: &[],
+                    show_lufs: false,
+                    show_scope: false,
+                    loudness: omamix_core::loudness::LoudnessReading::silence(),
+                    scope: &scope,
+                    strips: &[],
+                    catalog: &[],
+                    default_source: None,
+                    publish_mix_minus: true,
+                },
+            );
+        });
+        let on = painted(&output);
+        output.textures_delta.clear();
+        assert!(on.contains("Mix minus"));
+        assert!(on.contains("Point the call app at Mix Minus, not Mix Mic."));
+    }
+
     fn click_header(mic: &HeaderMic) -> Option<bool> {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
@@ -1992,6 +2078,7 @@ mod tests {
                     strips,
                     catalog,
                     default_source,
+                    publish_mix_minus: false,
                 },
             );
         });

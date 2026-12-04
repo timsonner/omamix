@@ -417,6 +417,8 @@ struct MasterDocument {
     /// Absent on a scene written before the chain. Load builds the default.
     #[serde(default)]
     chain: Option<Vec<ChainEntryDocument>>,
+    #[serde(default)]
+    publish_mix_minus: bool,
 }
 
 impl Default for MasterDocument {
@@ -435,6 +437,7 @@ impl Default for MasterDocument {
             compressor: CompDocument::default(),
             limiter: LimitDocument::default(),
             chain: None,
+            publish_mix_minus: false,
         }
     }
 }
@@ -470,6 +473,8 @@ struct StripDocument {
     compressor: CompDocument,
     #[serde(default)]
     duck_exclude: bool,
+    #[serde(default)]
+    mix_minus_exclude: bool,
     nr_enabled: bool,
     nr_mix: f32,
 }
@@ -713,6 +718,7 @@ impl MasterDocument {
             compressor: CompDocument::from_settings(master.comp),
             limiter: LimitDocument::from_settings(master.limit),
             chain: Some(chain_entries(&master.chain)),
+            publish_mix_minus: master.publish_mix_minus,
         }
     }
 
@@ -727,6 +733,7 @@ impl MasterDocument {
         master.monitor_sink = self.monitor_sink;
         master.show_lufs = self.show_lufs;
         master.show_scope = self.show_scope;
+        master.publish_mix_minus = self.publish_mix_minus;
         master.eq = self.eq.into_settings();
         master.comp = self.compressor.into_settings();
         master.limit = self.limiter.into_settings();
@@ -845,6 +852,7 @@ impl StripDocument {
             eq: EqDocument::from_settings(strip.eq),
             compressor: CompDocument::from_settings(strip.comp),
             duck_exclude: strip.duck_exclude,
+            mix_minus_exclude: strip.mix_minus_exclude,
             nr_enabled: strip.nr_enabled,
             nr_mix: strip.nr_mix,
         }
@@ -870,6 +878,7 @@ impl StripDocument {
         strip.eq = self.eq.into_settings();
         strip.comp = self.compressor.into_settings();
         strip.duck_exclude = self.duck_exclude;
+        strip.mix_minus_exclude = self.mix_minus_exclude;
         strip.nr_enabled = self.nr_enabled;
         strip.set_nr_mix(self.nr_mix);
         Ok(strip)
@@ -1009,6 +1018,30 @@ mod tests {
             .join("\n");
         let old = scene_from_toml(&bare).unwrap();
         assert!(old.strips.iter().all(|strip| !strip.route_to_omamix));
+    }
+
+    #[test]
+    fn mix_minus_flags_round_trip_and_absent_keys_load_false() {
+        let mut scene = sample_scene();
+        scene.master.publish_mix_minus = true;
+        scene.strips[1].mix_minus_exclude = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("publish_mix_minus = true"));
+        assert!(text.contains("mix_minus_exclude = true"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.master.publish_mix_minus);
+        assert!(loaded.strips[1].mix_minus_exclude);
+        assert!(!loaded.strips[0].mix_minus_exclude);
+        let bare = text
+            .lines()
+            .filter(|line| {
+                !line.contains("publish_mix_minus") && !line.contains("mix_minus_exclude")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = scene_from_toml(&bare).unwrap();
+        assert!(!old.master.publish_mix_minus);
+        assert!(old.strips.iter().all(|strip| !strip.mix_minus_exclude));
     }
 
     fn noise_reduction_keys_round_trip_and_stay_off_when_omitted() {

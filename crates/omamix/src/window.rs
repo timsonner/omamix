@@ -405,6 +405,9 @@ struct LevelSnap {
     catalog_ready: bool,
     strip_routes: Vec<(u64, RouteState)>,
     mix_mic_listeners: u32,
+    publish_mix_minus: bool,
+    mix_minus_exclude: Vec<(u64, bool)>,
+    mix_minus_known: bool,
 }
 
 impl WindowHost {
@@ -1104,6 +1107,22 @@ impl WindowHost {
         self.seen_epoch = Some(epoch);
     }
 
+    fn pull_remote_mix_minus(&mut self, now: Instant) {
+        if !self.attached || self.picker.is_dirty() {
+            return;
+        }
+        let snap = self.audio.levels(None);
+        if !snap.mix_minus_known {
+            return;
+        }
+        let _ = self
+            .picker
+            .set_publish_mix_minus(snap.publish_mix_minus, now);
+        for (id, on) in snap.mix_minus_exclude {
+            let _ = self.picker.set_mix_minus_exclude(id, on, now);
+        }
+    }
+
     fn paint_header_mic(&mut self, ui: &mut egui::Ui, now: Instant, changed: &mut bool) {
         let mic = ui::header_mic_from_scene(self.picker.scene());
         let Some(mute) = ui::header_mic_control(ui, &mic) else {
@@ -1295,6 +1314,9 @@ impl Audio {
                     catalog_ready: snap.catalog_ready,
                     strip_routes: snap.strip_routes,
                     mix_mic_listeners: snap.mix_mic_listeners,
+                    publish_mix_minus: false,
+                    mix_minus_exclude: Vec::new(),
+                    mix_minus_known: false,
                 }
             }
             Audio::Remote(session) => {
@@ -1329,6 +1351,9 @@ impl Audio {
                     catalog_ready: snap.catalog_ready,
                     strip_routes: snap.strip_routes,
                     mix_mic_listeners: snap.mix_mic_listeners,
+                    publish_mix_minus: snap.publish_mix_minus,
+                    mix_minus_exclude: snap.mix_minus_exclude,
+                    mix_minus_known: snap.mix_minus_known,
                 }
             }
             Audio::Idle { .. } => {
@@ -1353,6 +1378,9 @@ impl Audio {
                     catalog_ready: false,
                     strip_routes: screenshot_routes(),
                     mix_mic_listeners: 0,
+                    publish_mix_minus: false,
+                    mix_minus_exclude: Vec::new(),
+                    mix_minus_known: false,
                 }
             }
         }
@@ -1481,6 +1509,7 @@ impl eframe::App for WindowHost {
             return;
         }
         self.pull_remote_mutes(now);
+        self.pull_remote_mix_minus(now);
         self.save_if_due(now);
         let mut changed = false;
         let mut commands = Vec::new();
@@ -1511,6 +1540,7 @@ impl eframe::App for WindowHost {
             strips: &self.picker.scene().strips,
             catalog: self.picker.catalog(),
             default_source: self.picker.default_source(),
+            publish_mix_minus: self.picker.scene().master.publish_mix_minus,
             loudness: match &self.remote_reading {
                 Some(reading) => LoudnessReading {
                     momentary_lufs: reading.momentary_lufs,
@@ -1550,6 +1580,12 @@ impl eframe::App for WindowHost {
         if self
             .picker
             .set_monitor_mix(master_edit.inner.monitor_mix, now)
+        {
+            changed = true;
+        }
+        if self
+            .picker
+            .set_publish_mix_minus(master_edit.inner.publish_mix_minus, now)
         {
             changed = true;
         }
@@ -1806,6 +1842,12 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_duck_exclude(id, edit.duck_exclude, now) {
+                                changed = true;
+                            }
+                            if self
+                                .picker
+                                .set_mix_minus_exclude(id, edit.mix_minus_exclude, now)
+                            {
                                 changed = true;
                             }
                             if self.picker.set_strip_nr_enabled(id, edit.nr.enabled, now) {

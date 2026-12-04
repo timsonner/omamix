@@ -385,6 +385,9 @@ pub struct ProcessShared {
     pub state: AtomicI32,
     pub out_fl: AtomicPtr<c_void>,
     pub out_fr: AtomicPtr<c_void>,
+    pub minus_fl: AtomicPtr<c_void>,
+    pub minus_fr: AtomicPtr<c_void>,
+    pub publish_mix_minus: AtomicBool,
     pub inputs_fl: [AtomicPtr<c_void>; MAX_TAP_PORTS],
     pub inputs_fr: [AtomicPtr<c_void>; MAX_TAP_PORTS],
     pub input_count: AtomicUsize,
@@ -522,6 +525,9 @@ impl ProcessShared {
                 state: AtomicI32::new(0),
                 out_fl: AtomicPtr::new(ptr::null_mut()),
                 out_fr: AtomicPtr::new(ptr::null_mut()),
+                minus_fl: AtomicPtr::new(ptr::null_mut()),
+                minus_fr: AtomicPtr::new(ptr::null_mut()),
+                publish_mix_minus: AtomicBool::new(false),
                 inputs_fl: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
                 inputs_fr: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
                 input_count: AtomicUsize::new(0),
@@ -660,6 +666,7 @@ pub struct MixFilter {
     nr_installed: [bool; MAX_TAP_PORTS],
     /// Last `(samples, rate)` passed to `pw_filter_update_params` for `ProcessLatency`.
     latency_sent: Option<(u32, u32)>,
+    minus_latency_sent: Option<u32>,
     /// Last `(input samples, output samples)` written to port `Latency`.
     ports_latency_sent: Option<(u32, u32)>,
     /// Last `(samples, rate)` the loop decided to publish. Set even when the
@@ -742,6 +749,7 @@ impl MixFilter {
             live: false,
             nr_installed: [false; MAX_TAP_PORTS],
             latency_sent: None,
+            minus_latency_sent: None,
             ports_latency_sent: None,
             #[cfg(test)]
             latency_queued: None,
@@ -1016,6 +1024,7 @@ impl MixFilter {
         let samples = self.reported_latency_samples();
         let rate = self.limit.sample_rate();
         self.write_known_port_latency(samples);
+        self.write_minus_port_latency();
         if self.latency_sent == Some((samples, rate)) {
             return;
         }
@@ -1084,6 +1093,32 @@ impl MixFilter {
         }
     }
 
+    fn write_minus_port_latency(&mut self) {
+        if !self.shared.publish_mix_minus.load(Ordering::Acquire) {
+            self.minus_latency_sent = None;
+            return;
+        }
+        let samples = self.mix_minus_latency_samples();
+        if self.minus_latency_sent == Some(samples) {
+            return;
+        }
+        self.minus_latency_sent = Some(samples);
+        if !self.live {
+            return;
+        }
+        let output = pw::spa::sys::SPA_DIRECTION_OUTPUT;
+        self.write_port_latency(
+            self.shared.minus_fl.load(Ordering::Acquire),
+            samples,
+            output,
+        );
+        self.write_port_latency(
+            self.shared.minus_fr.load(Ordering::Acquire),
+            samples,
+            output,
+        );
+    }
+
     fn write_port_latency(&self, port: *mut c_void, samples: u32, direction: u32) {
         if !self.live || port.is_null() {
             return;
@@ -1103,6 +1138,13 @@ impl MixFilter {
         let chain = self.chain.reported_with_limiter(&self.limit);
         let rate = self.limit.sample_rate();
         chain.saturating_add(self.shared.nr.delay_samples(rate))
+    }
+
+    pub fn mix_minus_latency_samples(&self) -> u32 {
+        let limiter = self.limit.reported_latency_samples();
+        let rate = self.limit.sample_rate();
+        let excluded = self.shared.strips.mix_minus_exclude_mask();
+        limiter.saturating_add(self.shared.nr.delay_samples_included(rate, excluded))
     }
 
     pub(crate) fn set_strip_nr(&mut self, slot: u16, enabled: bool, mix: f32) {
@@ -1390,6 +1432,105 @@ impl MixFilter {
         Ok(())
     }
 
+    pub fn set_publish_mix_minus(&mut self, on: bool) {
+        let was = self.shared.publish_mix_minus.swap(on, Ordering::AcqRel);
+        if on {
+            if self.shared.minus_fl.load(Ordering::Acquire).is_null() {
+                let _ = self.add_minus_ports();
+            }
+            if !was {
+                self.minus_latency_sent = None;
+                self.note_process_latency();
+            }
+            return;
+        }
+        if was {
+            self.remove_minus_ports();
+            self.minus_latency_sent = None;
+        }
+    }
+
+    fn add_minus_ports(&mut self) -> Result<(), ()> {
+        let fl = self.add_port(pw::spa::utils::Direction::Output, "minus_FL", "FL")?;
+        let fr = match self.add_port(pw::spa::utils::Direction::Output, "minus_FR", "FR") {
+            Ok(fr) => fr,
+            Err(()) => {
+                unsafe {
+                    let _ = pw_filter_remove_port(fl);
+                }
+                return Err(());
+            }
+        };
+        self.shared.minus_fl.store(fl, Ordering::Release);
+        self.shared.minus_fr.store(fr, Ordering::Release);
+        self.minus_latency_sent = None;
+        Ok(())
+    }
+
+    fn remove_minus_ports(&mut self) {
+        if self.shared.minus_fl.load(Ordering::Acquire).is_null()
+            && self.shared.minus_fr.load(Ordering::Acquire).is_null()
+        {
+            return;
+        }
+        if !self.live {
+            self.shared
+                .minus_fl
+                .store(ptr::null_mut(), Ordering::Release);
+            self.shared
+                .minus_fr
+                .store(ptr::null_mut(), Ordering::Release);
+            return;
+        }
+        let mut job = ClearMinus {
+            shared: Arc::as_ptr(&self.shared),
+            fl: ptr::null_mut(),
+            fr: ptr::null_mut(),
+        };
+        if !self.clear_minus_on_data_loop(&mut job) {
+            return;
+        }
+        unsafe {
+            if !job.fl.is_null() {
+                let _ = pw_filter_remove_port(job.fl);
+            }
+            if !job.fr.is_null() {
+                let _ = pw_filter_remove_port(job.fr);
+            }
+        }
+    }
+
+    fn clear_minus_on_data_loop(&self, job: &mut ClearMinus) -> bool {
+        let data_loop = unsafe { pw_filter_get_data_loop(self.raw.as_ptr()) };
+        if data_loop.is_null() {
+            return false;
+        }
+        let spa_loop = unsafe { (*data_loop).spa_loop };
+        if spa_loop.is_null() {
+            return false;
+        }
+        let funcs = unsafe { (*spa_loop).funcs };
+        if funcs.is_null() {
+            return false;
+        }
+        let Some(invoke) = (unsafe { (*funcs).invoke }) else {
+            return false;
+        };
+        let data = unsafe { (*spa_loop).data };
+        let rc = unsafe {
+            invoke(
+                data,
+                Some(clear_minus_ports),
+                0,
+                ptr::null(),
+                0,
+                true,
+                job as *mut ClearMinus as *mut c_void,
+            )
+        };
+        rc == 0
+    }
+
     /// Store one tap pointer and drop the cached port-latency pair.
     ///
     /// A later [`Self::note_process_latency`] writes the new port even when
@@ -1451,6 +1592,7 @@ impl MixFilter {
             live: false,
             nr_installed: [false; MAX_TAP_PORTS],
             latency_sent: None,
+            minus_latency_sent: None,
             ports_latency_sent: None,
             latency_queued: None,
             output_latency_written: None,
@@ -1571,6 +1713,33 @@ unsafe extern "C" fn install_nr_slot(
 
 fn drop_nr_raw(ptr: *mut u8) {
     drop(omamix_core::nr::NrState::from_raw(ptr));
+}
+
+struct ClearMinus {
+    shared: *const ProcessShared,
+    fl: *mut c_void,
+    fr: *mut c_void,
+}
+
+unsafe extern "C" fn clear_minus_ports(
+    _loop: *mut SpaLoopHead,
+    _async: bool,
+    _seq: u32,
+    _data: *const c_void,
+    _size: usize,
+    user: *mut c_void,
+) -> i32 {
+    if user.is_null() {
+        return -1;
+    }
+    let job = unsafe { &mut *(user as *mut ClearMinus) };
+    if job.shared.is_null() {
+        return -1;
+    }
+    let shared = unsafe { &*job.shared };
+    job.fl = shared.minus_fl.swap(ptr::null_mut(), Ordering::AcqRel);
+    job.fr = shared.minus_fr.swap(ptr::null_mut(), Ordering::AcqRel);
+    0
 }
 
 unsafe extern "C" fn clear_tap_slot(
@@ -1739,6 +1908,14 @@ fn render(shared: &ProcessShared, position: &SpaIoPosition) {
         position.clock.rate.num,
         position.clock.rate.denom,
     );
+    if shared.publish_mix_minus.load(Ordering::Acquire) {
+        let minus_l = shared.minus_fl.load(Ordering::Acquire);
+        let minus_r = shared.minus_fr.load(Ordering::Acquire);
+        if let (Some(left), Some(right)) = (dsp_samples(minus_l, n), dsp_samples(minus_r, n)) {
+            let mixer = unsafe { &*shared.mixer.get() };
+            mixer.copy_mix_minus(left, right);
+        }
+    }
 
     let frames = (n as usize).min(MIX_SLOT_CAP);
     shared.slot.write(&out_l[..frames], &out_r[..frames]);
@@ -1792,6 +1969,8 @@ pub(crate) fn mix_resolved_strips(
     let rate = negotiated_rate(num, denom);
     shared.observed_rate.store(rate, Ordering::Relaxed);
     let mixer = unsafe { &mut *shared.mixer.get() };
+    let publish = shared.publish_mix_minus.load(Ordering::Acquire);
+    mixer.set_publish_mix_minus(publish);
     let scopes = unsafe { &mut *shared.scopes.writers() };
     // SAFETY: one `&mut EqReader`, one `&mut CompReader`, one `&mut LimitReader`, and one `&mut ChainReader` for this callback. The cells are not borrowed again until `process` returns. They do not alias `strips` or the meters.
     let eq = unsafe { &mut *shared.eq.reader_ptr() };
@@ -1834,6 +2013,9 @@ pub(crate) fn mix_resolved_strips(
     if gain != 1.0 {
         for sample in out_l.iter_mut().chain(out_r.iter_mut()) {
             *sample *= gain;
+        }
+        if shared.publish_mix_minus.load(Ordering::Acquire) {
+            mixer.scale_mix_minus(gain);
         }
     }
 

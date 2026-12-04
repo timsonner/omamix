@@ -533,6 +533,18 @@ fn channel_settings(sample_rate: u32, channel: &LimitChannel) -> LimitSettings {
 pub struct LimitRuntime {
     tables: InterpTables,
     master: MasterLimitRt,
+    applied: Option<LimitBlock>,
+    latest: LimitBlock,
+    forced: u32,
+    renders: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LimitCue {
+    applied: Option<LimitBlock>,
+    latest: LimitBlock,
+    forced: u32,
+    out_delay: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -593,6 +605,10 @@ impl LimitRuntime {
         Self {
             tables,
             master: MasterLimitRt::new(),
+            applied: None,
+            latest: bypass_block(48_000),
+            forced: 0,
+            renders: 0,
         }
     }
 
@@ -621,9 +637,73 @@ impl LimitRuntime {
             block.lookahead = fallback;
         }
         self.master.begin(polled, frames, sample_rate);
+        self.forced = 0;
         if cap == 0 && self.master.runs_clipper() && fallback > 0 {
             self.master.force_delay(fallback);
+            self.forced = fallback;
         }
+        self.applied = polled;
+        if let Some(block) = polled {
+            self.latest = block;
+        }
+    }
+
+    pub(crate) fn cue(&self) -> LimitCue {
+        LimitCue {
+            applied: self.applied,
+            latest: self.latest,
+            forced: self.forced,
+            out_delay: self.master.out_delay,
+        }
+    }
+
+    pub(crate) fn follow(&mut self, cue: LimitCue, first: bool, frames: usize, sample_rate: u32) {
+        let block = if first { Some(cue.latest) } else { cue.applied };
+        self.master.begin(block, frames, sample_rate);
+        if first {
+            if self.master.out_delay != cue.out_delay {
+                self.master.force_delay(cue.out_delay);
+            }
+        } else if cue.forced > 0 {
+            self.master.force_delay(cue.forced);
+        }
+    }
+
+    pub(crate) fn render_bus(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left
+            .len()
+            .min(right.len())
+            .min(self.master.block_frames as usize);
+        if frames == 0 {
+            return;
+        }
+        self.renders = self.renders.saturating_add(1);
+        flush_denormals(|| {
+            self.master
+                .render(&self.tables, &mut left[..frames], &mut right[..frames])
+        });
+    }
+
+    pub(crate) fn renders(&self) -> u64 {
+        self.renders
+    }
+
+    pub(crate) fn silence_bus(&mut self) {
+        self.master.left.fill(0.0);
+        self.master.right.fill(0.0);
+        self.master.filled = 0;
+        self.master.write_pos = 0;
+        self.master.startup_left = 0;
+        self.master.xfade_on = false;
+        self.master.gain = 1.0;
+        self.master.goal = 1.0;
+        self.master.step = 0.0;
+        self.master.last_applied = 1.0;
+        self.master.clock = 0;
+        self.master.mins.head = 0;
+        self.master.mins.len = 0;
+        self.master.mins.pushed = 0;
+        self.master.mins.built = 0;
     }
 
     pub(crate) fn apply_master(
