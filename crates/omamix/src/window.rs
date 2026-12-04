@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use omamix_core::desktop_route::RouteState;
 use omamix_core::graph::Scene;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
 use omamix_core::scope::SCOPE_FRAMES;
@@ -19,6 +20,7 @@ pub struct WindowHost {
     strip_gr: Vec<(u64, f32)>,
     strip_slots: Vec<(u64, u16)>,
     strip_muted: Vec<(u64, bool)>,
+    strip_routes: Vec<(u64, RouteState)>,
     master: StripMeters,
     master_gr: f32,
     master_limit_gr: f32,
@@ -53,6 +55,25 @@ enum Audio {
     },
 }
 
+fn screenshot_routes() -> Vec<(u64, RouteState)> {
+    if std::env::var("OMAMIX_SCREENSHOT")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let state = match std::env::var("OMAMIX_ROUTE_SHOT").ok().as_deref() {
+        Some("routed") | Some("listen") => RouteState::Routed,
+        Some("pinned") => RouteState::CouldNotMove,
+        Some("moving") => RouteState::Moving,
+        Some("loop") => RouteState::ReleasedLoopGuard,
+        Some("removed") => RouteState::ReleasedStripRemoved,
+        _ => return Vec::new(),
+    };
+    vec![(1, state)]
+}
+
 struct ScopePull {
     take_master: bool,
     take_strips: bool,
@@ -79,6 +100,7 @@ struct LevelSnap {
     sinks: Vec<omamix_core::route::ListedSink>,
     default_source: Option<String>,
     catalog_ready: bool,
+    strip_routes: Vec<(u64, RouteState)>,
 }
 
 impl WindowHost {
@@ -113,6 +135,7 @@ impl WindowHost {
             strip_gr: Vec::new(),
             strip_slots: Vec::new(),
             strip_muted: Vec::new(),
+            strip_routes: Vec::new(),
             master: StripMeters::silent(),
             master_gr: 0.0,
             master_limit_gr: 0.0,
@@ -307,6 +330,7 @@ impl WindowHost {
         self.strip_gr = levels.strip_gr;
         self.strip_slots = levels.strip_slots;
         self.strip_muted = levels.strip_muted;
+        self.strip_routes = levels.strip_routes;
         for (id, display) in &mut self.strips {
             let (peak, rms) = levels
                 .strips
@@ -851,6 +875,7 @@ impl Audio {
                     sinks: snap.sinks,
                     default_source: snap.default_source,
                     catalog_ready: snap.catalog_ready,
+                    strip_routes: snap.strip_routes,
                 }
             }
             Audio::Remote(session) => {
@@ -883,6 +908,7 @@ impl Audio {
                     sinks: snap.sinks,
                     default_source: snap.default_source,
                     catalog_ready: snap.catalog_ready,
+                    strip_routes: snap.strip_routes,
                 }
             }
             Audio::Idle { .. } => {
@@ -905,6 +931,7 @@ impl Audio {
                     sinks: Vec::new(),
                     default_source: None,
                     catalog_ready: false,
+                    strip_routes: screenshot_routes(),
                 }
             }
         }
@@ -1253,6 +1280,12 @@ impl eframe::App for WindowHost {
                                     ui::StripFace {
                                         source_muted: self.source_muted(id),
                                         scope: if show_scope { Some(wave) } else { None },
+                                        route: self
+                                            .strip_routes
+                                            .iter()
+                                            .find(|(route_id, _)| *route_id == id)
+                                            .map(|(_, state)| *state),
+                                        monitor_mix: self.picker.scene().master.monitor_mix,
                                     },
                                 )
                             };
@@ -1272,6 +1305,9 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_headphones(id, edit.headphones, now) {
+                                changed = true;
+                            }
+                            if self.picker.set_route(id, edit.route_to_omamix, now) {
                                 changed = true;
                             }
                             if self.picker.set_duck_exclude(id, edit.duck_exclude, now) {

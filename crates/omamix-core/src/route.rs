@@ -149,6 +149,7 @@ pub fn listed_sinks(nodes: &[CatalogNode], own: Option<&OwnClient>) -> Vec<Liste
         if node.node_name == MIX_MIC_NODE_NAME
             || node.node_name == "omamix.mix-engine"
             || node.node_name == "omamix.monitor"
+            || node.node_name == crate::desktop_route::DESKTOP_NODE_NAME
             || node.node_name.starts_with("omamix.headphone.")
         {
             continue;
@@ -1201,8 +1202,12 @@ app\tstream-1\tTone\ttone app\tpw-cat\tapp:tone app:pw-cat
         owned.omamix_owned = true;
         let monitor = catalog("omamix.monitor", "Audio/Sink");
         let phones = catalog("omamix.headphone.1", "Audio/Sink");
+        let desktop = catalog(
+            crate::desktop_route::DESKTOP_NODE_NAME,
+            "Audio/Sink/Virtual",
+        );
         let listed = listed_sinks(
-            &[speakers, duplex, source, owned, monitor, phones],
+            &[speakers, duplex, source, owned, monitor, phones, desktop],
             Some(&own),
         );
         assert_eq!(

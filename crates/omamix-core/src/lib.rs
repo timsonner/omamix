@@ -5,6 +5,7 @@
 
 pub mod comp;
 pub mod db;
+pub mod desktop_route;
 pub mod dsp;
 pub mod duck;
 pub mod effect;

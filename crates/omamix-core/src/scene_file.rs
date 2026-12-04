@@ -445,6 +445,8 @@ struct StripDocument {
     #[serde(default)]
     monitor_headphones: bool,
     #[serde(default)]
+    route_to_omamix: bool,
+    #[serde(default)]
     eq_enabled: bool,
     #[serde(default)]
     eq: EqDocument,
@@ -821,6 +823,7 @@ impl StripDocument {
             pan: finite_pan(strip.pan),
             enabled: strip.enabled,
             monitor_headphones: strip.monitor_headphones,
+            route_to_omamix: strip.route_to_omamix,
             eq_enabled: strip.eq_enabled,
             eq: EqDocument::from_settings(strip.eq),
             compressor: CompDocument::from_settings(strip.comp),
@@ -845,6 +848,7 @@ impl StripDocument {
         strip.pan = finite_pan(self.pan);
         strip.enabled = self.enabled;
         strip.monitor_headphones = self.monitor_headphones;
+        strip.route_to_omamix = self.route_to_omamix;
         strip.eq_enabled = self.eq_enabled;
         strip.eq = self.eq.into_settings();
         strip.comp = self.compressor.into_settings();
@@ -971,6 +975,23 @@ mod tests {
         let again = scene_from_toml(&scene_to_toml(&loaded).unwrap()).unwrap();
         assert_eq!(again, scene);
         noise_reduction_keys_round_trip_and_stay_off_when_omitted();
+    }
+
+    #[test]
+    fn route_to_omamix_round_trips_and_absent_key_loads_false() {
+        let mut scene = sample_scene();
+        scene.strips[2].route_to_omamix = true;
+        let text = scene_to_toml(&scene).unwrap();
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.strips[2].route_to_omamix);
+        assert!(!loaded.strips[0].route_to_omamix);
+        let bare = text
+            .lines()
+            .filter(|line| !line.contains("route_to_omamix"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = scene_from_toml(&bare).unwrap();
+        assert!(old.strips.iter().all(|strip| !strip.route_to_omamix));
     }
 
     fn noise_reduction_keys_round_trip_and_stay_off_when_omitted() {

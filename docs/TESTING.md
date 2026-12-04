@@ -115,3 +115,14 @@ Run these on the laptop after the engine and the UI exist. Record the SHA.
 No PipeWire nodes are created by the unit tests. Do not point `pw-record`, `pw-link`, or the omamix binary at the default source from CI. The 5 s capture used to write [AUDIO-BASELINE.md](AUDIO-BASELINE.md) was a one-off read of an existing node, targeted by name, and the wav was deleted. `pw-record` briefly linked to that capture node; the link was gone when the process exited. That capture was measured on one machine. It is an example baseline, not a default gain.
 
 This sentence is the deliberate RMM-002 docs-only prove for the pr-house-rules gate.
+
+## Route to omamix manual checks
+
+Run these on a machine with a PipeWire session. Do not put a sound card name in the scene. Record the SHA. Claims that depend on the session manager are marked UNVERIFIED.
+
+- [ ] **M1 Route.** Start omamix. Add an application strip for a browser. Turn on Route to omamix. Turn on Listen (Monitor mix). Play audio in the browser. The link list shows the browser stream linked to `omamix.desktop`, and the strip tap still reads the browser stream's own output ports. The browser is not also linked to the sink it used before. The strip fader, EQ, and compressor affect what Listen plays. Mix Mic gets the same strip. UNVERIFIED: this depends on the session manager honoring `target.object` on the stream node.
+- [ ] **M2 Clean quit.** Quit the window that owns the engine. The browser returns to the target it had before the route, and `omamix.desktop` is gone. Closing an attached window leaves the route in place. UNVERIFIED: the restore write is unit tested; the session manager applying it on a live graph was not run here.
+- [ ] **M3 Kill.** With a route in place, `kill -9` the omamix process. Within about 2 seconds the browser is back on the sink it used before the route. UNVERIFIED: this depends on the session manager noticing the metadata subject is gone.
+- [ ] **M4 Loop guard.** Route an application whose tap the loop guard refuses. The strip shows `released: loop guard` and the application is audible on its previous sink again. UNVERIFIED: the release path is unit tested; the session manager's relink was not run here.
+- [ ] **M5 Defaults.** Before and after M1 through M4, the session default sink, the session default source, and the configured default keys are unchanged.
+

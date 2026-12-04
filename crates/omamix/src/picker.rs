@@ -206,6 +206,17 @@ impl Picker {
         changed
     }
 
+    pub fn set_route(&mut self, id: u64, on: bool, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            if !matches!(strip.source, SourceKind::Application(_)) || strip.route_to_omamix == on {
+                false
+            } else {
+                strip.route_to_omamix = on;
+                true
+            }
+        })
+    }
+
     pub fn set_show_lufs(&mut self, on: bool, now: Instant) -> bool {
         if self.scene.master.show_lufs == on {
             return false;
@@ -1442,5 +1453,30 @@ mod tests {
         assert!((picker.latency_ms(48_000, 256) - before).abs() < 1.0e-6);
         picker.mark_saved();
         assert!(!picker.is_dirty());
+    }
+
+    #[test]
+    fn set_route_only_changes_an_application_strip() {
+        use omamix_core::route::RouteKey;
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "browser",
+            SourceKind::Application(RouteKey::new("browser", "browser")),
+        ));
+        scene
+            .strips
+            .push(Strip::new(2, "default", SourceKind::DefaultSource));
+        let sink = scene.master.monitor_sink.clone();
+        let mut picker = Picker::from_scene(scene);
+        let now = Instant::now();
+        assert!(picker.set_route(1, true, now));
+        assert!(picker.scene().strips[0].route_to_omamix);
+        assert!(!picker.set_route(1, true, now));
+        assert!(picker.set_route(1, false, now));
+        assert!(!picker.scene().strips[0].route_to_omamix);
+        assert!(!picker.set_route(2, true, now));
+        assert!(!picker.scene().strips[1].route_to_omamix);
+        assert_eq!(picker.scene().master.monitor_sink, sink);
     }
 }

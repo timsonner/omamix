@@ -105,6 +105,24 @@ pub fn mix_mic_properties() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+pub fn desktop_sink_properties() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("node.name", omamix_core::desktop_route::DESKTOP_NODE_NAME),
+        ("node.description", "omamix Desktop"),
+        ("media.class", "Audio/Sink/Virtual"),
+        ("node.virtual", "true"),
+        ("priority.session", "1"),
+        ("priority.driver", "1"),
+        ("object.linger", "false"),
+        ("node.autoconnect", "false"),
+        ("node.dont-reconnect", "true"),
+        (OMAMIX_OWNED_KEY, "true"),
+        ("monitor.passthrough", "true"),
+        ("adapter.auto-port-config", ADAPTER_AUTO_PORT_CONFIG),
+        ("node.param.PortConfig", MIX_MIC_PORT_CONFIG),
+    ]
+}
+
 /// Properties for one playback tap.
 ///
 /// Used both for a dedicated app strip and for each stream the "other desktop
@@ -288,7 +306,45 @@ mod tests {
                 .collect(),
             OwnedRole::HeadphoneSend(_) => headphone_send_properties("omamix.headphone.1"),
             OwnedRole::MonitorFinalMix => monitor_mix_properties("omamix.monitor"),
+            OwnedRole::DesktopSink => desktop_sink_properties()
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
         }
+    }
+
+    #[test]
+    fn desktop_sink_properties_match_the_route_contract() {
+        let props = desktop_sink_properties();
+        let get = |key: &str| props.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        assert_eq!(
+            get("node.name"),
+            Some(omamix_core::desktop_route::DESKTOP_NODE_NAME)
+        );
+        assert_eq!(get("node.description"), Some("omamix Desktop"));
+        assert_eq!(get("media.class"), Some("Audio/Sink/Virtual"));
+        assert_eq!(get("node.virtual"), Some("true"));
+        assert_eq!(get("priority.session"), Some("1"));
+        assert_eq!(get("priority.driver"), Some("1"));
+        assert_eq!(get("object.linger"), Some("false"));
+        assert_eq!(get("node.autoconnect"), Some("false"));
+        assert_eq!(get("node.dont-reconnect"), Some("true"));
+        assert_eq!(get("omamix.owned"), Some("true"));
+        assert_eq!(get("monitor.passthrough"), Some("true"));
+        assert_eq!(
+            get("adapter.auto-port-config"),
+            Some(ADAPTER_AUTO_PORT_CONFIG)
+        );
+        assert_eq!(get("node.param.PortConfig"), Some(MIX_MIC_PORT_CONFIG));
+        assert!(ADAPTER_AUTO_PORT_CONFIG.contains("\"monitor\":true"));
+        assert!(MIX_MIC_PORT_CONFIG.contains("\"direction\":\"Input\""));
+        assert!(MIX_MIC_PORT_CONFIG.contains("\"FL\""));
+        assert!(MIX_MIC_PORT_CONFIG.contains("\"FR\""));
+        assert!(props.iter().all(|(key, _)| *key != "target.object"));
+        assert!(props.iter().all(|(key, _)| !key.starts_with("default")));
+        assert!(props.iter().all(|(key, _)| *key != "media.role"));
+        assert!(props.iter().all(|(key, _)| *key != "audio.channels"));
+        assert!(props.iter().all(|(key, _)| *key != "node.param.Props"));
     }
 
     #[test]

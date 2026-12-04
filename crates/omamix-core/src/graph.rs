@@ -37,6 +37,7 @@ pub struct Strip {
     pub enabled: bool,
     /// Hear this strip in the headphones without requiring it on the virtual mic.
     pub monitor_headphones: bool,
+    pub route_to_omamix: bool,
     /// Off publishes a flat EQ and leaves `eq` stored for the next time it is on.
     pub eq_enabled: bool,
     pub eq: EqSettings,
@@ -59,6 +60,7 @@ impl Strip {
             input_gain_db: 0.0,
             enabled: true,
             monitor_headphones: false,
+            route_to_omamix: false,
             eq_enabled: false,
             eq: EqSettings::flat(48_000),
             comp: CompSettings::bypass(48_000),
@@ -289,6 +291,11 @@ impl Scene {
                 });
             }
         }
+        if self.strips.iter().any(|strip| strip.route_to_omamix) {
+            outputs.push(OwnedOutput {
+                role: OwnedRole::DesktopSink,
+            });
+        }
         outputs
     }
 }
@@ -307,6 +314,7 @@ pub enum OwnedRole {
     MixMic,
     HeadphoneSend(StripId),
     MonitorFinalMix,
+    DesktopSink,
 }
 
 /// Property key stamped on nodes this process creates, after they are bound.
@@ -332,6 +340,12 @@ pub fn owned_output_properties(output: &OwnedOutput) -> Vec<(&'static str, &'sta
         OwnedRole::MonitorFinalMix => {
             props.push(("node.description", "omamix monitor"));
             props.push(("media.class", "Stream/Output/Audio"));
+        }
+        OwnedRole::DesktopSink => {
+            props.push(("node.name", crate::desktop_route::DESKTOP_NODE_NAME));
+            props.push(("node.description", "omamix Desktop"));
+            props.push(("media.class", "Audio/Sink/Virtual"));
+            props.push(("node.virtual", "true"));
         }
     }
     props
@@ -456,6 +470,7 @@ pub fn cue_node_is_ours(name: &str) -> bool {
     name == route::MIX_MIC_NODE_NAME
         || name == "omamix.mix-engine"
         || name == MONITOR_NODE_NAME
+        || name == crate::desktop_route::DESKTOP_NODE_NAME
         || name.starts_with("omamix.headphone.")
 }
 
@@ -753,6 +768,11 @@ mod tests {
             lock.target("omamix.headphone.4", Some("speakers")),
             MonitorLink::None
         );
+        assert!(cue_node_is_ours(crate::desktop_route::DESKTOP_NODE_NAME));
+        assert_eq!(
+            lock.target(crate::desktop_route::DESKTOP_NODE_NAME, Some("speakers")),
+            MonitorLink::None
+        );
         assert_eq!(headphone_node_name(4), "omamix.headphone.4");
 
         let mut master = MasterBus::default();
@@ -761,5 +781,33 @@ mod tests {
         master.monitor_sink = "desk".into();
         assign_monitor_sink_on_enable(&mut master);
         assert_eq!(master.monitor_sink, "desk");
+    }
+
+    #[test]
+    fn route_flag_lists_the_desktop_sink() {
+        let mut scene = Scene::empty("t");
+        assert!(
+            !scene
+                .owned_outputs()
+                .iter()
+                .any(|output| output.role == OwnedRole::DesktopSink)
+        );
+        let mut strip = app_strip(1, "browser", false, false);
+        strip.route_to_omamix = true;
+        scene.strips.push(strip);
+        let output = scene
+            .owned_outputs()
+            .into_iter()
+            .find(|output| output.role == OwnedRole::DesktopSink)
+            .expect("desktop");
+        let props = owned_output_properties(&output);
+        assert!(props.iter().any(|(key, value)| {
+            *key == "node.name" && *value == crate::desktop_route::DESKTOP_NODE_NAME
+        }));
+        assert!(
+            props
+                .iter()
+                .any(|(key, value)| { *key == "media.class" && *value == "Audio/Sink/Virtual" })
+        );
     }
 }

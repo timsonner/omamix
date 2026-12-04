@@ -43,6 +43,26 @@ fn metadata_key_allowed(key: &str, allowed: &[&str]) -> bool {
     allowed.iter().any(|item| key.eq_ignore_ascii_case(item))
 }
 
+pub fn allow_stream_target_write(
+    subject: u32,
+    key: &str,
+    value: Option<&str>,
+    prior: Option<&str>,
+) -> Result<(), RefusedDefaultKey> {
+    let legal = subject != 0
+        && key == crate::desktop_route::TARGET_OBJECT_KEY
+        && (value.is_none()
+            || value == Some(crate::desktop_route::DESKTOP_NODE_NAME)
+            || prior.is_some_and(|prior| value == Some(prior)));
+    if legal {
+        Ok(())
+    } else {
+        Err(RefusedDefaultKey {
+            key: key.to_string(),
+        })
+    }
+}
+
 pub const AUDIO_SOURCE_KEY: &str = "default.audio.source";
 
 pub const CONFIGURED_AUDIO_SOURCE_KEY: &str = "default.configured.audio.source";
@@ -146,6 +166,35 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+
+    #[test]
+    fn stream_target_gate_refuses_default_keys_and_subject_zero() {
+        let sink = word(&[
+            100, 101, 102, 97, 117, 108, 116, 46, 97, 117, 100, 105, 111, 46, 115, 105, 110, 107,
+        ]);
+        let configured = word(&[
+            100, 101, 102, 97, 117, 108, 116, 46, 99, 111, 110, 102, 105, 103, 117, 114, 101, 100,
+            46, 97, 117, 100, 105, 111, 46, 115, 105, 110, 107,
+        ]);
+        let source = word(&[
+            100, 101, 102, 97, 117, 108, 116, 46, 97, 117, 100, 105, 111, 46, 115, 111, 117, 114,
+            99, 101,
+        ]);
+        let key = crate::desktop_route::TARGET_OBJECT_KEY;
+        let desktop = crate::desktop_route::DESKTOP_NODE_NAME;
+        assert!(allow_stream_target_write(0, key, Some(desktop), None).is_err());
+        assert!(allow_stream_target_write(0, key, None, None).is_err());
+        assert!(allow_stream_target_write(4, &sink, Some(desktop), None).is_err());
+        assert!(allow_stream_target_write(4, &configured, None, None).is_err());
+        assert!(allow_stream_target_write(4, &source, None, None).is_err());
+        assert!(allow_stream_target_write(4, "target.node", Some(desktop), None).is_err());
+        assert!(allow_stream_target_write(4, key, Some("speakers"), Some("-1")).is_err());
+        assert!(allow_stream_target_write(4, key, Some(""), Some("-1")).is_err());
+        assert!(allow_stream_target_write(4, "Target.object", Some(desktop), None).is_err());
+        assert!(allow_stream_target_write(4, key, None, None).is_ok());
+        assert!(allow_stream_target_write(4, key, Some(desktop), None).is_ok());
+        assert!(allow_stream_target_write(4, key, Some("-1"), Some("-1")).is_ok());
+    }
 
     #[test]
     fn metadata_write_refuses_every_key_including_defaults() {
