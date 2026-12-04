@@ -1099,10 +1099,6 @@ impl MixFilter {
         }
     }
 
-    /// Samples of delay in the mix at the callback rate and quantum.
-    ///
-    /// This is the sum of the published chain. The default chain is the
-    /// limiter delay. A chain-bypassed limiter counts as 0.
     pub fn reported_latency_samples(&self) -> u32 {
         let chain = self.chain.reported_with_limiter(&self.limit);
         let rate = self.limit.sample_rate();
