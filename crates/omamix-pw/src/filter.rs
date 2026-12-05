@@ -1950,13 +1950,6 @@ fn note_callback(
     }
 }
 
-/// Strip mix, master chain, optional tone, then the master fader, then the master meter.
-///
-/// `render` calls this after the port pointers are resolved. The default
-/// chain is the compressor and then the limiter. The limiter is on at 5 ms,
-/// so a short block comes out as the delay line, not the current input. Tone
-/// and the master fader run after that chain. The mixer cell is the data
-/// loop's, or a single-threaded test's.
 pub(crate) fn mix_resolved_strips(
     shared: &ProcessShared,
     inputs: &[Option<StripBlockInput<'_>>],

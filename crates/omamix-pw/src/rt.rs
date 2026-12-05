@@ -257,16 +257,27 @@ pub fn listen_frame_request(requested: u64, maxsize: usize) -> usize {
     }
 }
 
-pub fn listen_prefill_frames(request: usize, stream_rate: u32) -> usize {
+pub fn listen_prefill_frames(request: usize, producer_rate: u32, stream_rate: u32) -> usize {
     let quantum = request.max(1);
-    let from_quantum = quantum + quantum / 2;
-    let rate = if (8_000..384_000).contains(&stream_rate) {
+    let out_rate = if listen_audio_rate(stream_rate) {
         stream_rate
     } else {
         48_000
     };
-    let from_ms = (u64::from(rate) * 15 / 1_000) as usize;
-    from_quantum.max(from_ms).max(1)
+    let in_rate = if listen_audio_rate(producer_rate) {
+        producer_rate
+    } else {
+        out_rate
+    };
+    let ratio = (f64::from(in_rate) / f64::from(out_rate)).clamp(0.25, 4.0);
+    let from_quantum = quantum + quantum / 2;
+    let from_ms = (u64::from(out_rate) * 15 / 1_000) as usize;
+    let output_target = from_quantum.max(from_ms).max(1);
+    let scaled = (output_target as f64 * ratio).ceil();
+    let need = quantum as f64 * ratio + 2.0;
+    let guarded = need * (1.0 + LISTEN_DRIFT_LIMIT) + 1.0;
+    let target = scaled.max(guarded).ceil() as usize;
+    target.clamp(1, LISTEN_RING_CAP)
 }
 
 fn listen_audio_rate(rate: u32) -> bool {
@@ -292,6 +303,7 @@ pub struct ListenRing {
     cursor: AtomicU64,
     primed: AtomicBool,
     producer_rate: AtomicU32,
+    push_frames: AtomicU32,
     stream_rate: AtomicU32,
     underruns: AtomicU64,
     overruns: AtomicU64,
@@ -311,6 +323,7 @@ impl ListenRing {
             cursor: AtomicU64::new(0.0f64.to_bits()),
             primed: AtomicBool::new(false),
             producer_rate: AtomicU32::new(0),
+            push_frames: AtomicU32::new(0),
             stream_rate: AtomicU32::new(48_000),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
@@ -356,6 +369,7 @@ impl ListenRing {
         if n == 0 {
             return;
         }
+        self.push_frames.store(n as u32, Ordering::Relaxed);
         let w = self.write.load(Ordering::Relaxed);
         let r = self.read.load(Ordering::Acquire);
         let used = w.wrapping_sub(r);
@@ -439,7 +453,11 @@ impl ListenRing {
             };
         }
         self.rate_fault.store(false, Ordering::Relaxed);
-        let target = listen_prefill_frames(frames, rate_out);
+        let mut target = listen_prefill_frames(frames, rate_in, rate_out);
+        let produced = self.push_frames.load(Ordering::Relaxed) as usize;
+        if produced > target {
+            target = produced.min(LISTEN_RING_CAP);
+        }
         let w = self.write.load(Ordering::Acquire);
         let r = self.read.load(Ordering::Relaxed);
         let mut used = w.wrapping_sub(r);
@@ -479,11 +497,11 @@ impl ListenRing {
         let need = frames as f64 * ratio + 2.0;
         if (w as f64 - cursor) < need {
             self.primed.store(false, Ordering::Relaxed);
-            self.cursor.store((w as f64).to_bits(), Ordering::Relaxed);
-            self.read.store(w, Ordering::Release);
+            let left = (w as f64 - cursor).max(0.0);
             self.underruns.fetch_add(1, Ordering::Relaxed);
             self.below_target.store(true, Ordering::Relaxed);
-            self.fill.store(0, Ordering::Relaxed);
+            self.fill
+                .store(left.min(u32::MAX as f64) as u32, Ordering::Relaxed);
             self.write_silence(frames, &mut write);
             return ListenPop {
                 frames,
@@ -740,7 +758,7 @@ mod tests {
         assert!(popped.below_target);
         assert!(out.iter().all(|sample| *sample == 0.0));
         assert_eq!(ring.fill(), 300);
-        assert!(ring.fill() < listen_prefill_frames(1024, 48_000) as u32);
+        assert!(ring.fill() < listen_prefill_frames(1024, 48_000, 48_000) as u32);
         assert_eq!(ring.underruns(), 0);
 
         let ring = ListenRing::new();
@@ -766,7 +784,7 @@ mod tests {
         let cons = 48_000.0 * (1.0 + 300e-6);
         ring.set_stream_rate(48_000);
         let quantum = 512usize;
-        let target = listen_prefill_frames(quantum, 48_000);
+        let target = listen_prefill_frames(quantum, 48_000, 48_000);
         let mut produced = 0usize;
         while produced < target + quantum {
             produced = push_ramp(&ring, produced, quantum, 48_000);
@@ -815,7 +833,7 @@ mod tests {
         let mut input_at = 0usize;
         let mut output = Vec::new();
         let out_total = 48_000usize;
-        let target = listen_prefill_frames(block, 48_000);
+        let target = listen_prefill_frames(block, prod, 48_000);
         while input_at < target + block {
             let mut left = vec![0.0f32; block];
             let mut right = vec![0.0f32; block];
@@ -908,7 +926,7 @@ mod tests {
 
     fn deliver(trim_db: f32) -> Delivered {
         let frames = 256usize;
-        let count = listen_prefill_frames(frames, 48_000);
+        let count = listen_prefill_frames(frames, 48_000, 48_000);
         let source: Vec<f32> = (0..count)
             .map(|index| (index as f32 * 0.01).sin() * 0.2)
             .collect();
@@ -922,5 +940,76 @@ mod tests {
         assert!(!popped.silence);
         let monitor: Vec<f32> = (0..frames).map(|index| out[index * 2]).collect();
         Delivered { mix_mic, monitor }
+    }
+
+    fn push_tone(ring: &ListenRing, start: usize, frames: usize, rate: u32) -> usize {
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        for index in 0..frames {
+            let n = (start + index) as f32;
+            let sample = (n * 1_000.0 / rate as f32 * std::f32::consts::TAU).sin() * 0.5;
+            left[index] = sample;
+            right[index] = sample;
+        }
+        ring.push(&left, &right, rate);
+        start + frames
+    }
+
+    #[test]
+    fn faster_producer_at_1024_stays_audible() {
+        let ring = ListenRing::new();
+        ring.set_stream_rate(48_000);
+        let mut cursor = 0usize;
+        let mut audible = 0usize;
+        for _ in 0..30 {
+            cursor = push_tone(&ring, cursor, 1024, 96_000);
+            let mut out = vec![0.0f32; 512 * 2];
+            let popped = ring.pop_interleaved(&mut out, 512, 1.0);
+            assert_eq!(popped.frames, 512);
+            if !popped.silence && out.iter().any(|sample| sample.abs() > 0.05) {
+                audible += 1;
+            }
+        }
+        assert_eq!(ring.underruns(), 0, "underruns {}", ring.underruns());
+        assert!(audible > 0, "audible {audible} fill {}", ring.fill());
+        assert!(ring.fill() > 0, "fill {}", ring.fill());
+    }
+
+    fn lockstep_stays_audible(prod: u32, cons: u32, quantum: usize) {
+        let ring = ListenRing::new();
+        ring.set_stream_rate(cons);
+        let ratio = f64::from(prod) / f64::from(cons);
+        let step = ((quantum as f64) * ratio).ceil().max(1.0) as usize;
+        let mut cursor = 0usize;
+        let mut audible = 0usize;
+        for _ in 0..40 {
+            cursor = push_tone(&ring, cursor, step, prod);
+            let mut out = vec![0.0f32; quantum * 2];
+            let popped = ring.pop_interleaved(&mut out, quantum, 1.0);
+            assert_eq!(popped.frames, quantum);
+            if !popped.silence && out.iter().any(|sample| sample.abs() > 0.05) {
+                audible += 1;
+            }
+        }
+        assert_eq!(
+            ring.underruns(),
+            0,
+            "underruns {} at {prod}->{cons} q {quantum}",
+            ring.underruns()
+        );
+        assert!(
+            audible > 0,
+            "audible {audible} at {prod}->{cons} q {quantum}"
+        );
+    }
+
+    #[test]
+    fn lockstep_rates_stay_audible() {
+        lockstep_stays_audible(44_100, 48_000, 512);
+        lockstep_stays_audible(48_000, 44_100, 512);
+        lockstep_stays_audible(48_000, 96_000, 512);
+        lockstep_stays_audible(48_000, 48_000, 512);
+        lockstep_stays_audible(96_000, 48_000, 512);
+        lockstep_stays_audible(96_000, 48_000, 1024);
     }
 }
