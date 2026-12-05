@@ -25,6 +25,10 @@ pub struct WindowHost {
     master_gr: f32,
     master_limit_gr: f32,
     xruns: u64,
+    listen_underruns: u64,
+    listen_overruns: u64,
+    listen_fill: u32,
+    listen_rate_fault: bool,
     sample_rate: u32,
     quantum: u32,
     last_frame: Option<Instant>,
@@ -397,6 +401,10 @@ struct LevelSnap {
     master_gr: f32,
     master_limit_gr: f32,
     xruns: u64,
+    listen_underruns: u64,
+    listen_overruns: u64,
+    listen_fill: u32,
+    listen_rate_fault: bool,
     sample_rate: u32,
     quantum: u32,
     catalog: Vec<omamix_core::route::ListedNode>,
@@ -448,6 +456,10 @@ impl WindowHost {
             master_gr: 0.0,
             master_limit_gr: 0.0,
             xruns: 0,
+            listen_underruns: 0,
+            listen_overruns: 0,
+            listen_fill: 0,
+            listen_rate_fault: false,
             sample_rate: 0,
             quantum: 0,
             last_frame: None,
@@ -640,6 +652,10 @@ impl WindowHost {
         self.master_gr = levels.master_gr;
         self.master_limit_gr = levels.master_limit_gr;
         self.xruns = levels.xruns;
+        self.listen_underruns = levels.listen_underruns;
+        self.listen_overruns = levels.listen_overruns;
+        self.listen_fill = levels.listen_fill;
+        self.listen_rate_fault = levels.listen_rate_fault;
         self.sample_rate = levels.sample_rate;
         self.quantum = levels.quantum;
         self.strip_gr = levels.strip_gr;
@@ -1306,6 +1322,10 @@ impl Audio {
                     master_gr: snap.master_gr,
                     master_limit_gr: snap.master_limit_gr,
                     xruns: snap.xruns,
+                    listen_underruns: snap.listen_underruns,
+                    listen_overruns: snap.listen_overruns,
+                    listen_fill: snap.listen_fill,
+                    listen_rate_fault: snap.listen_rate_fault,
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -1343,6 +1363,10 @@ impl Audio {
                     master_gr: snap.master_gr,
                     master_limit_gr: snap.master_limit_gr,
                     xruns: snap.xruns,
+                    listen_underruns: snap.listen_underruns,
+                    listen_overruns: snap.listen_overruns,
+                    listen_fill: snap.listen_fill,
+                    listen_rate_fault: snap.listen_rate_fault,
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -1370,6 +1394,10 @@ impl Audio {
                     master_gr: 0.0,
                     master_limit_gr: 0.0,
                     xruns: 0,
+                    listen_underruns: 0,
+                    listen_overruns: 0,
+                    listen_fill: 0,
+                    listen_rate_fault: false,
                     sample_rate: 0,
                     quantum: 0,
                     catalog: Vec::new(),
@@ -1526,6 +1554,11 @@ impl eframe::App for WindowHost {
             comp_reduction_db: self.master_gr,
             limit_reduction_db: self.master_limit_gr,
             xruns: self.xruns,
+            listen_underruns: self.listen_underruns,
+            listen_overruns: self.listen_overruns,
+            listen_fill: self.listen_fill,
+            listen_rate_fault: self.listen_rate_fault,
+            listen_trim_db: self.picker.scene().master.listen_trim_db(),
             limit_ceiling_db: self.picker.scene().master.limit.ceiling_db(),
             limit_lookahead_ms: self.picker.scene().master.limit.lookahead_ms(),
             latency_ms,
@@ -1574,6 +1607,12 @@ impl eframe::App for WindowHost {
         if self
             .picker
             .set_master_fader(master_edit.inner.fader_db, now)
+        {
+            changed = true;
+        }
+        if self
+            .picker
+            .set_listen_trim(master_edit.inner.listen_trim_db, now)
         {
             changed = true;
         }
@@ -1673,6 +1712,13 @@ impl eframe::App for WindowHost {
                         ui.label(self.audio.detail());
                         ui.label(&copy.count);
                     });
+                    ui.label(format!(
+                        "listen underruns {}   overruns {}   fill {}",
+                        self.listen_underruns, self.listen_overruns, self.listen_fill
+                    ));
+                    if self.listen_rate_fault {
+                        ui.label("Listen rate does not match and cannot be resampled");
+                    }
                     if let Some(text) = copy.nobody {
                         ui.label(text);
                     }

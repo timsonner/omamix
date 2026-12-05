@@ -69,7 +69,7 @@ use crate::contract;
 use crate::control::{ControlState, Levels};
 use crate::display::ScopeFeed;
 use crate::filter::{MixFilter, ProcessShared};
-use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP, TapSlots};
+use crate::rt::{CommandQueue, EngineCommand, MIX_SLOT_CAP, TapSlots, listen_frame_request};
 
 const INSTANCE_KEY: &str = "omamix.instance";
 
@@ -150,6 +150,10 @@ pub struct WindowSnapshot {
     pub master_gr: f32,
     pub master_limit_gr: f32,
     pub xruns: u64,
+    pub listen_underruns: u64,
+    pub listen_overruns: u64,
+    pub listen_fill: u32,
+    pub listen_rate_fault: bool,
     /// Callback rate. 0 until the first process.
     pub sample_rate: u32,
     /// Callback quantum. 0 until the first process.
@@ -176,6 +180,10 @@ struct WindowView {
     master_gr: Mutex<f32>,
     master_limit_gr: Mutex<f32>,
     xruns: AtomicU64,
+    listen_underruns: AtomicU64,
+    listen_overruns: AtomicU64,
+    listen_fill: AtomicU32,
+    listen_rate_fault: AtomicBool,
     sample_rate: AtomicU32,
     quantum: AtomicU32,
     strip_slots: Mutex<Vec<(u64, u16)>>,
@@ -201,6 +209,10 @@ impl WindowView {
             master_gr: Mutex::new(0.0),
             master_limit_gr: Mutex::new(0.0),
             xruns: AtomicU64::new(0),
+            listen_underruns: AtomicU64::new(0),
+            listen_overruns: AtomicU64::new(0),
+            listen_fill: AtomicU32::new(0),
+            listen_rate_fault: AtomicBool::new(false),
             sample_rate: AtomicU32::new(0),
             quantum: AtomicU32::new(0),
             strip_slots: Mutex::new(Vec::new()),
@@ -236,6 +248,13 @@ impl WindowView {
         *lock_mutex(&self.master_gr) = snap.master_gr;
         *lock_mutex(&self.master_limit_gr) = snap.master_limit_gr;
         self.xruns.store(snap.xruns, Ordering::Relaxed);
+        self.listen_underruns
+            .store(snap.listen_underruns, Ordering::Relaxed);
+        self.listen_overruns
+            .store(snap.listen_overruns, Ordering::Relaxed);
+        self.listen_fill.store(snap.listen_fill, Ordering::Relaxed);
+        self.listen_rate_fault
+            .store(snap.listen_rate_fault, Ordering::Relaxed);
         self.sample_rate.store(snap.sample_rate, Ordering::Relaxed);
         self.quantum.store(snap.quantum, Ordering::Relaxed);
         *lock_mutex(&self.strip_slots) = snap.strip_slots;
@@ -303,6 +322,10 @@ impl WindowEngine {
             master_gr: *lock_mutex(&self.view.master_gr),
             master_limit_gr: *lock_mutex(&self.view.master_limit_gr),
             xruns: self.view.xruns.load(Ordering::Relaxed),
+            listen_underruns: self.view.listen_underruns.load(Ordering::Relaxed),
+            listen_overruns: self.view.listen_overruns.load(Ordering::Relaxed),
+            listen_fill: self.view.listen_fill.load(Ordering::Relaxed),
+            listen_rate_fault: self.view.listen_rate_fault.load(Ordering::Relaxed),
             sample_rate: self.view.sample_rate.load(Ordering::Relaxed),
             quantum: self.view.quantum.load(Ordering::Relaxed),
             strip_slots: lock_mutex(&self.view.strip_slots).clone(),
@@ -1156,6 +1179,27 @@ fn connect_cue<'a>(
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
+        .param_changed(|_stream, data, id, pod| {
+            if !data.monitor {
+                return;
+            }
+            if id != pw::spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            let Some(pod) = pod else {
+                return;
+            };
+            let mut info = pw::spa::param::audio::AudioInfoRaw::new();
+            if info.parse(pod).is_ok()
+                && info.format().as_raw() == pw::spa::param::audio::AudioFormat::F32LE.as_raw()
+                && info.channels() == 2
+                && (8_000..384_000).contains(&info.rate())
+            {
+                data.shared.listen.set_stream_rate(info.rate());
+            } else {
+                data.shared.listen.mark_format_fault();
+            }
+        })
         .process(|stream, data| {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| fill_cue(stream, data)));
         })
@@ -1182,28 +1226,86 @@ fn fill_cue(stream: &pw::stream::Stream, data: &CueData) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
+    let requested = buffer.requested();
     let datas = buffer.datas_mut();
     if datas.is_empty() {
         return;
     }
+    if data.monitor {
+        fill_monitor(datas, requested, data);
+        return;
+    }
     let mut left = [0.0f32; MIX_SLOT_CAP];
     let mut right = [0.0f32; MIX_SLOT_CAP];
-    let copied = if data.monitor {
-        data.shared.slot.read(&mut left, &mut right)
-    } else {
-        sum_cue_slots(
-            &data.shared.taps,
-            data.slots.load(Ordering::Acquire),
-            &mut left,
-            &mut right,
-        )
-    };
+    let copied = sum_cue_slots(
+        &data.shared.taps,
+        data.slots.load(Ordering::Acquire),
+        &mut left,
+        &mut right,
+    );
     if datas.len() >= 2 {
         write_planar(&mut datas[0], &left, copied);
         write_planar(&mut datas[1], &right, copied);
     } else {
         write_interleaved(&mut datas[0], &left, &right, copied);
     }
+}
+
+fn fill_monitor(datas: &mut [pw::spa::buffer::Data], requested: u64, data: &CueData) {
+    let trim = data.shared.params.listen_trim_linear();
+    if datas.len() >= 2 {
+        let (p0, n0) = mapped_frames(&mut datas[0], 4);
+        let (p1, n1) = mapped_frames(&mut datas[1], 4);
+        let cap = n0.min(n1);
+        let frames = listen_frame_request(requested, cap.saturating_mul(8)).min(cap);
+        let written = if frames == 0 || p0.is_null() || p1.is_null() {
+            0
+        } else {
+            let left = unsafe { std::slice::from_raw_parts_mut(p0, frames) };
+            let right = unsafe { std::slice::from_raw_parts_mut(p1, frames) };
+            left.fill(0.0);
+            right.fill(0.0);
+            data.shared
+                .listen
+                .pop_planar(left, right, frames, trim)
+                .frames
+        };
+        set_audio_chunk(&mut datas[0], written, 4);
+        set_audio_chunk(&mut datas[1], written, 4);
+    } else {
+        let (ptr, cap_bytes) = mapped_bytes(&mut datas[0]);
+        let frames = listen_frame_request(requested, cap_bytes).min(cap_bytes / 8);
+        let written = if frames == 0 || ptr.is_null() {
+            0
+        } else {
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, frames * 2) };
+            dst.fill(0.0);
+            data.shared.listen.pop_interleaved(dst, frames, trim).frames
+        };
+        set_audio_chunk(&mut datas[0], written, 8);
+    }
+}
+
+fn mapped_frames(data: &mut pw::spa::buffer::Data, stride: usize) -> (*mut f32, usize) {
+    match data.data() {
+        Some(bytes) if bytes.len() >= stride => {
+            (bytes.as_mut_ptr() as *mut f32, bytes.len() / stride)
+        }
+        _ => (std::ptr::null_mut(), 0),
+    }
+}
+
+fn mapped_bytes(data: &mut pw::spa::buffer::Data) -> (*mut f32, usize) {
+    match data.data() {
+        Some(bytes) if !bytes.is_empty() => (bytes.as_mut_ptr() as *mut f32, bytes.len()),
+        _ => (std::ptr::null_mut(), 0),
+    }
+}
+
+fn set_audio_chunk(data: &mut pw::spa::buffer::Data, frames: usize, stride: i32) {
+    *data.chunk_mut().offset_mut() = 0;
+    *data.chunk_mut().stride_mut() = stride;
+    *data.chunk_mut().size_mut() = (frames.saturating_mul(stride as usize)) as u32;
 }
 
 fn sum_cue_slots(taps: &TapSlots, mask: u64, left: &mut [f32], right: &mut [f32]) -> usize {
@@ -1664,6 +1766,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         master_gr,
         master_limit_gr,
         xruns,
+        listen_underruns,
+        listen_overruns,
+        listen_fill,
+        listen_rate_fault,
         sample_rate,
         quantum,
         strip_slots,
@@ -1719,6 +1825,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
             engine.master_comp_reduction(),
             engine.master_limit_reduction(),
             engine.callback_over(),
+            audio.listen.underruns(),
+            audio.listen.overruns(),
+            audio.listen.fill(),
+            audio.listen.rate_fault(),
             audio.observed_rate.load(Ordering::Relaxed),
             engine.graph_quantum(),
             strip_slots,
@@ -1732,6 +1842,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
             0.0,
             0.0,
             0,
+            0,
+            0,
+            0,
+            false,
             0,
             0,
             Vec::new(),
@@ -1764,6 +1878,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 master_gr,
                 master_limit_gr,
                 xruns,
+                listen_underruns,
+                listen_overruns,
+                listen_fill,
+                listen_rate_fault,
                 sample_rate,
                 quantum,
                 strip_slots: strip_slots.clone(),
@@ -1802,6 +1920,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         master_gr,
         master_limit_gr,
         xruns,
+        listen_underruns,
+        listen_overruns,
+        listen_fill,
+        listen_rate_fault,
         sample_rate,
         quantum,
         strip_slots,
@@ -2036,7 +2158,7 @@ fn drain_commands(
 }
 
 fn reapply_strip_controls(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
-    let (master_db, pairs) = {
+    let (master_db, listen_trim, pairs) = {
         let inner = shared.inner.borrow();
         let mut pairs = Vec::new();
         for (peer, tap) in &inner.taps {
@@ -2048,13 +2170,18 @@ fn reapply_strip_controls(shared: &LoopShared, filter: &RefCell<Option<MixFilter
             };
             pairs.push((strip, slot));
         }
-        (inner.scene.master.fader_db(), pairs)
+        (
+            inner.scene.master.fader_db(),
+            inner.scene.master.listen_trim_db(),
+            pairs,
+        )
     };
     let mut borrowed = filter.borrow_mut();
     let Some(engine) = borrowed.as_mut() else {
         return;
     };
     engine.shared().params.set_master_db(master_db);
+    engine.shared().params.set_listen_trim_db(listen_trim);
     for (strip, slot) in pairs {
         apply_live_strip(engine, &strip, slot);
     }
@@ -3759,6 +3886,10 @@ fn apply_saved_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
 }
 
 fn apply_saved_master(engine: &mut MixFilter, master: &MasterBus) {
+    engine
+        .shared()
+        .params
+        .set_listen_trim_db(master.listen_trim_db());
     if master.fader_db() != 0.0 {
         engine.shared().params.set_master_db(master.fader_db());
     }

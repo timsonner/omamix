@@ -398,6 +398,16 @@ impl Picker {
         true
     }
 
+    pub fn set_listen_trim(&mut self, db: f32, now: Instant) -> bool {
+        let previous = self.scene.master.listen_trim_db();
+        self.scene.master.set_listen_trim_db(db);
+        if self.scene.master.listen_trim_db() == previous {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
     /// Chain delay in milliseconds at `sample_rate` and `quantum`.
     ///
     /// A zero rate uses 48 kHz. A zero quantum uses 256 frames. That pair is

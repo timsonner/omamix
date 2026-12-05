@@ -32,7 +32,7 @@ use pipewire as pw;
 use pw::properties::PropertiesBox;
 use pw::sys as pw_sys;
 
-use crate::rt::{AtomicMeter, AtomicParams, MIX_SLOT_CAP, MixSlot, TapSlots};
+use crate::rt::{AtomicMeter, AtomicParams, ListenRing, TapSlots};
 
 const PW_FILTER_FLAG_RT_PROCESS: u32 = 1 << 2;
 const PW_FILTER_FLAG_CUSTOM_LATENCY: u32 = 1 << 3;
@@ -377,7 +377,7 @@ pub struct ProcessShared {
     pub strip_meters: StripMeterBank,
     /// Post-fader strip rings and the master ring. The writer drops when full.
     scopes: RtScopes,
-    pub slot: MixSlot,
+    pub listen: ListenRing,
     pub cue_mask: AtomicU64,
     pub taps: TapSlots,
     pub filter: AtomicPtr<c_void>,
@@ -517,7 +517,7 @@ impl ProcessShared {
                 meter: AtomicMeter::new(),
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
-                slot: MixSlot::new(),
+                listen: ListenRing::new(),
                 cue_mask: AtomicU64::new(0),
                 taps: TapSlots::new(),
                 filter: AtomicPtr::new(ptr::null_mut()),
@@ -1917,8 +1917,8 @@ fn render(shared: &ProcessShared, position: &SpaIoPosition) {
         }
     }
 
-    let frames = (n as usize).min(MIX_SLOT_CAP);
-    shared.slot.write(&out_l[..frames], &out_r[..frames]);
+    let rate = shared.observed_rate.load(Ordering::Relaxed);
+    shared.listen.push(out_l, out_r, rate);
     note_callback(
         shared,
         started,
@@ -1950,13 +1950,6 @@ fn note_callback(
     }
 }
 
-/// Strip mix, master chain, optional tone, then the master fader, then the master meter.
-///
-/// `render` calls this after the port pointers are resolved. The default
-/// chain is the compressor and then the limiter. The limiter is on at 5 ms,
-/// so a short block comes out as the delay line, not the current input. Tone
-/// and the master fader run after that chain. The mixer cell is the data
-/// loop's, or a single-threaded test's.
 pub(crate) fn mix_resolved_strips(
     shared: &ProcessShared,
     inputs: &[Option<StripBlockInput<'_>>],
@@ -1970,6 +1963,7 @@ pub(crate) fn mix_resolved_strips(
     shared.observed_rate.store(rate, Ordering::Relaxed);
     let mixer = unsafe { &mut *shared.mixer.get() };
     let publish = shared.publish_mix_minus.load(Ordering::Acquire);
+    mixer.set_master_linear(shared.params.master_linear());
     mixer.set_publish_mix_minus(publish);
     let scopes = unsafe { &mut *shared.scopes.writers() };
     // SAFETY: one `&mut EqReader`, one `&mut CompReader`, one `&mut LimitReader`, and one `&mut ChainReader` for this callback. The cells are not borrowed again until `process` returns. They do not alias `strips` or the meters.
@@ -2007,16 +2001,6 @@ pub(crate) fn mix_resolved_strips(
 
     if shared.tone.load(Ordering::Acquire) {
         write_tone(shared, n, num, denom, out_l, out_r);
-    }
-
-    let gain = shared.params.master_linear();
-    if gain != 1.0 {
-        for sample in out_l.iter_mut().chain(out_r.iter_mut()) {
-            *sample *= gain;
-        }
-        if shared.publish_mix_minus.load(Ordering::Acquire) {
-            mixer.scale_mix_minus(gain);
-        }
     }
 
     shared.scopes.push_master(out_l, out_r);
@@ -2752,6 +2736,15 @@ mod tests {
             48_000,
             1,
         );
+        mix_resolved_strips(
+            &shared,
+            &inputs,
+            &mut left,
+            &mut right,
+            frames as u32,
+            48_000,
+            1,
+        );
         let (strip_peak, strip_rms) = shared.strip_meters.load(0);
         assert_minus_20_sine(strip_peak, strip_rms);
         let (peak, rms) = shared.meter.load();
@@ -3238,5 +3231,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn master_fader_up_cannot_exceed_the_ceiling() {
+        let shared = ProcessShared::new();
+        shared.params.set_master_db(12.0);
+        shared.publish_mix_minus.store(true, Ordering::Release);
+        let rate = 48_000u32;
+        let frames = 480usize;
+        let sine = full_scale_khz(frames, rate);
+        let inputs = [Some(StripBlockInput {
+            left: sine.as_slice(),
+            right: sine.as_slice(),
+        })];
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        for _ in 0..8 {
+            mix_resolved_strips(
+                &shared,
+                &inputs,
+                &mut left,
+                &mut right,
+                frames as u32,
+                rate,
+                1,
+            );
+        }
+        let ceiling = omamix_core::db_to_linear(omamix_core::graph::LIMITER_CEILING_DBTP) + 0.01;
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |best, sample| best.max(sample.abs()));
+        assert!(peak > 0.5, "peak {peak}");
+        assert!(peak <= ceiling, "mix peak {peak} ceiling {ceiling}");
+        let mixer = unsafe { &*shared.mixer.get() };
+        let (minus_l, minus_r) = mixer.mix_minus_samples();
+        let minus_peak = minus_l
+            .iter()
+            .chain(minus_r.iter())
+            .fold(0.0f32, |best, sample| best.max(sample.abs()));
+        assert!(minus_peak > 0.5, "minus peak {minus_peak}");
+        assert!(
+            minus_peak <= ceiling,
+            "minus peak {minus_peak} ceiling {ceiling}"
+        );
+    }
+
+    fn full_scale_khz(frames: usize, rate: u32) -> Vec<f32> {
+        (0..frames)
+            .map(|index| {
+                let phase = index as f32 * 1_000.0 / rate as f32;
+                (phase * std::f32::consts::TAU).sin()
+            })
+            .collect()
     }
 }

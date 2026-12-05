@@ -18,6 +18,15 @@ pub const INPUT_GAIN_MAX_DB: f32 = 24.0;
 
 /// Master limiter ceiling from the v1 spec.
 pub const LIMITER_CEILING_DBTP: f32 = -1.0;
+pub const LISTEN_TRIM_MIN_DB: f32 = -24.0;
+pub const LISTEN_TRIM_MAX_DB: f32 = 12.0;
+
+pub fn sanitize_listen_trim_db(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
+    db.clamp(LISTEN_TRIM_MIN_DB, LISTEN_TRIM_MAX_DB)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StripId(pub u64);
@@ -96,6 +105,7 @@ impl Strip {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MasterBus {
     fader_db: f32,
+    listen_trim_db: f32,
     pub eq_enabled: bool,
     pub compressor_enabled: bool,
     /// On by default. Ceiling is [`LIMITER_CEILING_DBTP`].
@@ -123,6 +133,14 @@ impl MasterBus {
         self.fader_db = fader::sanitize_fader_db(db);
     }
 
+    pub fn listen_trim_db(&self) -> f32 {
+        self.listen_trim_db
+    }
+
+    pub fn set_listen_trim_db(&mut self, db: f32) {
+        self.listen_trim_db = sanitize_listen_trim_db(db);
+    }
+
     /// Copy `comp` and `limit` onto the matching chain blocks.
     ///
     /// Order, bypass, and any gain blocks stay as they are.
@@ -135,6 +153,7 @@ impl Default for MasterBus {
     fn default() -> Self {
         Self {
             fader_db: 0.0,
+            listen_trim_db: 0.0,
             eq_enabled: false,
             compressor_enabled: false,
             limiter_enabled: true,
