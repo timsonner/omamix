@@ -18,7 +18,10 @@ use omamix_core::eq::{
     EQ_BAND_HZ, EQ_BANDS, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EqSettings, HPF_MAX_HZ, HPF_MIN_HZ,
 };
 use omamix_core::fader::{self, FADER_MAX_DB, FADER_MIN_DB};
-use omamix_core::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB, capture_sidechain_role};
+use omamix_core::graph::{
+    INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB, LISTEN_TRIM_MAX_DB, LISTEN_TRIM_MIN_DB,
+    capture_sidechain_role, sanitize_listen_trim_db,
+};
 use omamix_core::limit::{
     LIMIT_CEILING_DEFAULT_DB, LIMIT_CEILING_MAX_DB, LIMIT_CEILING_MIN_DB,
     LIMIT_LOOKAHEAD_DEFAULT_MS, LIMIT_LOOKAHEAD_MAX_MS, LIMIT_LOOKAHEAD_MIN_MS,
@@ -235,6 +238,7 @@ pub struct DuckChoice {
 
 pub struct MasterEdit {
     pub fader_db: f32,
+    pub listen_trim_db: f32,
     pub monitor_mix: bool,
     pub monitor_sink: String,
     pub eq: EqEdit,
@@ -260,6 +264,11 @@ pub struct MasterView<'a> {
     pub limit_ceiling_db: f32,
     pub limit_lookahead_ms: f32,
     pub xruns: u64,
+    pub listen_underruns: u64,
+    pub listen_overruns: u64,
+    pub listen_fill: u32,
+    pub listen_rate_fault: bool,
+    pub listen_trim_db: f32,
     pub latency_ms: f32,
     pub sample_rate: u32,
     pub monitor_mix: bool,
@@ -476,6 +485,7 @@ fn paint_muted_badge(ui: &egui::Ui, rect: egui::Rect) {
 pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
     let mut edit = MasterEdit {
         fader_db: view.fader_db,
+        listen_trim_db: view.listen_trim_db,
         monitor_mix: view.monitor_mix,
         monitor_sink: view.monitor_sink.to_string(),
         eq: eq_edit(view.eq_enabled, view.eq),
@@ -511,8 +521,22 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             if edit.publish_mix_minus {
                 ui.label("Point the call app at Mix Minus, not Mix Mic.");
             }
-            duck_controls(ui, &mut edit.duck, view.sidechains);
             ui.checkbox(&mut edit.monitor_mix, "Listen");
+            ui.label("listen level");
+            let response = listen_fader(ui, &mut edit.listen_trim_db);
+            fader_db_readout(
+                ui,
+                &mut edit.listen_trim_db,
+                &response,
+                FaderInputKind::Listen,
+            );
+            ui.label(format!(
+                "xruns {}   listen underruns {}   overruns {}   fill {}",
+                view.xruns, view.listen_underruns, view.listen_overruns, view.listen_fill
+            ));
+            if view.listen_rate_fault {
+                ui.label("Listen rate does not match and cannot be resampled");
+            }
             sink_picker(ui, &mut edit.monitor_sink, view.sinks);
             for line in listen_lines(
                 edit.monitor_mix,
@@ -524,6 +548,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             ) {
                 ui.label(line);
             }
+            duck_controls(ui, &mut edit.duck, view.sidechains);
             ui.label("mix");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1132,6 +1157,7 @@ fn sink_caption(sink: &str, sinks: &[ListedSink]) -> String {
 enum FaderInputKind {
     Channel,
     Trim,
+    Listen,
     EqBand,
 }
 
@@ -1143,6 +1169,7 @@ impl FaderInputKind {
                 let db = if db.is_finite() { db } else { 0.0 };
                 db.clamp(INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB)
             }
+            FaderInputKind::Listen => sanitize_listen_trim_db(db),
             FaderInputKind::EqBand => {
                 let db = if db.is_finite() { db } else { 0.0 };
                 db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
@@ -1229,7 +1256,7 @@ fn apply_fader_keys(
                 *db = fader::apply_step_notches(*db, notches);
             }
         }
-        FaderInputKind::Trim | FaderInputKind::EqBand => {
+        FaderInputKind::Trim | FaderInputKind::Listen | FaderInputKind::EqBand => {
             let step = if fine {
                 fader::FADER_FINE_STEP_DB
             } else {
@@ -1371,6 +1398,38 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     }
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, FADER_MIN_DB, FADER_MAX_DB, focused);
+    db_type_open_on_ctrl(ui, &response);
+    response.on_hover_text(FADER_INPUT_HINT)
+}
+
+fn listen_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
+    let height = 140.0;
+    let (rect, response) = allocate_fader(ui, height);
+    *db = sanitize_listen_trim_db(*db);
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if response.double_clicked() {
+        *db = FaderInputKind::Listen.clamp_value(fader::home_db());
+    }
+    lock_fader_focus(ui, &response);
+    apply_fader_keys(ui, &response, db, FaderInputKind::Listen);
+    if response.dragged() {
+        let span = LISTEN_TRIM_MAX_DB - LISTEN_TRIM_MIN_DB;
+        let delta = response.drag_delta().y;
+        if delta.is_finite() && delta != 0.0 {
+            *db = sanitize_listen_trim_db(*db - delta / height * span);
+        }
+    }
+    let focused = response.has_focus();
+    paint_fader(
+        ui,
+        rect,
+        *db,
+        LISTEN_TRIM_MIN_DB,
+        LISTEN_TRIM_MAX_DB,
+        focused,
+    );
     db_type_open_on_ctrl(ui, &response);
     response.on_hover_text(FADER_INPUT_HINT)
 }
@@ -1715,6 +1774,92 @@ mod tests {
         assert_eq!(db, -11.5);
     }
 
+    #[test]
+    fn listen_level_ignores_the_wheel_and_steps_on_arrow() {
+        let ctx = egui::Context::default();
+        let mut db = 0.0f32;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 800.0));
+        let pointer = egui::pos2(40.0, 80.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        raw_listen_frame(&ctx, &mut db, raw, true);
+        assert_eq!(db, 0.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let scroll_y = raw_listen_frame(&ctx, &mut db, raw, false);
+        assert_eq!(db, 0.0);
+        assert_ne!(scroll_y, 0.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        raw_listen_frame(&ctx, &mut db, raw, false);
+        assert_eq!(db, 0.5);
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Home,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        raw_listen_frame(&ctx, &mut db, raw, false);
+        assert_eq!(db, 0.0);
+    }
+
+    fn raw_listen_frame(
+        ctx: &egui::Context,
+        db: &mut f32,
+        mut raw: egui::RawInput,
+        focus: bool,
+    ) -> f32 {
+        raw.viewport_id = egui::ViewportId::ROOT;
+        let mut scroll_y = 0.0f32;
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let response = listen_fader(ui, db);
+                if focus {
+                    response.request_focus();
+                }
+                scroll_y = ui.input(|input| input.smooth_scroll_delta.y);
+            });
+        });
+        output.textures_delta.clear();
+        scroll_y
+    }
+
     fn painted(output: &egui::FullOutput) -> String {
         let mut text = String::new();
         for clipped in &output.shapes {
@@ -1870,6 +2015,11 @@ mod tests {
                     limit_ceiling_db: -1.0,
                     limit_lookahead_ms: 5.0,
                     xruns: 0,
+                    listen_underruns: 0,
+                    listen_overruns: 0,
+                    listen_fill: 0,
+                    listen_rate_fault: false,
+                    listen_trim_db: 0.0,
                     latency_ms: 0.0,
                     sample_rate: 48_000,
                     monitor_mix: false,
@@ -2064,6 +2214,11 @@ mod tests {
                     limit_ceiling_db: -1.0,
                     limit_lookahead_ms: 5.0,
                     xruns: 0,
+                    listen_underruns: 0,
+                    listen_overruns: 0,
+                    listen_fill: 0,
+                    listen_rate_fault: false,
+                    listen_trim_db: 6.0,
                     latency_ms: 0.0,
                     sample_rate: 48_000,
                     monitor_mix: listen,
@@ -2101,6 +2256,8 @@ mod tests {
             None,
         );
         assert!(combo.contains("Listen"));
+        assert!(combo.contains("listen level"));
+        assert!(combo.contains("listen underruns"));
         assert!(!combo.contains("Monitor mix"));
         assert!(combo.contains("Listening on Combo headphones (combo-sink)"));
         assert!(combo.contains(super::HARDWARE_MONITOR_HINT));

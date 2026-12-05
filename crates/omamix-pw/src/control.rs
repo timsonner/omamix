@@ -109,6 +109,10 @@ pub struct Levels {
     pub master_gr: f32,
     pub master_limit_gr: f32,
     pub xruns: u64,
+    pub listen_underruns: u64,
+    pub listen_overruns: u64,
+    pub listen_fill: u32,
+    pub listen_rate_fault: bool,
     pub sample_rate: u32,
     pub quantum: u32,
     pub strip_slots: Vec<(u64, u16)>,
@@ -144,6 +148,10 @@ impl Levels {
             master_gr: 0.0,
             master_limit_gr: 0.0,
             xruns: 0,
+            listen_underruns: 0,
+            listen_overruns: 0,
+            listen_fill: 0,
+            listen_rate_fault: false,
             sample_rate: 0,
             quantum: 0,
             strip_slots: Vec::new(),
@@ -181,6 +189,10 @@ impl Clone for Levels {
             master_gr: self.master_gr,
             master_limit_gr: self.master_limit_gr,
             xruns: self.xruns,
+            listen_underruns: self.listen_underruns,
+            listen_overruns: self.listen_overruns,
+            listen_fill: self.listen_fill,
+            listen_rate_fault: self.listen_rate_fault,
             sample_rate: self.sample_rate,
             quantum: self.quantum,
             strip_slots: self.strip_slots.clone(),
@@ -1396,6 +1408,13 @@ fn encode_levels(levels: &Levels) -> String {
         hex_f32(levels.master_limit_gr)
     ));
     lines.push(format!("xruns={}", levels.xruns));
+    lines.push(format!("listen_underruns={}", levels.listen_underruns));
+    lines.push(format!("listen_overruns={}", levels.listen_overruns));
+    lines.push(format!("listen_fill={}", levels.listen_fill));
+    lines.push(format!(
+        "listen_rate_fault={}",
+        flag(levels.listen_rate_fault)
+    ));
     lines.push(format!("rate={}", levels.sample_rate));
     lines.push(format!("quantum={}", levels.quantum));
     lines.push(format!(
@@ -1586,6 +1605,14 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.master_limit_gr = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("xruns=") {
             levels.xruns = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("listen_underruns=") {
+            levels.listen_underruns = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("listen_overruns=") {
+            levels.listen_overruns = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("listen_fill=") {
+            levels.listen_fill = parse_u32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("listen_rate_fault=") {
+            levels.listen_rate_fault = parse_flag(rest)?;
         } else if let Some(rest) = line.strip_prefix("rate=") {
             levels.sample_rate = parse_u32(rest)?;
         } else if let Some(rest) = line.strip_prefix("quantum=") {
@@ -1999,6 +2026,10 @@ fn legacy_levels_body(body: &str) -> bool {
             || line.starts_with("master_gr=")
             || line.starts_with("master_limit_gr=")
             || line.starts_with("xruns=")
+            || line.starts_with("listen_underruns=")
+            || line.starts_with("listen_overruns=")
+            || line.starts_with("listen_fill=")
+            || line.starts_with("listen_rate_fault=")
             || line.starts_with("rate=")
             || line.starts_with("quantum=")
             || line.starts_with("default=")

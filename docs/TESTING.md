@@ -145,3 +145,15 @@ Run these on a machine with a PipeWire session. Do not put a sound card name in 
 - [ ] **N3 Call.** Route the call app to omamix and turn Listen on, so the far end is heard only in Listen. Exclude that app's strip. Turn Mix minus on. In the call app, choose Mix Minus as the microphone. Leave Mix Mic alone. The far side hears the mix without their own return. omamix does not select that microphone. UNVERIFIED: this depends on the session manager for Route to omamix and on the call app's own device menu.
 - [ ] **N4 Teardown.** Quit the window that owns the engine, or stop the service. `omamix.mix-minus` is gone with the rest of the owned graph. Close an attached window instead. Mix Minus stays up. UNVERIFIED: the live node list after quit was not checked here. The drop is in the same shutdown path as Mix Mic.
 - [ ] **N5 Defaults.** Before and after N1 through N4, the session default sink, the session default source, and the configured default keys are unchanged. No hardware volume or mute changes.
+
+## Listen manual checks
+
+Run these on a machine with a PipeWire session while an application is routed to omamix and Listen is on the final mix. Do not put a sound card name in the scene. Record the SHA. Claims that depend on WirePlumber or on a particular session quantum are marked UNVERIFIED. Nothing in this section was measured on hardware for this change.
+
+- [ ] **L1 Level parity.** Play a steady tone or pink noise in a browser routed to omamix. Leave the strip and the master at 0 dB. Turn Listen on the output. Compare with the same audio played direct. Listen should be within 1.5 dB of that direct path and clean on any quantum. UNVERIFIED: WirePlumber may restore a saved volume on `omamix.monitor`, and this was not measured on a live session.
+- [ ] **L2 Max level.** Raise the master to +12 dB with loud program. The output must not crackle or clip. The limiter ceiling holds, so the master compresses instead of clipping Mix Mic, Mix Minus, and Listen. If the sink is quiet at 0 dB master, use Listen level. That control does not change Mix Mic or Mix Minus. UNVERIFIED: not measured on hardware.
+- [ ] **L3 Quantum change.** Start a second app that requests a small buffer while Listen plays. No clicks. `pw-top` ERR stays flat for omamix nodes. The header shows listen underruns, overruns, and fill. Underruns stay at 0. UNVERIFIED: the two driver groups were not read on a live session.
+- [ ] **L4 Combo and Bluetooth.** Repeat L1 on a combo USB interface (hardware monitor wheel at 0), laptop speakers, and a Bluetooth headset in A2DP and in HFP. Roles come from `device.id`, form-factor, bus, and the bluez profile only. UNVERIFIED: WirePlumber profile switching was not run here.
+- [ ] **L5 Hot-plug.** Unplug and replug the Listen sink while playing. The stream relinks. No stuck noise. UNVERIFIED: hot-plug was not run here.
+
+`scripts/listen-quality-proof.sh` is the headless check for mismatched quanta. It is not part of the pipewire CI job. UNVERIFIED.

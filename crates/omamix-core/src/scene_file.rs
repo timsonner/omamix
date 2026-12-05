@@ -395,6 +395,8 @@ struct MasterDocument {
     #[serde(default)]
     fader_db: f32,
     #[serde(default)]
+    listen_trim_db: f32,
+    #[serde(default)]
     eq_enabled: bool,
     #[serde(default)]
     compressor_enabled: bool,
@@ -425,6 +427,7 @@ impl Default for MasterDocument {
     fn default() -> Self {
         Self {
             fader_db: 0.0,
+            listen_trim_db: 0.0,
             eq_enabled: false,
             compressor_enabled: false,
             limiter_enabled: true,
@@ -706,6 +709,7 @@ impl MasterDocument {
     fn from_master(master: &MasterBus) -> Self {
         Self {
             fader_db: finite_fader(master.fader_db()),
+            listen_trim_db: master.listen_trim_db(),
             eq_enabled: master.eq_enabled,
             compressor_enabled: master.compressor_enabled,
             limiter_enabled: master.limiter_enabled,
@@ -725,6 +729,7 @@ impl MasterDocument {
     fn into_master(self) -> Result<MasterBus, SceneFileError> {
         let mut master = MasterBus::default();
         master.set_fader_db(self.fader_db);
+        master.set_listen_trim_db(self.listen_trim_db);
         master.eq_enabled = self.eq_enabled;
         master.compressor_enabled = self.compressor_enabled;
         master.limiter_enabled = self.limiter_enabled;
@@ -1113,6 +1118,30 @@ role = \"app:player:player-bin\"
     }
 
     #[test]
+    fn listen_trim_round_trips_and_clamps() {
+        let mut scene = Scene::empty("listen");
+        scene.master.set_listen_trim_db(6.0);
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("listen_trim_db"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert_eq!(loaded.master.listen_trim_db(), 6.0);
+        scene.master.set_listen_trim_db(40.0);
+        assert_eq!(
+            scene.master.listen_trim_db(),
+            crate::graph::LISTEN_TRIM_MAX_DB
+        );
+        scene.master.set_listen_trim_db(-80.0);
+        assert_eq!(
+            scene.master.listen_trim_db(),
+            crate::graph::LISTEN_TRIM_MIN_DB
+        );
+        scene.master.set_listen_trim_db(f32::NAN);
+        assert_eq!(scene.master.listen_trim_db(), 0.0);
+        let bare = scene_from_toml("version = 1\nname = \"old\"\n").unwrap();
+        assert_eq!(bare.master.listen_trim_db(), 0.0);
+    }
+
+    #[test]
     fn an_invalid_scene_file_is_an_error() {
         let err = scene_from_toml("{{{ not a scene").unwrap_err();
         assert!(matches!(err, SceneFileError::Format(_)));
@@ -1152,6 +1181,7 @@ role = "other"
         let scene = scene_from_toml(text).unwrap();
         assert_eq!(scene.name, "later");
         assert_eq!(scene.master.fader_db(), -6.0);
+        assert_eq!(scene.master.listen_trim_db(), 0.0);
         assert_eq!(scene.strips.len(), 4);
         assert_eq!(scene.strips[0].id, StripId(1));
         assert_eq!(scene.strips[0].fader_db, -3.0);

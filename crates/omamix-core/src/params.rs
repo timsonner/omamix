@@ -591,6 +591,7 @@ pub struct StripMixer {
     /// Master limiter delay and gain. The bank is shared; this is not.
     limit: LimitRuntime,
     limit_minus: LimitRuntime,
+    master_linear: f32,
     publish_mix_minus: bool,
     minus_live: bool,
     minus_frames: usize,
@@ -618,6 +619,7 @@ impl StripMixer {
             comp: CompRuntime::new(),
             limit: LimitRuntime::new(),
             limit_minus: LimitRuntime::new(),
+            master_linear: 1.0,
             publish_mix_minus: false,
             minus_live: false,
             minus_frames: 0,
@@ -721,6 +723,14 @@ impl StripMixer {
 
     pub fn set_publish_mix_minus(&mut self, on: bool) {
         self.publish_mix_minus = on;
+    }
+
+    pub fn set_master_linear(&mut self, gain: f32) {
+        self.master_linear = if gain.is_finite() && gain >= 0.0 {
+            gain
+        } else {
+            0.0
+        };
     }
 
     pub fn scale_mix_minus(&mut self, gain: f32) {
@@ -925,6 +935,7 @@ impl StripMixer {
         self.comp.publish_strips(comp, slots);
 
         self.eq.apply_master(out_left, out_right);
+        Self::apply_master_gain(self.master_linear, out_left, out_right);
         effect::apply_snap(
             self.chain,
             out_left,
@@ -941,6 +952,12 @@ impl StripMixer {
                 self.minus_l[frame] = finite_or(self.minus_l[frame], 0.0);
                 self.minus_r[frame] = finite_or(self.minus_r[frame], 0.0);
             }
+            let gain = self.master_linear;
+            Self::apply_master_gain(
+                gain,
+                &mut self.minus_l[..minus_n],
+                &mut self.minus_r[..minus_n],
+            );
             self.limit_minus
                 .render_bus(&mut self.minus_l[..minus_n], &mut self.minus_r[..minus_n]);
             self.minus_frames = minus_n;
@@ -969,6 +986,17 @@ impl StripMixer {
         self.pan_left[slot] = left;
         self.pan_right[slot] = right;
         (left, right)
+    }
+
+    fn apply_master_gain(gain: f32, left: &mut [f32], right: &mut [f32]) {
+        if gain == 1.0 {
+            return;
+        }
+        let frames = left.len().min(right.len());
+        for index in 0..frames {
+            left[index] *= gain;
+            right[index] *= gain;
+        }
     }
 
     fn ensure_rate(&mut self, sample_rate: u32) {
@@ -3192,5 +3220,58 @@ mod tests {
         assert_eq!(mixer.mix_minus_samples().0.len(), 0);
         assert!(mixer.minus_l.iter().all(|sample| *sample == 0.0));
         assert!(mixer.minus_r.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn master_fader_up_cannot_exceed_the_ceiling() {
+        let rate = 48_000u32;
+        let frames = 480usize;
+        let sine: Vec<f32> = (0..frames)
+            .map(|index| {
+                let phase = index as f32 * 1_000.0 / rate as f32;
+                (phase * std::f32::consts::TAU).sin()
+            })
+            .collect();
+        let bank = StripParamBank::new();
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 1);
+        mixer.set_publish_mix_minus(true);
+        mixer.set_master_linear(crate::db::db_to_linear(12.0));
+        let (_writer, mut limit) = crate::limit::open();
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let meters = StripMeterBank::new();
+        let mut scopes = ScopeBank::with_capacity(frames);
+        let inputs = [Some(StripBlockInput {
+            left: sine.as_slice(),
+            right: sine.as_slice(),
+        })];
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        for _ in 0..8 {
+            mixer.process(
+                &bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &inputs,
+                &mut left,
+                &mut right,
+                rate,
+            );
+        }
+        let ceiling = crate::db::db_to_linear(crate::graph::LIMITER_CEILING_DBTP) + 0.01;
+        let peak = peak_abs(&left).max(peak_abs(&right));
+        assert!(peak > 0.5, "peak {peak}");
+        assert!(peak <= ceiling, "mix peak {peak} ceiling {ceiling}");
+        let (minus_l, minus_r) = mixer.mix_minus_samples();
+        let minus_peak = peak_abs(minus_l).max(peak_abs(minus_r));
+        assert!(minus_peak > 0.5, "minus peak {minus_peak}");
+        assert!(
+            minus_peak <= ceiling,
+            "minus peak {minus_peak} ceiling {ceiling}"
+        );
     }
 }
