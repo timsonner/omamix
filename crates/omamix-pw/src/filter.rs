@@ -32,7 +32,7 @@ use pipewire as pw;
 use pw::properties::PropertiesBox;
 use pw::sys as pw_sys;
 
-use crate::rt::{AtomicMeter, AtomicParams, ListenRing, TapSlots};
+use crate::rt::{AtomicMeter, AtomicParams, ListenRing};
 
 const PW_FILTER_FLAG_RT_PROCESS: u32 = 1 << 2;
 const PW_FILTER_FLAG_CUSTOM_LATENCY: u32 = 1 << 3;
@@ -378,8 +378,11 @@ pub struct ProcessShared {
     /// Post-fader strip rings and the master ring. The writer drops when full.
     scopes: RtScopes,
     pub listen: ListenRing,
-    pub cue_mask: AtomicU64,
-    pub taps: TapSlots,
+    pub null_cycles: [AtomicU64; MAX_TAP_PORTS],
+    pub short_cycles: [AtomicU64; MAX_TAP_PORTS],
+    pub nonfinite: [AtomicU64; MAX_TAP_PORTS],
+    pub quantum_changes: AtomicU64,
+    pub last_quantum: AtomicU32,
     pub filter: AtomicPtr<c_void>,
     pub node_id: AtomicU32,
     pub state: AtomicI32,
@@ -487,6 +490,32 @@ impl ProcessShared {
         )
     }
 
+    pub(crate) fn null_cycles_total(&self) -> u64 {
+        self.null_cycles.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn short_cycles_total(&self) -> u64 {
+        self.short_cycles.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn nonfinite_total(&self) -> u64 {
+        self.nonfinite.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn quantum_changes(&self) -> u64 {
+        self.quantum_changes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_quantum(&self) -> u32 {
+        self.last_quantum.load(Ordering::Relaxed)
+    }
+
     /// Readers stay in the shared state. The writers are the loop thread's.
     fn pair() -> (Self, EqWriter, CompWriter, LimitWriter, ChainWriter) {
         let (eq_writer, eq_reader) = open();
@@ -518,8 +547,11 @@ impl ProcessShared {
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
                 listen: ListenRing::new(),
-                cue_mask: AtomicU64::new(0),
-                taps: TapSlots::new(),
+                null_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
+                short_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
+                nonfinite: std::array::from_fn(|_| AtomicU64::new(0)),
+                quantum_changes: AtomicU64::new(0),
+                last_quantum: AtomicU32::new(0),
                 filter: AtomicPtr::new(ptr::null_mut()),
                 node_id: AtomicU32::new(u32::MAX),
                 state: AtomicI32::new(0),
@@ -707,7 +739,6 @@ impl MixFilter {
         omamix_core::nr::warm_model();
         let name = CString::new("omamix mix engine").expect("name");
         let (shared, eq, comp, limit, chain) = ProcessShared::pair();
-        unsafe { (*shared.mixer.get()).arm_cues() };
         let shared = Arc::new(shared);
         shared.tone.store(tone, Ordering::Release);
         let raw = unsafe { pw_filter_new(core.as_raw_ptr(), name.as_ptr(), props.into_raw()) };
@@ -1974,8 +2005,19 @@ pub(crate) fn mix_resolved_strips(
     mixer.load_chain(chain);
     mixer.load_duck(&shared.duck);
     mixer.adopt_nr(&shared.nr);
-    let cue_mask = shared.cue_mask.load(Ordering::Acquire);
-    mixer.set_cue_mask(cue_mask);
+    let prev_quantum = shared.last_quantum.swap(n, Ordering::Relaxed);
+    let short = prev_quantum > 0 && n < prev_quantum;
+    if prev_quantum != 0 && prev_quantum != n {
+        shared.quantum_changes.fetch_add(1, Ordering::Relaxed);
+    }
+    for (slot, input) in inputs.iter().enumerate() {
+        match input {
+            Some(block) => {
+                mixer.observe_tap(slot, Some(block.left), Some(block.right), short);
+            }
+            None => mixer.observe_tap(slot, None, None, short),
+        }
+    }
     mixer.process(
         &shared.strips,
         eq,
@@ -1988,15 +2030,10 @@ pub(crate) fn mix_resolved_strips(
         out_r,
         rate,
     );
-    if cue_mask != 0 {
-        let mut bits = cue_mask;
-        while bits != 0 {
-            let slot = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if let Some((left, right)) = mixer.cue_block(slot) {
-                shared.taps.write(slot, left, right);
-            }
-        }
+    for slot in 0..inputs.len().min(MAX_TAP_PORTS) {
+        shared.null_cycles[slot].store(mixer.tap_null_cycles(slot), Ordering::Relaxed);
+        shared.short_cycles[slot].store(mixer.tap_short_cycles(slot), Ordering::Relaxed);
+        shared.nonfinite[slot].store(mixer.tap_nonfinite(slot), Ordering::Relaxed);
     }
 
     if shared.tone.load(Ordering::Acquire) {

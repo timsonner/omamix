@@ -142,6 +142,35 @@ mod tests {
         assert!(text.contains("role CaptureDevice"), "{text}");
         assert!(text.contains("name voice"), "{text}");
         assert!(!text.contains("node-a"), "{text}");
+        assert!(text.contains("null_cycles 0"), "{text}");
+        close(socket);
+    }
+
+    #[test]
+    fn status_prints_delivery_counters_and_double_capture() {
+        let mut scene = Scene::empty("service");
+        scene.strips.push(omamix_core::Strip::new(
+            8,
+            "voice",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        let socket = Socket::open("omactl-counters", scene);
+        let mut levels = omamix_pw::Levels::silent();
+        levels.null_cycles = 2;
+        levels.short_cycles = 1;
+        levels.quantum_changes = 4;
+        levels.quantum = 512;
+        levels.double_capture = vec!["Recorder".to_string()];
+        socket.state.publish(socket.state.scene(), levels);
+        let text = micctl::run(&["status"], &socket.path).unwrap();
+        assert!(text.contains("null_cycles 2"), "{text}");
+        assert!(text.contains("short_cycles 1"), "{text}");
+        assert!(text.contains("quantum_changes 4"), "{text}");
+        assert!(text.contains("quantum 512"), "{text}");
+        assert!(text.contains("double_capture: Recorder"), "{text}");
+        assert!(!text.contains("node-a"), "{text}");
         close(socket);
     }
 

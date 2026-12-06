@@ -3,6 +3,7 @@
 //! Levels, routing keys, and the DSP chain live here so `cargo test` can run
 //! with no PipeWire daemon and no libpipewire.
 
+pub mod capture_warn;
 pub mod comp;
 pub mod db;
 pub mod desktop_route;

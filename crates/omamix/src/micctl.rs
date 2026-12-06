@@ -37,14 +37,14 @@ pub fn run(args: &[&str], socket: &Path) -> Result<String, String> {
         }
     })?;
     let strip = &scene.strips[index];
-    if matches!(request.verb, Verb::Status) {
-        return Ok(format_status(strip));
-    }
     let mute = match request.verb {
         Verb::Mute => true,
         Verb::Unmute => false,
         Verb::Toggle => !strip.mute,
-        Verb::Status => return Ok(format_status(strip)),
+        Verb::Status => {
+            let levels = client.levels().map_err(|err| err.to_string())?;
+            return Ok(format_status(strip, &levels));
+        }
     };
     if strip.mute == mute {
         return Ok(String::new());
@@ -70,14 +70,23 @@ pub fn run(args: &[&str], socket: &Path) -> Result<String, String> {
     Ok(String::new())
 }
 
-fn format_status(strip: &Strip) -> String {
+fn format_status(strip: &Strip, levels: &Levels) -> String {
     let muted = if strip.mute { "true" } else { "false" };
-    format!(
-        "muted {muted}\nid {}\nrole {}\nname {}\n",
+    let mut text = format!(
+        "muted {muted}\nid {}\nrole {}\nname {}\nnull_cycles {}\nshort_cycles {}\nnonfinite {}\nquantum_changes {}\nquantum {}\n",
         strip.id.0,
         strip_role_label(&strip.source),
-        strip.name
-    )
+        strip.name,
+        levels.null_cycles,
+        levels.short_cycles,
+        levels.nonfinite,
+        levels.quantum_changes,
+        levels.quantum
+    );
+    for app in &levels.double_capture {
+        text.push_str(&format!("double_capture: {app}\n"));
+    }
+    text
 }
 
 fn slot_for(index: usize, id: u64, levels: &Levels) -> Option<u16> {

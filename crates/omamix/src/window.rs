@@ -29,6 +29,12 @@ pub struct WindowHost {
     listen_overruns: u64,
     listen_fill: u32,
     listen_rate_fault: bool,
+    null_cycles: u64,
+    short_cycles: u64,
+    nonfinite: u64,
+    quantum_changes: u64,
+    peer_rates: Vec<(u64, u32)>,
+    double_capture: Vec<String>,
     sample_rate: u32,
     quantum: u32,
     last_frame: Option<Instant>,
@@ -405,6 +411,12 @@ struct LevelSnap {
     listen_overruns: u64,
     listen_fill: u32,
     listen_rate_fault: bool,
+    null_cycles: u64,
+    short_cycles: u64,
+    nonfinite: u64,
+    quantum_changes: u64,
+    peer_rates: Vec<(u64, u32)>,
+    double_capture: Vec<String>,
     sample_rate: u32,
     quantum: u32,
     catalog: Vec<omamix_core::route::ListedNode>,
@@ -460,6 +472,12 @@ impl WindowHost {
             listen_overruns: 0,
             listen_fill: 0,
             listen_rate_fault: false,
+            null_cycles: 0,
+            short_cycles: 0,
+            nonfinite: 0,
+            quantum_changes: 0,
+            peer_rates: Vec::new(),
+            double_capture: Vec::new(),
             sample_rate: 0,
             quantum: 0,
             last_frame: None,
@@ -656,6 +674,12 @@ impl WindowHost {
         self.listen_overruns = levels.listen_overruns;
         self.listen_fill = levels.listen_fill;
         self.listen_rate_fault = levels.listen_rate_fault;
+        self.null_cycles = levels.null_cycles;
+        self.short_cycles = levels.short_cycles;
+        self.nonfinite = levels.nonfinite;
+        self.quantum_changes = levels.quantum_changes;
+        self.peer_rates = levels.peer_rates;
+        self.double_capture = levels.double_capture;
         self.sample_rate = levels.sample_rate;
         self.quantum = levels.quantum;
         self.strip_gr = levels.strip_gr;
@@ -664,6 +688,7 @@ impl WindowHost {
         self.strip_routes = levels.strip_routes;
         self.mix_mic_listeners = levels.mix_mic_listeners;
         self.apply_listen_fixture();
+        self.apply_cue_fixture();
         self.apply_setup_fixture();
         for (id, display) in &mut self.strips {
             let (peak, rms) = levels
@@ -692,6 +717,26 @@ impl WindowHost {
         self.picker.set_sinks(fixture.sinks);
         self.picker.refresh(fixture.catalog, fixture.default_source);
         self.mix_mic_listeners = fixture.listeners;
+    }
+
+    fn apply_cue_fixture(&mut self) {
+        if std::env::var("OMAMIX_CUE_SHOT").ok().as_deref() != Some("1") {
+            return;
+        }
+        self.picker.mark_route_cue_strip();
+        let now = Instant::now();
+        let _ = self.picker.set_monitor_mix(true, now);
+        self.null_cycles = 2;
+        self.short_cycles = 1;
+        self.nonfinite = 0;
+        self.quantum_changes = 1;
+        self.quantum = 512;
+        self.peer_rates = vec![(1, 44_100)];
+        self.double_capture = vec!["Recorder".to_string()];
+        self.sample_rate = 48_000;
+        if let Some(strip) = self.picker.scene().strips.first() {
+            self.peer_rates = vec![(strip.id.0, 44_100)];
+        }
     }
 
     fn apply_setup_fixture(&mut self) {
@@ -1326,6 +1371,12 @@ impl Audio {
                     listen_overruns: snap.listen_overruns,
                     listen_fill: snap.listen_fill,
                     listen_rate_fault: snap.listen_rate_fault,
+                    null_cycles: snap.null_cycles,
+                    short_cycles: snap.short_cycles,
+                    nonfinite: snap.nonfinite,
+                    quantum_changes: snap.quantum_changes,
+                    peer_rates: snap.peer_rates.clone(),
+                    double_capture: snap.double_capture.clone(),
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -1367,6 +1418,12 @@ impl Audio {
                     listen_overruns: snap.listen_overruns,
                     listen_fill: snap.listen_fill,
                     listen_rate_fault: snap.listen_rate_fault,
+                    null_cycles: snap.null_cycles,
+                    short_cycles: snap.short_cycles,
+                    nonfinite: snap.nonfinite,
+                    quantum_changes: snap.quantum_changes,
+                    peer_rates: snap.peer_rates.clone(),
+                    double_capture: snap.double_capture.clone(),
                     sample_rate: snap.sample_rate,
                     quantum: snap.quantum,
                     catalog: snap.catalog,
@@ -1398,6 +1455,12 @@ impl Audio {
                     listen_overruns: 0,
                     listen_fill: 0,
                     listen_rate_fault: false,
+                    null_cycles: 0,
+                    short_cycles: 0,
+                    nonfinite: 0,
+                    quantum_changes: 0,
+                    peer_rates: Vec::new(),
+                    double_capture: Vec::new(),
                     sample_rate: 0,
                     quantum: 0,
                     catalog: Vec::new(),
@@ -1559,6 +1622,11 @@ impl eframe::App for WindowHost {
             listen_fill: self.listen_fill,
             listen_rate_fault: self.listen_rate_fault,
             listen_trim_db: self.picker.scene().master.listen_trim_db(),
+            null_cycles: self.null_cycles,
+            short_cycles: self.short_cycles,
+            nonfinite: self.nonfinite,
+            quantum_changes: self.quantum_changes,
+            double_capture: &self.double_capture,
             limit_ceiling_db: self.picker.scene().master.limit.ceiling_db(),
             limit_lookahead_ms: self.picker.scene().master.limit.lookahead_ms(),
             latency_ms,
@@ -1716,6 +1784,19 @@ impl eframe::App for WindowHost {
                         "listen underruns {}   overruns {}   fill {}",
                         self.listen_underruns, self.listen_overruns, self.listen_fill
                     ));
+                    ui.label(format!(
+                        "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
+                        self.null_cycles,
+                        self.short_cycles,
+                        self.nonfinite,
+                        self.quantum_changes,
+                        self.quantum
+                    ));
+                    for app in &self.double_capture {
+                        ui.label(format!(
+                            "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
+                        ));
+                    }
                     if self.listen_rate_fault {
                         ui.label("Listen rate does not match and cannot be resampled");
                     }
@@ -1863,6 +1944,13 @@ impl eframe::App for WindowHost {
                                             .find(|(route_id, _)| *route_id == id)
                                             .map(|(_, state)| *state),
                                         monitor_mix: self.picker.scene().master.monitor_mix,
+                                        peer_rate: self
+                                            .peer_rates
+                                            .iter()
+                                            .find(|(rate_id, _)| *rate_id == id)
+                                            .map(|(_, rate)| *rate)
+                                            .unwrap_or(0),
+                                        graph_rate: self.sample_rate,
                                     },
                                 )
                             };
@@ -1879,9 +1967,6 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_solo(id, edit.solo, now) {
-                                changed = true;
-                            }
-                            if self.picker.set_headphones(id, edit.headphones, now) {
                                 changed = true;
                             }
                             if self.picker.set_route(id, edit.route_to_omamix, now) {

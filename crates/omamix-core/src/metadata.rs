@@ -356,6 +356,11 @@ mod tests {
         assert!(probe_text.contains("omamix-private-0"));
         assert!(probe_text.contains("EXIT INT TERM"));
         assert_private_script_has_no_login_writes(&probe_text);
+        let tap = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tap-rate-proof.sh");
+        let tap_text = std::fs::read_to_string(&tap).expect("scripts/tap-rate-proof.sh");
+        assert!(tap_text.contains("omamix-private-0"));
+        assert!(tap_text.contains("EXIT"));
+        assert_private_script_has_no_login_writes(&tap_text);
     }
 
     fn assert_private_script_has_no_login_writes(text: &str) {
@@ -375,6 +380,9 @@ mod tests {
         assert!(is_private_procedure(&root.join("scripts/prove.sh")));
         assert!(is_private_procedure(&root.join("scripts/rate-matrix.sh")));
         assert!(is_private_procedure(&root.join("scripts/load-probe.sh")));
+        assert!(is_private_procedure(
+            &root.join("scripts/tap-rate-proof.sh")
+        ));
         assert!(!is_private_procedure(&root.join("scripts/unplug-watch.sh")));
         assert!(!is_private_procedure(
             &root.join("crates/omamix-core/src/prove.sh")
@@ -1133,6 +1141,7 @@ mod tests {
             "scripts/prove.sh",
             "scripts/rate-matrix.sh",
             "scripts/load-probe.sh",
+            "scripts/tap-rate-proof.sh",
         ]
         .into_iter()
         .filter_map(|rel| root.join(rel).canonicalize().ok())
