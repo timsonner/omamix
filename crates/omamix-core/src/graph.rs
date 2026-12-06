@@ -20,6 +20,7 @@ pub const INPUT_GAIN_MAX_DB: f32 = 24.0;
 pub const LIMITER_CEILING_DBTP: f32 = -1.0;
 pub const LISTEN_TRIM_MIN_DB: f32 = -24.0;
 pub const LISTEN_TRIM_MAX_DB: f32 = 12.0;
+pub const FADE_FRAMES: usize = 64;
 
 pub fn sanitize_listen_trim_db(db: f32) -> f32 {
     if !db.is_finite() {
@@ -44,8 +45,6 @@ pub struct Strip {
     /// False makes the strip silent. A silent strip's solo flag does not
     /// silence the other strips.
     pub enabled: bool,
-    /// Hear this strip in the headphones without requiring it on the virtual mic.
-    pub monitor_headphones: bool,
     pub route_to_omamix: bool,
     /// Off publishes a flat EQ and leaves `eq` stored for the next time it is on.
     pub eq_enabled: bool,
@@ -69,7 +68,6 @@ impl Strip {
             pan: 0.0,
             input_gain_db: 0.0,
             enabled: true,
-            monitor_headphones: false,
             route_to_omamix: false,
             eq_enabled: false,
             eq: EqSettings::flat(48_000),
@@ -297,7 +295,6 @@ impl Scene {
     /// Nodes this scene will create. Each one carries [`OMAMIX_OWNED_KEY`].
     ///
     /// Mix Mic is the public adapter. The mix engine is a separate filter.
-    /// Headphone sends and the monitor are separate playback streams.
     pub fn owned_outputs(&self) -> Vec<OwnedOutput> {
         let mut outputs = vec![OwnedOutput {
             role: OwnedRole::MixMic,
@@ -306,13 +303,6 @@ impl Scene {
             outputs.push(OwnedOutput {
                 role: OwnedRole::MonitorFinalMix,
             });
-        }
-        for strip in &self.strips {
-            if strip.monitor_headphones {
-                outputs.push(OwnedOutput {
-                    role: OwnedRole::HeadphoneSend(strip.id),
-                });
-            }
         }
         if self.strips.iter().any(|strip| strip.route_to_omamix) {
             outputs.push(OwnedOutput {
@@ -340,7 +330,6 @@ pub enum OwnedRole {
     /// `node.name` [`route::MIX_MIC_NODE_NAME`]. The mix engine is a separate
     /// filter node. Strip taps are input ports on that filter.
     MixMic,
-    HeadphoneSend(StripId),
     MonitorFinalMix,
     DesktopSink,
     MixMinus,
@@ -351,8 +340,6 @@ pub enum OwnedRole {
 pub const OMAMIX_OWNED_KEY: &str = "omamix.owned";
 
 /// `omamix.owned` plus `object.linger=false` for every node we publish.
-/// Headphone sends, the monitor, and the filter are included so a later
-/// backend copies the same mark.
 pub fn owned_output_properties(output: &OwnedOutput) -> Vec<(&'static str, &'static str)> {
     let mut props = vec![(OMAMIX_OWNED_KEY, "true"), ("object.linger", "false")];
     match output.role {
@@ -361,10 +348,6 @@ pub fn owned_output_properties(output: &OwnedOutput) -> Vec<(&'static str, &'sta
             props.push(("node.description", "Mix Mic"));
             props.push(("media.class", "Audio/Source/Virtual"));
             props.push(("node.virtual", "true"));
-        }
-        OwnedRole::HeadphoneSend(_) => {
-            props.push(("node.description", "omamix headphones"));
-            props.push(("media.class", "Stream/Output/Audio"));
         }
         OwnedRole::MonitorFinalMix => {
             props.push(("node.description", "omamix monitor"));
@@ -598,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn route_on_does_not_spawn_a_headphone_send() {
+        let mut scene = Scene::empty("t");
+        scene.strips.push(app_strip(1, "player", false, false));
+        scene.strips[0].route_to_omamix = true;
+        let values: Vec<&str> = scene
+            .owned_outputs()
+            .iter()
+            .flat_map(|output| owned_output_properties(output))
+            .map(|(_, value)| value)
+            .collect();
+        assert!(values.contains(&crate::desktop_route::DESKTOP_NODE_NAME));
+        assert!(values.iter().all(|value| !value.contains("headphone")));
+    }
+
+    #[test]
     fn no_solo_plays_every_unmuted_strip() {
         let mut scene = Scene::empty("t");
         scene.strips.push(app_strip(1, "mic", false, false));
@@ -696,7 +694,6 @@ mod tests {
         scene
             .strips
             .push(Strip::new(2, "Desktop", SourceKind::OtherDesktopAudio));
-        scene.strips[0].monitor_headphones = true;
         scene.master.monitor_mix = true;
         scene
     }
@@ -759,14 +756,13 @@ mod tests {
             scene
                 .owned_outputs()
                 .iter()
-                .any(|output| { output.role == OwnedRole::HeadphoneSend(StripId(1)) })
-        );
-        assert!(
-            scene
-                .owned_outputs()
-                .iter()
                 .any(|output| output.role == OwnedRole::MonitorFinalMix)
         );
+        assert!(scene.owned_outputs().iter().all(|output| {
+            owned_output_properties(output)
+                .iter()
+                .all(|(_, value)| !value.contains("headphone"))
+        }));
     }
 
     #[test]

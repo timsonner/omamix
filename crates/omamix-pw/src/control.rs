@@ -130,6 +130,12 @@ pub struct Levels {
     pub publish_mix_minus: bool,
     pub mix_minus_exclude: Vec<(u64, bool)>,
     pub mix_minus_known: bool,
+    pub null_cycles: u64,
+    pub short_cycles: u64,
+    pub nonfinite: u64,
+    pub quantum_changes: u64,
+    pub peer_rates: Vec<(u64, u32)>,
+    pub double_capture: Vec<String>,
 }
 
 impl Levels {
@@ -169,6 +175,12 @@ impl Levels {
             publish_mix_minus: false,
             mix_minus_exclude: Vec::new(),
             mix_minus_known: false,
+            null_cycles: 0,
+            short_cycles: 0,
+            nonfinite: 0,
+            quantum_changes: 0,
+            peer_rates: Vec::new(),
+            double_capture: Vec::new(),
         }
     }
 }
@@ -210,6 +222,12 @@ impl Clone for Levels {
             publish_mix_minus: self.publish_mix_minus,
             mix_minus_exclude: self.mix_minus_exclude.clone(),
             mix_minus_known: self.mix_minus_known,
+            null_cycles: self.null_cycles,
+            short_cycles: self.short_cycles,
+            nonfinite: self.nonfinite,
+            quantum_changes: self.quantum_changes,
+            peer_rates: self.peer_rates.clone(),
+            double_capture: self.double_capture.clone(),
         }
     }
 }
@@ -1477,6 +1495,27 @@ fn encode_levels(levels: &Levels) -> String {
     if levels.mix_mic_listeners != 0 {
         lines.push(format!("listeners={}", levels.mix_mic_listeners));
     }
+    if levels.null_cycles != 0 {
+        lines.push(format!("null_cycles={}", levels.null_cycles));
+    }
+    if levels.short_cycles != 0 {
+        lines.push(format!("short_cycles={}", levels.short_cycles));
+    }
+    if levels.nonfinite != 0 {
+        lines.push(format!("nonfinite={}", levels.nonfinite));
+    }
+    if levels.quantum_changes != 0 {
+        lines.push(format!("quantum_changes={}", levels.quantum_changes));
+    }
+    for (id, rate) in &levels.peer_rates {
+        lines.push(format!("peer_rate\t{id}\t{rate}"));
+    }
+    for app in &levels.double_capture {
+        lines.push(format!(
+            "double_capture={}",
+            app.replace(['\n', '\r', '\t'], " ")
+        ));
+    }
     lines.join("\n")
 }
 
@@ -1685,6 +1724,23 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.strip_routes.push((id, state));
         } else if let Some(rest) = line.strip_prefix("scope\t") {
             decode_scope_line(rest, &mut levels)?;
+        } else if let Some(rest) = line.strip_prefix("null_cycles=") {
+            levels.null_cycles = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("short_cycles=") {
+            levels.short_cycles = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("nonfinite=") {
+            levels.nonfinite = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("quantum_changes=") {
+            levels.quantum_changes = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("peer_rate\t") {
+            let mut parts = rest.split('\t');
+            let id = parse_u64(parts.next().unwrap_or(""))?;
+            let rate = parse_u32(parts.next().unwrap_or(""))?;
+            levels.peer_rates.push((id, rate));
+        } else if let Some(rest) = line.strip_prefix("double_capture=")
+            && !rest.is_empty()
+        {
+            levels.double_capture.push(rest.to_string());
         }
     }
     Ok(levels)
@@ -2445,6 +2501,32 @@ impl Drop for DirGuard {
 #[cfg(test)]
 mod levels_protocol_tests {
     use super::*;
+
+    #[test]
+    fn delivery_counters_round_trip_and_an_older_body_stays_silent() {
+        let mut levels = Levels::silent();
+        levels.null_cycles = 4;
+        levels.short_cycles = 2;
+        levels.nonfinite = 1;
+        levels.quantum_changes = 3;
+        levels.peer_rates.push((9, 44_100));
+        levels.double_capture.push("Recorder".to_string());
+        let text = encode_levels(&levels);
+        assert!(text.contains("null_cycles=4"), "{text}");
+        assert!(text.contains("double_capture=Recorder"), "{text}");
+        assert!(text.contains("peer_rate\t9\t44100"), "{text}");
+        let decoded = decode_levels(&text).unwrap();
+        assert_eq!(decoded.null_cycles, 4);
+        assert_eq!(decoded.short_cycles, 2);
+        assert_eq!(decoded.nonfinite, 1);
+        assert_eq!(decoded.quantum_changes, 3);
+        assert_eq!(decoded.peer_rates, vec![(9, 44_100)]);
+        assert_eq!(decoded.double_capture, vec!["Recorder".to_string()]);
+        let older = decode_levels("published=1\nready=1\nrate=48000\nquantum=1024\n").unwrap();
+        assert_eq!(older.null_cycles, 0);
+        assert!(older.double_capture.is_empty());
+        assert_eq!(older.sample_rate, 48_000);
+    }
 
     fn encode_levels_legacy(levels: &Levels) -> String {
         let mut lines = Vec::new();

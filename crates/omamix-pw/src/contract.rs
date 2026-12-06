@@ -187,11 +187,6 @@ pub fn filter_properties() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Headphone send. Same client as Mix Mic, so the loop guard excludes it.
-pub fn headphone_send_properties(node_name: &str) -> Vec<(String, String)> {
-    owned_playback(node_name, "omamix headphones")
-}
-
 /// Monitor of the final mix. Same client as Mix Mic.
 pub fn monitor_mix_properties(node_name: &str) -> Vec<(String, String)> {
     owned_playback(node_name, "omamix monitor")
@@ -305,7 +300,6 @@ mod tests {
                 node_name: "ExampleMic".into(),
             },
         ));
-        scene.strips[0].monitor_headphones = true;
         scene.master.monitor_mix = true;
 
         for output in scene.owned_outputs() {
@@ -325,7 +319,6 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            OwnedRole::HeadphoneSend(_) => headphone_send_properties("omamix.headphone.1"),
             OwnedRole::MonitorFinalMix => monitor_mix_properties("omamix.monitor"),
             OwnedRole::DesktopSink => desktop_sink_properties()
                 .into_iter()
@@ -419,27 +412,23 @@ mod tests {
     }
 
     #[test]
-    fn filter_headphones_and_monitor_are_owned() {
+    fn filter_and_monitor_are_owned() {
         assert!(
             filter_properties()
                 .iter()
                 .any(|(key, value)| *key == OMAMIX_OWNED_KEY && *value == "true")
         );
-        for props in [
-            headphone_send_properties("omamix.headphone.1"),
-            monitor_mix_properties("omamix.monitor"),
-        ] {
-            assert!(
-                props
-                    .iter()
-                    .any(|(key, value)| key == OMAMIX_OWNED_KEY && value == "true")
-            );
-            assert!(
-                props
-                    .iter()
-                    .any(|(key, value)| key == "object.linger" && value == "false")
-            );
-        }
+        let props = monitor_mix_properties("omamix.monitor");
+        assert!(
+            props
+                .iter()
+                .any(|(key, value)| key == OMAMIX_OWNED_KEY && value == "true")
+        );
+        assert!(
+            props
+                .iter()
+                .any(|(key, value)| key == "object.linger" && value == "false")
+        );
     }
 
     #[test]

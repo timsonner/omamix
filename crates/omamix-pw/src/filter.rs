@@ -32,7 +32,7 @@ use pipewire as pw;
 use pw::properties::PropertiesBox;
 use pw::sys as pw_sys;
 
-use crate::rt::{AtomicMeter, AtomicParams, ListenRing, TapSlots};
+use crate::rt::{AtomicMeter, AtomicParams, ListenRing};
 
 const PW_FILTER_FLAG_RT_PROCESS: u32 = 1 << 2;
 const PW_FILTER_FLAG_CUSTOM_LATENCY: u32 = 1 << 3;
@@ -378,8 +378,11 @@ pub struct ProcessShared {
     /// Post-fader strip rings and the master ring. The writer drops when full.
     scopes: RtScopes,
     pub listen: ListenRing,
-    pub cue_mask: AtomicU64,
-    pub taps: TapSlots,
+    pub null_cycles: [AtomicU64; MAX_TAP_PORTS],
+    pub short_cycles: [AtomicU64; MAX_TAP_PORTS],
+    pub nonfinite: [AtomicU64; MAX_TAP_PORTS],
+    pub quantum_changes: AtomicU64,
+    pub last_quantum: AtomicU32,
     pub filter: AtomicPtr<c_void>,
     pub node_id: AtomicU32,
     pub state: AtomicI32,
@@ -487,6 +490,32 @@ impl ProcessShared {
         )
     }
 
+    pub(crate) fn null_cycles_total(&self) -> u64 {
+        self.null_cycles.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn short_cycles_total(&self) -> u64 {
+        self.short_cycles.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn nonfinite_total(&self) -> u64 {
+        self.nonfinite.iter().fold(0_u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
+    pub(crate) fn quantum_changes(&self) -> u64 {
+        self.quantum_changes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_quantum(&self) -> u32 {
+        self.last_quantum.load(Ordering::Relaxed)
+    }
+
     /// Readers stay in the shared state. The writers are the loop thread's.
     fn pair() -> (Self, EqWriter, CompWriter, LimitWriter, ChainWriter) {
         let (eq_writer, eq_reader) = open();
@@ -518,8 +547,11 @@ impl ProcessShared {
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
                 listen: ListenRing::new(),
-                cue_mask: AtomicU64::new(0),
-                taps: TapSlots::new(),
+                null_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
+                short_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
+                nonfinite: std::array::from_fn(|_| AtomicU64::new(0)),
+                quantum_changes: AtomicU64::new(0),
+                last_quantum: AtomicU32::new(0),
                 filter: AtomicPtr::new(ptr::null_mut()),
                 node_id: AtomicU32::new(u32::MAX),
                 state: AtomicI32::new(0),
@@ -707,7 +739,6 @@ impl MixFilter {
         omamix_core::nr::warm_model();
         let name = CString::new("omamix mix engine").expect("name");
         let (shared, eq, comp, limit, chain) = ProcessShared::pair();
-        unsafe { (*shared.mixer.get()).arm_cues() };
         let shared = Arc::new(shared);
         shared.tone.store(tone, Ordering::Release);
         let raw = unsafe { pw_filter_new(core.as_raw_ptr(), name.as_ptr(), props.into_raw()) };
@@ -1800,6 +1831,11 @@ fn reset_slot_atomics(shared: &ProcessShared, slot: usize) {
     shared.nr.reset_slot(slot);
     shared.strip_meters.reset_slot(slot);
     shared.scopes.request_discard(slot);
+    if slot < MAX_TAP_PORTS {
+        shared.null_cycles[slot].store(0, Ordering::Relaxed);
+        shared.short_cycles[slot].store(0, Ordering::Relaxed);
+        shared.nonfinite[slot].store(0, Ordering::Relaxed);
+    }
 }
 
 unsafe extern "C" fn on_param_changed(
@@ -1974,8 +2010,19 @@ pub(crate) fn mix_resolved_strips(
     mixer.load_chain(chain);
     mixer.load_duck(&shared.duck);
     mixer.adopt_nr(&shared.nr);
-    let cue_mask = shared.cue_mask.load(Ordering::Acquire);
-    mixer.set_cue_mask(cue_mask);
+    let prev_quantum = shared.last_quantum.swap(n, Ordering::Relaxed);
+    let short = prev_quantum > 0 && n < prev_quantum;
+    if prev_quantum != 0 && prev_quantum != n {
+        shared.quantum_changes.fetch_add(1, Ordering::Relaxed);
+    }
+    for (slot, input) in inputs.iter().enumerate() {
+        match input {
+            Some(block) => {
+                mixer.observe_tap(slot, Some(block.left), Some(block.right), short);
+            }
+            None => mixer.observe_tap(slot, None, None, short),
+        }
+    }
     mixer.process(
         &shared.strips,
         eq,
@@ -1988,15 +2035,10 @@ pub(crate) fn mix_resolved_strips(
         out_r,
         rate,
     );
-    if cue_mask != 0 {
-        let mut bits = cue_mask;
-        while bits != 0 {
-            let slot = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if let Some((left, right)) = mixer.cue_block(slot) {
-                shared.taps.write(slot, left, right);
-            }
-        }
+    for slot in 0..inputs.len().min(MAX_TAP_PORTS) {
+        shared.null_cycles[slot].store(mixer.tap_null_cycles(slot), Ordering::Relaxed);
+        shared.short_cycles[slot].store(mixer.tap_short_cycles(slot), Ordering::Relaxed);
+        shared.nonfinite[slot].store(mixer.tap_nonfinite(slot), Ordering::Relaxed);
     }
 
     if shared.tone.load(Ordering::Acquire) {
@@ -2576,6 +2618,52 @@ mod tests {
         let (peak, rms) = shared.strip_meters.load(1);
         assert!(peak.is_infinite() && peak.is_sign_negative());
         assert!(rms.is_infinite() && rms.is_sign_negative());
+    }
+
+    #[test]
+    fn retired_tap_counters_leave_the_published_total() {
+        let (shared, mut eq, mut comp, _limit, _chain) = ProcessShared::pair();
+        shared.null_cycles[2].store(7, Ordering::Relaxed);
+        shared.short_cycles[2].store(6, Ordering::Relaxed);
+        shared.nonfinite[2].store(5, Ordering::Relaxed);
+        prepare_tap_slot(&shared, &mut eq, &mut comp, 2);
+        assert_eq!(shared.null_cycles[2].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.short_cycles[2].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.nonfinite[2].load(Ordering::Relaxed), 0);
+        shared.null_cycles[0].store(5, Ordering::Relaxed);
+        shared.short_cycles[0].store(4, Ordering::Relaxed);
+        shared.nonfinite[0].store(3, Ordering::Relaxed);
+        shared.null_cycles[1].store(9, Ordering::Relaxed);
+        shared.short_cycles[1].store(8, Ordering::Relaxed);
+        shared.nonfinite[1].store(7, Ordering::Relaxed);
+        let keep = std::ptr::without_provenance_mut::<c_void>(0x41);
+        shared.inputs_fl[0].store(keep, Ordering::Release);
+        shared.inputs_fr[0].store(keep, Ordering::Release);
+        shared.inputs_fl[1].store(keep, Ordering::Release);
+        shared.inputs_fr[1].store(keep, Ordering::Release);
+        shared.input_count.store(2, Ordering::Release);
+        let mut job = ClearJob {
+            shared: &shared,
+            slot: 1,
+            fl: ptr::null_mut(),
+            fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
+        };
+        let rc = unsafe {
+            clear_tap_slot(
+                ptr::null_mut(),
+                false,
+                0,
+                ptr::null(),
+                0,
+                (&mut job as *mut ClearJob).cast(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(shared.input_count.load(Ordering::Acquire), 1);
+        assert_eq!(shared.null_cycles_total(), 5);
+        assert_eq!(shared.short_cycles_total(), 4);
+        assert_eq!(shared.nonfinite_total(), 3);
     }
 
     #[test]

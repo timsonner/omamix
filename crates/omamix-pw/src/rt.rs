@@ -8,8 +8,7 @@
 //! receive on this channel. This module does not start that thread and does
 //! not open a client.
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use omamix_core::comp::CompUpdate;
@@ -167,85 +166,11 @@ impl Default for AtomicParams {
     }
 }
 
-/// Latest mix quantum, written by the filter `process()` and read by a
-/// headphone or monitor stream `process()`.
-///
-/// Not a second mixer. The send stream copies this slot into its buffer and
-/// does not sum strips. A quantum longer than [`MIX_SLOT_CAP`] keeps the first
-/// frames. The slot repeats or skips a block when the send's driver and the
-/// filter's driver are not the same cycle.
-pub const MIX_SLOT_CAP: usize = 2048;
-
-pub struct MixSlot {
-    seq: AtomicU32,
-    frames: AtomicU32,
-    left: UnsafeCell<[f32; MIX_SLOT_CAP]>,
-    right: UnsafeCell<[f32; MIX_SLOT_CAP]>,
-}
-
-impl MixSlot {
-    pub fn new() -> Self {
-        Self {
-            seq: AtomicU32::new(0),
-            frames: AtomicU32::new(0),
-            left: UnsafeCell::new([0.0; MIX_SLOT_CAP]),
-            right: UnsafeCell::new([0.0; MIX_SLOT_CAP]),
-        }
-    }
-
-    pub fn write(&self, left: &[f32], right: &[f32]) {
-        let n = left.len().min(right.len()).min(MIX_SLOT_CAP);
-        let seq = self.seq.load(Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(1) | 1, Ordering::Relaxed);
-        fence(Ordering::Release);
-        unsafe {
-            let dst_l = &mut *self.left.get();
-            let dst_r = &mut *self.right.get();
-            dst_l[..n].copy_from_slice(&left[..n]);
-            dst_r[..n].copy_from_slice(&right[..n]);
-        }
-        self.frames.store(n as u32, Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(2) & !1, Ordering::Release);
-    }
-
-    /// Copy up to `left.len()` frames. Returns how many were copied.
-    pub fn read(&self, left: &mut [f32], right: &mut [f32]) -> usize {
-        let cap = left.len().min(right.len());
-        for _ in 0..8 {
-            let start = self.seq.load(Ordering::Acquire);
-            if start & 1 == 1 {
-                continue;
-            }
-            let n = (self.frames.load(Ordering::Relaxed) as usize).min(cap);
-            unsafe {
-                let src_l = &*self.left.get();
-                let src_r = &*self.right.get();
-                left[..n].copy_from_slice(&src_l[..n]);
-                right[..n].copy_from_slice(&src_r[..n]);
-            }
-            fence(Ordering::Acquire);
-            let end = self.seq.load(Ordering::Relaxed);
-            if start == end && end & 1 == 0 {
-                return n;
-            }
-        }
-        0
-    }
-}
-
-impl Default for MixSlot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-unsafe impl Sync for MixSlot {}
-
 pub const LISTEN_RING_CAP: usize = 32_768;
 const LISTEN_RING_MASK: usize = LISTEN_RING_CAP - 1;
 const LISTEN_DRIFT_LIMIT: f64 = 450e-6;
 const LISTEN_DRIFT_GAIN: f64 = 0.05;
-const LISTEN_FADE: usize = 64;
+const LISTEN_FADE: usize = omamix_core::graph::FADE_FRAMES;
 
 pub fn listen_frame_request(requested: u64, maxsize: usize) -> usize {
     if requested > 0 {
@@ -295,7 +220,7 @@ pub struct ListenPop {
     pub silence: bool,
 }
 
-pub struct ListenRing {
+pub struct DeliveryRing {
     left: Box<[AtomicU32]>,
     right: Box<[AtomicU32]>,
     write: AtomicUsize,
@@ -313,7 +238,7 @@ pub struct ListenRing {
     format_fault: AtomicBool,
 }
 
-impl ListenRing {
+impl DeliveryRing {
     pub fn new() -> Self {
         Self {
             left: (0..LISTEN_RING_CAP).map(|_| AtomicU32::new(0)).collect(),
@@ -567,48 +492,13 @@ impl ListenRing {
     }
 }
 
-impl Default for ListenRing {
+impl Default for DeliveryRing {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub struct TapSlots {
-    slots: Box<[MixSlot]>,
-}
-
-impl TapSlots {
-    pub fn new() -> Self {
-        let mut slots = Vec::with_capacity(omamix_core::params::STRIP_SLOT_COUNT);
-        for _ in 0..omamix_core::params::STRIP_SLOT_COUNT {
-            slots.push(MixSlot::new());
-        }
-        Self {
-            slots: slots.into_boxed_slice(),
-        }
-    }
-
-    pub fn write(&self, slot: usize, left: &[f32], right: &[f32]) {
-        if let Some(cell) = self.slots.get(slot) {
-            cell.write(left, right);
-        }
-    }
-
-    pub fn read(&self, slot: usize, left: &mut [f32], right: &mut [f32]) -> usize {
-        self.slots
-            .get(slot)
-            .map(|cell| cell.read(left, right))
-            .unwrap_or(0)
-    }
-}
-
-impl Default for TapSlots {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-unsafe impl Sync for TapSlots {}
+pub type ListenRing = DeliveryRing;
 
 #[cfg(test)]
 mod tests {
@@ -641,31 +531,6 @@ mod tests {
         assert_eq!(params.master_linear(), 0.0);
         params.set_master_db(0.0);
         assert_eq!(params.master_linear(), 1.0);
-    }
-
-    #[test]
-    fn mix_slot_roundtrip_keeps_the_quantum() {
-        let slot = MixSlot::new();
-        slot.write(&[0.25, -0.5], &[0.0, 1.0]);
-        let mut left = [0.0; 4];
-        let mut right = [0.0; 4];
-        assert_eq!(slot.read(&mut left, &mut right), 2);
-        assert_eq!(left[0], 0.25);
-        assert_eq!(left[1], -0.5);
-        assert_eq!(right[1], 1.0);
-    }
-
-    #[test]
-    fn tap_slot_roundtrip_is_one_strip() {
-        assert_eq!(MIX_SLOT_CAP, omamix_core::params::CUE_FRAME_CAP);
-        let taps = TapSlots::new();
-        taps.write(1, &[0.2, 0.2], &[-0.2, -0.2]);
-        let mut left = [0.0; 4];
-        let mut right = [0.0; 4];
-        assert_eq!(taps.read(0, &mut left, &mut right), 0);
-        assert_eq!(taps.read(1, &mut left, &mut right), 2);
-        assert_eq!(left[0], 0.2);
-        assert_eq!(right[1], -0.2);
     }
 
     fn push_ramp(ring: &ListenRing, start: usize, frames: usize, rate: u32) -> usize {

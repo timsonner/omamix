@@ -587,6 +587,9 @@ pub struct NodeIdentity {
     pub device_id: String,
     pub bus: String,
     pub bluez_profile: String,
+    pub node_rate: u32,
+    pub capture_sink: bool,
+    pub target_object: String,
 }
 
 impl NodeIdentity {
@@ -615,6 +618,11 @@ impl NodeIdentity {
                 "bluez5.profile" if identity.bluez_profile.is_empty() && !value.is_empty() => {
                     identity.bluez_profile = value.to_string()
                 }
+                "node.rate" => identity.node_rate = crate::capture_warn::parse_node_rate(value),
+                "stream.capture.sink" => {
+                    identity.capture_sink = value == "true" || value == "1";
+                }
+                "target.object" => identity.target_object = value.to_string(),
                 _ => {}
             }
         }
@@ -662,6 +670,13 @@ impl NodeIdentity {
         }
         if self.bluez_profile.is_empty() {
             self.bluez_profile.clone_from(&bound.bluez_profile);
+        }
+        if self.node_rate == 0 {
+            self.node_rate = bound.node_rate;
+        }
+        self.capture_sink |= bound.capture_sink;
+        if self.target_object.is_empty() {
+            self.target_object.clone_from(&bound.target_object);
         }
     }
 

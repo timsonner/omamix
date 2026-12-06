@@ -719,54 +719,23 @@ try:
 finally:
     stop_mix(proc, handle)
 
-write_wav(os.path.join(work, "mic.wav"), 440, 0.4, 20)
-write_wav(os.path.join(work, "music.wav"), 880, 0.4, 20)
-mic_play = None
-music_play = None
 log = os.path.join(work, "phones.log")
 proc, handle = start_mix([phones], log)
 try:
-    data, node = wait_node(proc, log, "omamix.headphone.2")
-    data, node = wait_outputs(proc, log, "omamix.headphone.2")
-    owned_outputs(data, node)
+    time.sleep(1.5)
+    if proc.poll() is not None:
+        fail("legacy headphones flag run exited early\n" + read_log(log)[-2000:])
+    data = dump()
+    for obj in nodes(data):
+        name = str(props(obj).get("node.name") or "")
+        if name.startswith("omamix.headphone."):
+            fail("legacy monitor_headphones published " + name)
     if find_name(data, "omamix.monitor") is not None:
-        fail("headphone scene published a monitor stream")
-    deadline = time.time() + 6
-    while time.time() < deadline:
-        data = dump()
-        if linked_to(data, "omamix.headphone.2", "private-sink"):
-            break
-        if proc.poll() is not None:
-            fail("headphone run exited before the sink link\n" + read_log(log)[-2000:])
-        time.sleep(0.1)
-    else:
-        fail("headphone send did not link to private-sink")
+        fail("legacy headphones scene published a monitor stream")
     assert_not_into_mix(data)
-    mic_play = play_into(os.path.join(work, "mic.wav"), "private-source")
-    music_play = play_into(os.path.join(work, "music.wav"), "private-music")
-    time.sleep(0.6)
-    phone_rate, phone_samples = record_from("private-sink", os.path.join(work, "phones.wav"), 1.4)
-    mix_rate, mix_samples = record_from("omamix.mix-mic", os.path.join(work, "mixmic-both.wav"), 1.4)
-    if not tone_present(phone_samples, phone_rate, 880):
-        fail("headphone path is missing the music tone")
-    if not tone_absent(phone_samples, phone_rate, 440):
-        fail("headphone path contains the mic tone")
-    reference_440 = goertzel(synth(mix_rate, 440, 0.2, mix_rate), mix_rate, 440)
-    reference_880 = goertzel(synth(mix_rate, 880, 0.2, mix_rate), mix_rate, 880)
-    if not tone_audible(mix_samples, mix_rate, 440, reference_440):
-        fail("Mix Mic is missing the mic tone, so the headphone check is vacuous")
-    if not tone_audible(mix_samples, mix_rate, 880, reference_880):
-        fail("Mix Mic is missing the music tone")
-    print("cue-proof: headphone path has the music tone and not the mic tone")
+    print("cue-proof: legacy monitor_headphones publishes no headphone stream")
 finally:
     stop_mix(proc, handle)
-    for play in (mic_play, music_play):
-        if play is not None and play.poll() is None:
-            play.terminate()
-            try:
-                play.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                play.kill()
 
 print("cue-proof: pass")
 PY

@@ -211,7 +211,6 @@ pub struct StripEdit {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
-    pub headphones: bool,
     pub route_to_omamix: bool,
     pub duck_exclude: bool,
     pub mix_minus_exclude: bool,
@@ -269,6 +268,11 @@ pub struct MasterView<'a> {
     pub listen_fill: u32,
     pub listen_rate_fault: bool,
     pub listen_trim_db: f32,
+    pub null_cycles: u64,
+    pub short_cycles: u64,
+    pub nonfinite: u64,
+    pub quantum_changes: u64,
+    pub double_capture: &'a [String],
     pub latency_ms: f32,
     pub sample_rate: u32,
     pub monitor_mix: bool,
@@ -291,6 +295,8 @@ pub struct StripFace<'a> {
     pub scope: Option<&'a Waveform>,
     pub route: Option<RouteState>,
     pub monitor_mix: bool,
+    pub peer_rate: u32,
+    pub graph_rate: u32,
 }
 
 pub fn strip_panel(
@@ -314,7 +320,6 @@ pub fn strip_panel(
         pan: strip.pan,
         mute: strip.mute,
         solo: strip.solo,
-        headphones: strip.monitor_headphones,
         route_to_omamix: strip.route_to_omamix,
         duck_exclude: strip.duck_exclude,
         mix_minus_exclude: strip.mix_minus_exclude,
@@ -331,6 +336,13 @@ pub fn strip_panel(
         ui.vertical(|ui| {
             strip_header(ui, &strip.name, source_muted);
             ui.label(source_label(&strip.source));
+            let peer = omamix_core::capture_warn::peer_rate_line(face.peer_rate, face.graph_rate);
+            if !peer.is_empty() {
+                ui.label(peer);
+            }
+            if matches!(strip.source, SourceKind::Application(_)) {
+                ui.checkbox(&mut edit.route_to_omamix, "Route to omamix");
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 meter_column(ui, meters);
@@ -373,21 +385,15 @@ pub fn strip_panel(
                     edit.remove = true;
                 }
             });
-            if matches!(strip.source, SourceKind::Application(_)) {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut edit.headphones, "Headphones");
-                    ui.checkbox(&mut edit.route_to_omamix, "Route to omamix");
-                });
-                if let Some(state) = route {
-                    ui.label(route_status_line(state));
-                    if state == RouteState::Routed && !monitor_mix {
-                        ui.label(
-                            "Listen is off, so you will not hear this app. Mix Mic still gets it.",
-                        );
-                    }
+            if matches!(strip.source, SourceKind::Application(_))
+                && let Some(state) = route
+            {
+                ui.label(route_status_line(state));
+                if state == RouteState::Routed && !monitor_mix {
+                    ui.label(
+                        "Listen is off, so you will not hear this app. Mix Mic still gets it.",
+                    );
                 }
-            } else {
-                ui.checkbox(&mut edit.headphones, "Headphones");
             }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut edit.duck_exclude, "Exclude");
@@ -534,10 +540,19 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 "xruns {}   listen underruns {}   overruns {}   fill {}",
                 view.xruns, view.listen_underruns, view.listen_overruns, view.listen_fill
             ));
+            ui.label(format!(
+                "null {}   short {}   nonfinite {}   quantum changes {}",
+                view.null_cycles, view.short_cycles, view.nonfinite, view.quantum_changes
+            ));
             if view.listen_rate_fault {
                 ui.label("Listen rate does not match and cannot be resampled");
             }
             sink_picker(ui, &mut edit.monitor_sink, view.sinks);
+            for app in view.double_capture {
+                ui.label(format!(
+                    "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
+                ));
+            }
             for line in listen_lines(
                 edit.monitor_mix,
                 &edit.monitor_sink,
@@ -1177,6 +1192,15 @@ impl FaderInputKind {
         }
     }
 
+    fn home_db(self) -> f32 {
+        match self {
+            FaderInputKind::Channel
+            | FaderInputKind::Trim
+            | FaderInputKind::Listen
+            | FaderInputKind::EqBand => fader::home_db(),
+        }
+    }
+
     fn edit_caption(self, db: f32) -> String {
         match self {
             FaderInputKind::EqBand => format!("{db:.1}"),
@@ -1242,7 +1266,7 @@ fn apply_fader_keys(
         }
     });
     if home {
-        *db = kind.clamp_value(fader::home_db());
+        *db = kind.clamp_value(kind.home_db());
         return;
     }
     if notches == 0 {
@@ -1909,6 +1933,8 @@ mod tests {
                     scope: None,
                     route,
                     monitor_mix,
+                    peer_rate: 0,
+                    graph_rate: 0,
                 },
             );
         });
@@ -1927,7 +1953,7 @@ mod tests {
         );
         let off = paint_strip(&app, None, true);
         assert!(off.contains("Route to omamix"));
-        assert!(off.contains("Headphones"));
+        assert!(!off.contains("Headphones"));
         assert!(!off.contains("moving"));
         assert!(!off.contains("Listen is off"));
         let moving = paint_strip(&app, Some(RouteState::Moving), true);
@@ -2020,6 +2046,11 @@ mod tests {
                     listen_fill: 0,
                     listen_rate_fault: false,
                     listen_trim_db: 0.0,
+                    null_cycles: 0,
+                    short_cycles: 0,
+                    nonfinite: 0,
+                    quantum_changes: 0,
+                    double_capture: &[],
                     latency_ms: 0.0,
                     sample_rate: 48_000,
                     monitor_mix: false,
@@ -2219,6 +2250,11 @@ mod tests {
                     listen_fill: 0,
                     listen_rate_fault: false,
                     listen_trim_db: 6.0,
+                    null_cycles: 0,
+                    short_cycles: 0,
+                    nonfinite: 0,
+                    quantum_changes: 0,
+                    double_capture: &[],
                     latency_ms: 0.0,
                     sample_rate: 48_000,
                     monitor_mix: listen,

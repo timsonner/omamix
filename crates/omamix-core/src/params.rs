@@ -72,7 +72,7 @@ use crate::duck::{DuckControl, DuckFollow};
 use crate::effect::{self, ChainReader, ChainSnap};
 use crate::eq::{EqReader, EqRuntime};
 use crate::fader;
-use crate::graph::{INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB};
+use crate::graph::{FADE_FRAMES, INPUT_GAIN_MAX_DB, INPUT_GAIN_MIN_DB};
 use crate::limit::{LimitReader, LimitRuntime};
 use crate::meter::{self, BlockMeter};
 use crate::nr::{NrBank, NrRuntime};
@@ -517,61 +517,7 @@ pub struct StripBlockInput<'a> {
     pub right: &'a [f32],
 }
 
-pub const CUE_FRAME_CAP: usize = 2048;
-
 const MIX_MINUS_CAP: usize = 16_384;
-
-#[derive(Debug)]
-pub struct CueScratch {
-    mask: u64,
-    frames: usize,
-    left: Box<[f32]>,
-    right: Box<[f32]>,
-}
-
-impl Default for CueScratch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CueScratch {
-    pub fn new() -> Self {
-        let n = STRIP_SLOT_COUNT.saturating_mul(CUE_FRAME_CAP);
-        Self {
-            mask: 0,
-            frames: 0,
-            left: vec![0.0; n].into_boxed_slice(),
-            right: vec![0.0; n].into_boxed_slice(),
-        }
-    }
-
-    pub fn set_mask(&mut self, mask: u64) {
-        self.mask = mask;
-    }
-
-    pub fn frames(&self) -> usize {
-        self.frames
-    }
-
-    fn store(&mut self, slot: usize, frame: usize, left: f32, right: f32) {
-        if slot >= STRIP_SLOT_COUNT || frame >= CUE_FRAME_CAP || self.mask & (1_u64 << slot) == 0 {
-            return;
-        }
-        let index = slot * CUE_FRAME_CAP + frame;
-        self.left[index] = left;
-        self.right[index] = right;
-    }
-
-    pub fn block(&self, slot: usize) -> Option<(&[f32], &[f32])> {
-        if slot >= STRIP_SLOT_COUNT || self.frames == 0 || self.mask & (1_u64 << slot) == 0 {
-            return None;
-        }
-        let start = slot * CUE_FRAME_CAP;
-        let end = start + self.frames.min(CUE_FRAME_CAP);
-        Some((&self.left[start..end], &self.right[start..end]))
-    }
-}
 
 /// Realtime smoother for every slot.
 ///
@@ -601,7 +547,15 @@ pub struct StripMixer {
     chain: ChainSnap,
     nr: NrRuntime,
     sample_rate: u32,
-    cue: Option<CueScratch>,
+    tap_live: [bool; STRIP_SLOT_COUNT],
+    tap_last_l: [f32; STRIP_SLOT_COUNT],
+    tap_last_r: [f32; STRIP_SLOT_COUNT],
+    tap_remain: [u16; STRIP_SLOT_COUNT],
+    tap_null: [u64; STRIP_SLOT_COUNT],
+    tap_short: [u64; STRIP_SLOT_COUNT],
+    tap_nonfinite: [u64; STRIP_SLOT_COUNT],
+    tap_hold: [bool; STRIP_SLOT_COUNT],
+    tap_spent: [bool; STRIP_SLOT_COUNT],
     duck: DuckFollow,
 }
 
@@ -628,25 +582,103 @@ impl StripMixer {
             chain: ChainSnap::standard(),
             nr: NrRuntime::new(sample_rate),
             sample_rate,
-            cue: None,
+            tap_live: [false; STRIP_SLOT_COUNT],
+            tap_last_l: [0.0; STRIP_SLOT_COUNT],
+            tap_last_r: [0.0; STRIP_SLOT_COUNT],
+            tap_remain: [0; STRIP_SLOT_COUNT],
+            tap_null: [0; STRIP_SLOT_COUNT],
+            tap_short: [0; STRIP_SLOT_COUNT],
+            tap_nonfinite: [0; STRIP_SLOT_COUNT],
+            tap_hold: [false; STRIP_SLOT_COUNT],
+            tap_spent: [false; STRIP_SLOT_COUNT],
             duck: DuckFollow::new(),
         }
     }
 
-    pub fn arm_cues(&mut self) {
-        if self.cue.is_none() {
-            self.cue = Some(CueScratch::new());
+    pub fn observe_tap(
+        &mut self,
+        slot: usize,
+        left: Option<&[f32]>,
+        right: Option<&[f32]>,
+        short: bool,
+    ) {
+        if slot >= STRIP_SLOT_COUNT {
+            return;
+        }
+        let left = left.unwrap_or(&[]);
+        let right = right.unwrap_or(&[]);
+        if !left.is_empty() || !right.is_empty() {
+            let mut bad = 0_u64;
+            let n = left.len().max(right.len());
+            for index in 0..n {
+                let sample_l = left.get(index).copied().unwrap_or(0.0);
+                let sample_r = right.get(index).copied().unwrap_or(0.0);
+                if !sample_l.is_finite() || !sample_r.is_finite() {
+                    bad = bad.saturating_add(1);
+                }
+            }
+            self.tap_nonfinite[slot] = self.tap_nonfinite[slot].saturating_add(bad);
+            self.tap_last_l[slot] = left
+                .iter()
+                .rev()
+                .copied()
+                .find(|sample| sample.is_finite())
+                .unwrap_or(0.0);
+            self.tap_last_r[slot] = right
+                .iter()
+                .rev()
+                .copied()
+                .find(|sample| sample.is_finite())
+                .unwrap_or(0.0);
+            self.tap_live[slot] = true;
+            self.tap_remain[slot] = 0;
+            self.tap_hold[slot] = false;
+            self.tap_spent[slot] = false;
+            if short {
+                self.tap_short[slot] = self.tap_short[slot].saturating_add(1);
+            }
+            return;
+        }
+        if self.tap_live[slot] {
+            self.tap_null[slot] = self.tap_null[slot].saturating_add(1);
+            if self.tap_remain[slot] == 0 && !self.tap_spent[slot] {
+                self.tap_remain[slot] = u16::try_from(FADE_FRAMES).unwrap_or(u16::MAX);
+            }
+            self.tap_hold[slot] = self.tap_remain[slot] > 0;
+            if short {
+                self.tap_short[slot] = self.tap_short[slot].saturating_add(1);
+            }
+        } else {
+            self.tap_hold[slot] = false;
         }
     }
 
-    pub fn set_cue_mask(&mut self, mask: u64) {
-        if let Some(cue) = &mut self.cue {
-            cue.set_mask(mask);
-        }
+    pub fn tap_null_cycles(&self, slot: usize) -> u64 {
+        self.tap_null.get(slot).copied().unwrap_or(0)
     }
 
-    pub fn cue_block(&self, slot: usize) -> Option<(&[f32], &[f32])> {
-        self.cue.as_ref().and_then(|cue| cue.block(slot))
+    pub fn tap_short_cycles(&self, slot: usize) -> u64 {
+        self.tap_short.get(slot).copied().unwrap_or(0)
+    }
+
+    pub fn tap_nonfinite(&self, slot: usize) -> u64 {
+        self.tap_nonfinite.get(slot).copied().unwrap_or(0)
+    }
+
+    fn fade_tap(&mut self, slot: usize) -> (f32, f32) {
+        let left = self.tap_remain[slot];
+        if FADE_FRAMES == 0 || left == 0 {
+            self.tap_remain[slot] = 0;
+            self.tap_spent[slot] = true;
+            return (0.0, 0.0);
+        }
+        let gain = f32::from(left) / FADE_FRAMES as f32;
+        let next = left.saturating_sub(1);
+        self.tap_remain[slot] = next;
+        if next == 0 {
+            self.tap_spent[slot] = true;
+        }
+        (self.tap_last_l[slot] * gain, self.tap_last_r[slot] * gain)
     }
 
     /// Copy a published chain. No allocation.
@@ -687,18 +719,18 @@ impl StripMixer {
         self.gains[slot].reset(1.0);
         self.pans[slot].reset(0.0);
         self.pan_key[slot] = f32::NAN;
+        self.tap_live[slot] = false;
+        self.tap_last_l[slot] = 0.0;
+        self.tap_last_r[slot] = 0.0;
+        self.tap_remain[slot] = 0;
+        self.tap_hold[slot] = false;
+        self.tap_spent[slot] = false;
+        self.tap_null[slot] = 0;
+        self.tap_short[slot] = 0;
+        self.tap_nonfinite[slot] = 0;
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
-        let retired = self.nr.take(slot);
-        if let Some(cue) = &mut self.cue
-            && slot < STRIP_SLOT_COUNT
-        {
-            let start = slot * CUE_FRAME_CAP;
-            let end = start + CUE_FRAME_CAP;
-            cue.left[start..end].fill(0.0);
-            cue.right[start..end].fill(0.0);
-        }
-        retired
+        self.nr.take(slot)
     }
 
     pub fn set_nr(&mut self, slot: usize, enabled: bool, mix: f32) {
@@ -840,9 +872,6 @@ impl StripMixer {
         for (slot, kept) in scope_kept.iter_mut().enumerate().take(slots) {
             *kept = scopes.reserve(slot, frames);
         }
-        let cue_mask = self.cue.as_ref().map(|cue| cue.mask).unwrap_or(0);
-        let cue_keep = frames.min(CUE_FRAME_CAP);
-
         self.eq.begin(eq, slots, frames, sample_rate);
         self.comp.begin(comp, slots, frames, sample_rate);
         self.limit.begin(limit, frames, sample_rate);
@@ -884,9 +913,15 @@ impl StripMixer {
                 let gain = self.gains[slot].next(gain_target[slot]);
                 let pan = self.pans[slot].next(pan_target[slot]);
                 let (pan_l, pan_r) = self.balance_for(slot, pan);
-                let (in_l, in_r) = match inputs[slot] {
-                    Some(input) => (sample_at(input.left, frame), sample_at(input.right, frame)),
-                    None => (0.0, 0.0),
+                let (in_l, in_r) = if self.tap_hold[slot] {
+                    self.fade_tap(slot)
+                } else {
+                    match inputs[slot] {
+                        Some(input) => {
+                            (sample_at(input.left, frame), sample_at(input.right, frame))
+                        }
+                        None => (0.0, 0.0),
+                    }
                 };
                 let (in_l, in_r) = self.nr.tick(slot, in_l, in_r);
                 let (in_l, in_r) = self.eq.tick(slot, frame, in_l, in_r);
@@ -918,18 +953,9 @@ impl StripMixer {
                 if frame < scope_kept[slot] {
                     scopes.write_at(slot, frame, y_l, y_r);
                 }
-                if cue_mask & (1_u64 << slot) != 0
-                    && frame < cue_keep
-                    && let Some(cue) = &mut self.cue
-                {
-                    cue.store(slot, frame, y_l, y_r);
-                }
             }
             out_left[frame] = finite_or(left, 0.0);
             out_right[frame] = finite_or(right, 0.0);
-        }
-        if let Some(cue) = &mut self.cue {
-            cue.frames = cue_keep;
         }
 
         self.comp.publish_strips(comp, slots);
@@ -2658,66 +2684,73 @@ mod tests {
     }
 
     #[test]
-    fn headphone_cue_is_that_strips_post_fader_not_the_sum() {
-        let bank = StripParamBank::new();
+    fn a_null_tap_fades_and_counts_one_cycle() {
+        let frames = 128usize;
+        let tone = vec![0.5_f32; frames];
         let mut mixer = StripMixer::new(48_000);
-        mixer.arm_cues();
-        mixer.set_cue_mask(1_u64 << 1);
-        let mic = vec![0.5_f32; 8];
-        let music = vec![0.25_f32; 8];
-        let inputs = [
-            Some(StripBlockInput {
-                left: mic.as_slice(),
-                right: mic.as_slice(),
-            }),
-            Some(StripBlockInput {
-                left: music.as_slice(),
-                right: music.as_slice(),
-            }),
-        ];
-        let mut left = vec![0.0; 8];
-        let mut right = vec![0.0; 8];
+        mixer.observe_tap(0, Some(tone.as_slice()), Some(tone.as_slice()), false);
+        mixer.observe_tap(0, None, None, false);
+        assert_eq!(mixer.tap_null_cycles(0), 1);
+        let bank = StripParamBank::new();
         let meters = StripMeterBank::new();
         let mut scopes = ScopeBank::with_capacity(4);
         let mut eq = EqReader::flat();
         let mut comp = CompReader::bypassed();
         let mut limit = LimitReader::bypassed();
-        mixer.process(
-            &bank,
-            &mut eq,
-            &mut comp,
-            &mut limit,
-            &meters,
-            &mut scopes,
-            &inputs,
-            &mut left,
-            &mut right,
-            48_000,
-        );
-        assert!(mixer.cue_block(0).is_none());
-        let (cue_l, cue_r) = mixer.cue_block(1).unwrap();
-        assert_eq!(cue_l.len(), 8);
-        for (sample, music) in cue_l.iter().zip(music.iter()) {
-            near(*sample, *music, 1.0e-5);
+        mixer.align_to_targets(&bank, 1);
+        let mut left = vec![0.0; frames];
+        let mut right = vec![0.0; frames];
+        let empty: [Option<StripBlockInput<'_>>; 1] = [None];
+        let mut render = |mixer: &mut StripMixer, left: &mut [f32], right: &mut [f32]| {
+            mixer.process(
+                &bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &empty,
+                left,
+                right,
+                48_000,
+            );
+        };
+        render(&mut mixer, &mut left, &mut right);
+        let fade = crate::graph::FADE_FRAMES;
+        let slope = 0.5 / fade as f32;
+        assert!((left[0] - 0.5).abs() < 1.0e-3, "start {}", left[0]);
+        assert!((right[0] - 0.5).abs() < 1.0e-3, "right start {}", right[0]);
+        for pair in left[..fade].windows(2) {
+            let step = pair[0] - pair[1];
+            assert!(
+                (step - slope).abs() < 1.0e-3,
+                "fade step {step} slope {slope}"
+            );
         }
-        for (sample, music) in cue_r.iter().zip(music.iter()) {
-            near(*sample, *music, 1.0e-5);
-        }
-        assert!((cue_l[7] - left[7]).abs() > 0.1);
-        mixer.set_cue_mask(0);
-        mixer.process(
-            &bank,
-            &mut eq,
-            &mut comp,
-            &mut limit,
-            &meters,
-            &mut scopes,
-            &inputs,
-            &mut left,
-            &mut right,
-            48_000,
+        assert!(
+            left[fade..].iter().all(|sample| sample.abs() < 1.0e-4),
+            "tail {}",
+            left[fade]
         );
-        assert!(mixer.cue_block(1).is_none());
+        assert!(right[fade..].iter().all(|sample| sample.abs() < 1.0e-4));
+        mixer.observe_tap(0, None, None, false);
+        assert_eq!(mixer.tap_null_cycles(0), 2);
+        left.fill(1.0);
+        right.fill(1.0);
+        render(&mut mixer, &mut left, &mut right);
+        assert!(
+            left.iter()
+                .chain(right.iter())
+                .all(|sample| sample.abs() < 1.0e-4),
+            "second null restarted at {}",
+            left[0]
+        );
+        mixer.observe_tap(0, Some(tone.as_slice()), Some(tone.as_slice()), false);
+        mixer.observe_tap(0, None, None, false);
+        assert_eq!(mixer.tap_null_cycles(0), 3);
+        render(&mut mixer, &mut left, &mut right);
+        assert!((left[0] - 0.5).abs() < 1.0e-3, "rearm {}", left[0]);
+        assert!(left[fade..].iter().all(|sample| sample.abs() < 1.0e-4));
     }
 
     fn noise_reduction_suite() {

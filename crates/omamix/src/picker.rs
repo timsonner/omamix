@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
-use omamix_core::graph::{Scene, Strip, assign_monitor_sink_on_enable};
+use omamix_core::graph::{Scene, Strip};
 use omamix_core::limit::LimitUpdate;
 use omamix_core::nr::scene_delay_samples;
 use omamix_core::params::StripParamUpdate;
@@ -201,21 +201,6 @@ impl Picker {
         changed
     }
 
-    pub fn set_headphones(&mut self, id: u64, on: bool, now: Instant) -> bool {
-        let changed = self.edit_strip(id, now, |strip| {
-            if strip.monitor_headphones == on {
-                false
-            } else {
-                strip.monitor_headphones = on;
-                true
-            }
-        });
-        if changed && on {
-            assign_monitor_sink_on_enable(&mut self.scene.master);
-        }
-        changed
-    }
-
     pub fn set_route(&mut self, id: u64, on: bool, now: Instant) -> bool {
         self.edit_strip(id, now, |strip| {
             if !matches!(strip.source, SourceKind::Application(_)) || strip.route_to_omamix == on {
@@ -406,6 +391,33 @@ impl Picker {
         }
         self.touch(now);
         true
+    }
+
+    pub fn mark_route_cue_strip(&mut self) {
+        if let Some(strip) = self
+            .scene
+            .strips
+            .iter_mut()
+            .find(|strip| matches!(strip.source, SourceKind::Application(_)))
+        {
+            strip.route_to_omamix = true;
+            return;
+        }
+        let id = self
+            .scene
+            .strips
+            .iter()
+            .map(|strip| strip.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut strip = Strip::new(
+            id,
+            "player",
+            SourceKind::Application(omamix_core::route::RouteKey::new("player", "player")),
+        );
+        strip.route_to_omamix = true;
+        self.scene.strips.insert(0, strip);
     }
 
     /// Chain delay in milliseconds at `sample_rate` and `quantum`.
@@ -1476,22 +1488,14 @@ mod tests {
     }
 
     #[test]
-    fn enabling_monitor_or_headphones_picks_the_default_sink_once() {
-        let (mut picker, id, now) = one_strip();
+    fn enabling_listen_leaves_an_empty_sink_empty() {
+        let (mut picker, _id, now) = one_strip();
         assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_mix(true, now));
         assert!(picker.scene().master.monitor_mix);
         assert!(picker.scene().master.monitor_sink.is_empty());
         assert!(picker.set_monitor_sink("desk", now));
         assert_eq!(picker.scene().master.monitor_sink, "desk");
-        assert!(picker.set_headphones(id, true, now));
-        assert!(picker.scene().strips[0].monitor_headphones);
-        assert_eq!(picker.scene().master.monitor_sink, "desk");
-        assert!(picker.set_monitor_sink("", now));
-        assert!(picker.scene().master.monitor_sink.is_empty());
-        assert!(picker.set_headphones(id, false, now));
-        assert!(picker.set_headphones(id, true, now));
-        assert_eq!(picker.scene().master.monitor_sink, "default");
         assert!(picker.is_dirty());
     }
 

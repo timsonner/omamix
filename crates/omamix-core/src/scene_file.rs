@@ -464,7 +464,7 @@ struct StripDocument {
     pan: f32,
     #[serde(default = "default_enabled")]
     enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     monitor_headphones: bool,
     #[serde(default)]
     route_to_omamix: bool,
@@ -851,7 +851,7 @@ impl StripDocument {
             solo: strip.solo,
             pan: finite_pan(strip.pan),
             enabled: strip.enabled,
-            monitor_headphones: strip.monitor_headphones,
+            monitor_headphones: false,
             route_to_omamix: strip.route_to_omamix,
             eq_enabled: strip.eq_enabled,
             eq: EqDocument::from_settings(strip.eq),
@@ -877,7 +877,7 @@ impl StripDocument {
         strip.solo = self.solo;
         strip.pan = finite_pan(self.pan);
         strip.enabled = self.enabled;
-        strip.monitor_headphones = self.monitor_headphones;
+        let _ = self.monitor_headphones;
         strip.route_to_omamix = self.route_to_omamix;
         strip.eq_enabled = self.eq_enabled;
         strip.eq = self.eq.into_settings();
@@ -968,7 +968,6 @@ mod tests {
         device.solo = true;
         device.pan = -0.5;
         device.enabled = false;
-        device.monitor_headphones = true;
         device.eq_enabled = true;
         device.eq.set_hpf_enabled(true);
         assert!(device.eq.set_band(1, -6.0));
@@ -1139,6 +1138,29 @@ role = \"app:player:player-bin\"
         assert_eq!(scene.master.listen_trim_db(), 0.0);
         let bare = scene_from_toml("version = 1\nname = \"old\"\n").unwrap();
         assert_eq!(bare.master.listen_trim_db(), 0.0);
+    }
+
+    #[test]
+    fn an_old_scene_with_the_headphones_flag_loads_and_spawns_no_cue() {
+        let text = r#"
+version = 1
+name = "old"
+[[strips]]
+role = "app:player:player"
+name = "player"
+monitor_headphones = true
+"#;
+        let scene = scene_from_toml(text).unwrap();
+        assert_eq!(scene.strips.len(), 1);
+        assert!(!scene.strips[0].route_to_omamix);
+        let saved = scene_to_toml(&scene).unwrap();
+        assert!(!saved.contains("monitor_headphones"));
+        assert!(!saved.contains("cue_trim_db"));
+        for output in scene.owned_outputs() {
+            for (_, value) in crate::graph::owned_output_properties(&output) {
+                assert!(!value.contains("headphone"), "{value}");
+            }
+        }
     }
 
     #[test]
