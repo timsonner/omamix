@@ -1831,6 +1831,11 @@ fn reset_slot_atomics(shared: &ProcessShared, slot: usize) {
     shared.nr.reset_slot(slot);
     shared.strip_meters.reset_slot(slot);
     shared.scopes.request_discard(slot);
+    if slot < MAX_TAP_PORTS {
+        shared.null_cycles[slot].store(0, Ordering::Relaxed);
+        shared.short_cycles[slot].store(0, Ordering::Relaxed);
+        shared.nonfinite[slot].store(0, Ordering::Relaxed);
+    }
 }
 
 unsafe extern "C" fn on_param_changed(
@@ -2613,6 +2618,52 @@ mod tests {
         let (peak, rms) = shared.strip_meters.load(1);
         assert!(peak.is_infinite() && peak.is_sign_negative());
         assert!(rms.is_infinite() && rms.is_sign_negative());
+    }
+
+    #[test]
+    fn retired_tap_counters_leave_the_published_total() {
+        let (shared, mut eq, mut comp, _limit, _chain) = ProcessShared::pair();
+        shared.null_cycles[2].store(7, Ordering::Relaxed);
+        shared.short_cycles[2].store(6, Ordering::Relaxed);
+        shared.nonfinite[2].store(5, Ordering::Relaxed);
+        prepare_tap_slot(&shared, &mut eq, &mut comp, 2);
+        assert_eq!(shared.null_cycles[2].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.short_cycles[2].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.nonfinite[2].load(Ordering::Relaxed), 0);
+        shared.null_cycles[0].store(5, Ordering::Relaxed);
+        shared.short_cycles[0].store(4, Ordering::Relaxed);
+        shared.nonfinite[0].store(3, Ordering::Relaxed);
+        shared.null_cycles[1].store(9, Ordering::Relaxed);
+        shared.short_cycles[1].store(8, Ordering::Relaxed);
+        shared.nonfinite[1].store(7, Ordering::Relaxed);
+        let keep = std::ptr::without_provenance_mut::<c_void>(0x41);
+        shared.inputs_fl[0].store(keep, Ordering::Release);
+        shared.inputs_fr[0].store(keep, Ordering::Release);
+        shared.inputs_fl[1].store(keep, Ordering::Release);
+        shared.inputs_fr[1].store(keep, Ordering::Release);
+        shared.input_count.store(2, Ordering::Release);
+        let mut job = ClearJob {
+            shared: &shared,
+            slot: 1,
+            fl: ptr::null_mut(),
+            fr: ptr::null_mut(),
+            retired_nr: ptr::null_mut(),
+        };
+        let rc = unsafe {
+            clear_tap_slot(
+                ptr::null_mut(),
+                false,
+                0,
+                ptr::null(),
+                0,
+                (&mut job as *mut ClearJob).cast(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(shared.input_count.load(Ordering::Acquire), 1);
+        assert_eq!(shared.null_cycles_total(), 5);
+        assert_eq!(shared.short_cycles_total(), 4);
+        assert_eq!(shared.nonfinite_total(), 3);
     }
 
     #[test]

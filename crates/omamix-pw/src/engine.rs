@@ -887,6 +887,7 @@ fn pw_thread(
             sink_seen: false,
             default_source: None,
             default_sink: None,
+            listen_target: None,
             configured_source: None,
             configured_seen: false,
             settle_round: 0,
@@ -1393,6 +1394,7 @@ struct LoopInner {
     sink_seen: bool,
     default_source: Option<String>,
     default_sink: Option<String>,
+    listen_target: Option<String>,
     configured_source: Option<String>,
     configured_seen: bool,
     settle_round: u8,
@@ -1768,7 +1770,12 @@ fn double_capture_of(inner: &LoopInner) -> Vec<String> {
             }
         })
         .collect();
-    let listen_name = inner.scene.master.monitor_sink.clone();
+    let setting = inner.scene.master.monitor_sink.clone();
+    let listen_name = if setting.trim() == graph::MONITOR_SINK_DEFAULT {
+        inner.listen_target.clone().unwrap_or_default()
+    } else {
+        setting
+    };
     let listen_sink = if listen_name.is_empty() {
         None
     } else {
@@ -4313,6 +4320,11 @@ fn reconcile_cue_links(
         MonitorLink::None => None,
         MonitorLink::Node(name) => Some(name),
     };
+    let armed = {
+        let inner = shared.inner.borrow();
+        monitor_stream_wanted(inner.scene.master.monitor_mix, setting)
+    };
+    shared.inner.borrow_mut().listen_target = if armed { want_name.clone() } else { None };
     let sink_id = {
         let inner = shared.inner.borrow();
         want_name
@@ -5142,6 +5154,7 @@ mod source_prop_tests {
                 sink_seen: false,
                 default_source: None,
                 default_sink: None,
+                listen_target: None,
                 configured_source: None,
                 configured_seen: false,
                 settle_round: 3,
@@ -5767,6 +5780,134 @@ mod source_prop_tests {
             .unwrap();
         assert_eq!(speaker.form_factor, "speaker");
         assert_eq!(speaker.device_id, "out-1");
+    }
+
+    fn playback(name: &str) -> NodeRec {
+        NodeRec {
+            identity: NodeIdentity {
+                node_name: name.into(),
+                media_class: "Audio/Sink".into(),
+                ..NodeIdentity::default()
+            },
+            bound: true,
+            level: None,
+            logged_muted: None,
+            props_polls: 0,
+        }
+    }
+
+    fn input_stream(binary: &str, app: &str, capture_sink: bool, target: &str) -> NodeRec {
+        NodeRec {
+            identity: NodeIdentity {
+                media_class: "Stream/Input/Audio".into(),
+                binary: binary.into(),
+                application_name: app.into(),
+                client_id: Some(4),
+                capture_sink,
+                target_object: target.into(),
+                ..NodeIdentity::default()
+            },
+            bound: true,
+            level: None,
+            logged_muted: None,
+            props_polls: 0,
+        }
+    }
+
+    #[test]
+    fn default_listen_token_warns_on_the_locked_sink() {
+        let mut scene = Scene::empty("mix");
+        scene.master.monitor_mix = true;
+        scene.master.monitor_sink = "default".into();
+        let (shared, _) = harness(scene);
+        let shared = Rc::new(shared);
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.default_sink = Some("room-out".into());
+            inner.mix_mic_node = Some(3);
+            inner.nodes.insert(7, playback("room-out"));
+            inner.nodes.insert(3, capture("omamix.mix-mic", true));
+            inner
+                .nodes
+                .insert(11, input_stream("recorder", "Recorder", true, "room-out"));
+            inner
+                .nodes
+                .insert(12, input_stream("recorder", "Recorder", false, ""));
+            inner.edges.insert(
+                1,
+                LinkEdge {
+                    output_node: 3,
+                    input_node: 12,
+                },
+            );
+            inner.link_ports.insert(1, (1, 1));
+        }
+        let cues = Rc::new(RefCell::new(CueKeep::new()));
+        reconcile_cue_links(&shared, &cues, "default", Some("room-out"));
+        assert_eq!(
+            shared.inner.borrow().listen_target.as_deref(),
+            Some("room-out")
+        );
+        let hits = double_capture_of(&shared.inner.borrow());
+        assert_eq!(hits, vec!["Recorder".to_string()]);
+
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.nodes.insert(7, playback("room-out"));
+            inner
+                .nodes
+                .insert(21, input_stream("recorder", "Recorder", false, ""));
+            inner.nodes.remove(&11);
+            inner.ports.insert(
+                40,
+                PortRec {
+                    node_id: 7,
+                    port_id: Some(4),
+                    direction: "out".into(),
+                    name: "monitor_FL".into(),
+                    channel: String::new(),
+                },
+            );
+            inner.edges.insert(
+                2,
+                LinkEdge {
+                    output_node: 7,
+                    input_node: 21,
+                },
+            );
+            inner.link_ports.insert(2, (4, 1));
+        }
+        let hits = double_capture_of(&shared.inner.borrow());
+        assert_eq!(hits, vec!["Recorder".to_string()]);
+
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.scene.master.monitor_sink = "room-out".into();
+            inner.listen_target = None;
+        }
+        let hits = double_capture_of(&shared.inner.borrow());
+        assert_eq!(hits, vec!["Recorder".to_string()]);
+
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.scene.master.monitor_mix = false;
+            inner.scene.master.monitor_sink = "default".into();
+        }
+        reconcile_cue_links(&shared, &cues, "default", Some("room-out"));
+        assert!(shared.inner.borrow().listen_target.is_none());
+        let hits = double_capture_of(&shared.inner.borrow());
+        assert!(hits.is_empty(), "{hits:?}");
+
+        {
+            let mut inner = shared.inner.borrow_mut();
+            inner.scene.master.monitor_mix = true;
+            inner.nodes.insert(7, playback("default"));
+            inner
+                .nodes
+                .insert(11, input_stream("recorder", "Recorder", true, "default"));
+        }
+        let hits = double_capture_of(&shared.inner.borrow());
+        assert!(hits.is_empty(), "{hits:?}");
     }
 
     #[test]

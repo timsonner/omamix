@@ -555,6 +555,7 @@ pub struct StripMixer {
     tap_short: [u64; STRIP_SLOT_COUNT],
     tap_nonfinite: [u64; STRIP_SLOT_COUNT],
     tap_hold: [bool; STRIP_SLOT_COUNT],
+    tap_spent: [bool; STRIP_SLOT_COUNT],
     duck: DuckFollow,
 }
 
@@ -589,6 +590,7 @@ impl StripMixer {
             tap_short: [0; STRIP_SLOT_COUNT],
             tap_nonfinite: [0; STRIP_SLOT_COUNT],
             tap_hold: [false; STRIP_SLOT_COUNT],
+            tap_spent: [false; STRIP_SLOT_COUNT],
             duck: DuckFollow::new(),
         }
     }
@@ -631,6 +633,7 @@ impl StripMixer {
             self.tap_live[slot] = true;
             self.tap_remain[slot] = 0;
             self.tap_hold[slot] = false;
+            self.tap_spent[slot] = false;
             if short {
                 self.tap_short[slot] = self.tap_short[slot].saturating_add(1);
             }
@@ -638,10 +641,10 @@ impl StripMixer {
         }
         if self.tap_live[slot] {
             self.tap_null[slot] = self.tap_null[slot].saturating_add(1);
-            if self.tap_remain[slot] == 0 {
+            if self.tap_remain[slot] == 0 && !self.tap_spent[slot] {
                 self.tap_remain[slot] = u16::try_from(FADE_FRAMES).unwrap_or(u16::MAX);
             }
-            self.tap_hold[slot] = FADE_FRAMES > 0;
+            self.tap_hold[slot] = self.tap_remain[slot] > 0;
             if short {
                 self.tap_short[slot] = self.tap_short[slot].saturating_add(1);
             }
@@ -666,10 +669,15 @@ impl StripMixer {
         let left = self.tap_remain[slot];
         if FADE_FRAMES == 0 || left == 0 {
             self.tap_remain[slot] = 0;
+            self.tap_spent[slot] = true;
             return (0.0, 0.0);
         }
         let gain = f32::from(left) / FADE_FRAMES as f32;
-        self.tap_remain[slot] = left.saturating_sub(1);
+        let next = left.saturating_sub(1);
+        self.tap_remain[slot] = next;
+        if next == 0 {
+            self.tap_spent[slot] = true;
+        }
         (self.tap_last_l[slot] * gain, self.tap_last_r[slot] * gain)
     }
 
@@ -716,6 +724,7 @@ impl StripMixer {
         self.tap_last_r[slot] = 0.0;
         self.tap_remain[slot] = 0;
         self.tap_hold[slot] = false;
+        self.tap_spent[slot] = false;
         self.tap_null[slot] = 0;
         self.tap_short[slot] = 0;
         self.tap_nonfinite[slot] = 0;
@@ -2692,27 +2701,56 @@ mod tests {
         let mut left = vec![0.0; frames];
         let mut right = vec![0.0; frames];
         let empty: [Option<StripBlockInput<'_>>; 1] = [None];
-        mixer.process(
-            &bank,
-            &mut eq,
-            &mut comp,
-            &mut limit,
-            &meters,
-            &mut scopes,
-            &empty,
-            &mut left,
-            &mut right,
-            48_000,
-        );
-        let slope = 0.5 / crate::graph::FADE_FRAMES as f32;
+        let mut render = |mixer: &mut StripMixer, left: &mut [f32], right: &mut [f32]| {
+            mixer.process(
+                &bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &empty,
+                left,
+                right,
+                48_000,
+            );
+        };
+        render(&mut mixer, &mut left, &mut right);
+        let fade = crate::graph::FADE_FRAMES;
+        let slope = 0.5 / fade as f32;
         assert!((left[0] - 0.5).abs() < 1.0e-3, "start {}", left[0]);
-        for pair in left.windows(2) {
+        assert!((right[0] - 0.5).abs() < 1.0e-3, "right start {}", right[0]);
+        for pair in left[..fade].windows(2) {
+            let step = pair[0] - pair[1];
             assert!(
-                (pair[1] - pair[0]).abs() <= slope + 1.0e-4,
-                "step {}",
-                (pair[1] - pair[0]).abs()
+                (step - slope).abs() < 1.0e-3,
+                "fade step {step} slope {slope}"
             );
         }
+        assert!(
+            left[fade..].iter().all(|sample| sample.abs() < 1.0e-4),
+            "tail {}",
+            left[fade]
+        );
+        assert!(right[fade..].iter().all(|sample| sample.abs() < 1.0e-4));
+        mixer.observe_tap(0, None, None, false);
+        assert_eq!(mixer.tap_null_cycles(0), 2);
+        left.fill(1.0);
+        right.fill(1.0);
+        render(&mut mixer, &mut left, &mut right);
+        assert!(
+            left.iter()
+                .chain(right.iter())
+                .all(|sample| sample.abs() < 1.0e-4),
+            "second null restarted at {}",
+            left[0]
+        );
+        mixer.observe_tap(0, Some(tone.as_slice()), Some(tone.as_slice()), false);
+        mixer.observe_tap(0, None, None, false);
+        assert_eq!(mixer.tap_null_cycles(0), 3);
+        render(&mut mixer, &mut left, &mut right);
+        assert!((left[0] - 0.5).abs() < 1.0e-3, "rearm {}", left[0]);
+        assert!(left[fade..].iter().all(|sample| sample.abs() < 1.0e-4));
     }
 
     fn noise_reduction_suite() {
