@@ -34,6 +34,14 @@ pub fn hint(response: Response, control: Control) -> Response {
     response.on_hover_text(text).on_disabled_hover_text(text)
 }
 
+pub fn hint_enabled(response: Response, control: Control) -> Response {
+    #[cfg(test)]
+    REGISTERED.with(|set| {
+        set.borrow_mut().insert(control);
+    });
+    response.on_hover_text(tooltip(control))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Control {
     HeaderMic,

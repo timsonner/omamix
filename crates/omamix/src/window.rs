@@ -1618,6 +1618,7 @@ impl eframe::App for WindowHost {
             short_cycles: self.short_cycles,
             nonfinite: self.nonfinite,
             quantum_changes: self.quantum_changes,
+            quantum: self.quantum,
             double_capture: &self.double_capture,
             limit_ceiling_db: self.picker.scene().master.limit.ceiling_db(),
             limit_lookahead_ms: self.picker.scene().master.limit.lookahead_ms(),

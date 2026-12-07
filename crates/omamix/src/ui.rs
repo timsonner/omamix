@@ -1,6 +1,6 @@
 use crate::help::{
-    self, Control, HEADER_MIC_OFF, HEADER_MIC_ON, HOVER_LINE, MASTER_FADER_TITLE, hint, label,
-    tooltip,
+    self, Control, HEADER_MIC_OFF, HEADER_MIC_ON, HOVER_LINE, MASTER_FADER_TITLE, hint,
+    hint_enabled, label, tooltip,
 };
 use eframe::egui;
 use omamix_core::Strip;
@@ -273,6 +273,7 @@ pub struct MasterView<'a> {
     pub short_cycles: u64,
     pub nonfinite: u64,
     pub quantum_changes: u64,
+    pub quantum: u32,
     pub double_capture: &'a [String],
     pub latency_ms: f32,
     pub sample_rate: u32,
@@ -632,8 +633,12 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             }
             hint(
                 ui.label(format!(
-                    "null {}   short {}   nonfinite {}   quantum changes {}",
-                    view.null_cycles, view.short_cycles, view.nonfinite, view.quantum_changes
+                    "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
+                    view.null_cycles,
+                    view.short_cycles,
+                    view.nonfinite,
+                    view.quantum_changes,
+                    view.quantum
                 )),
                 Control::TapCounters,
             );
@@ -861,16 +866,15 @@ fn eq_controls(
             Control::HighPass,
         );
         let slider_w = ui.available_width().max(80.0);
-        let hpf_on = edit.hpf_enabled;
-        let cutoff = ui.add_enabled_ui(hpf_on, |ui| {
+        hint_enabled(
             ui.add_sized(
                 [slider_w, ui.spacing().interact_size.y],
                 egui::Slider::new(&mut edit.hpf_hz, HPF_MIN_HZ..=HPF_MAX_HZ)
                     .suffix(" Hz")
                     .text(label(Control::HighPassCutoff)),
-            )
-        });
-        hint(cutoff.inner, Control::HighPassCutoff);
+            ),
+            Control::HighPassCutoff,
+        );
     });
     ui.horizontal(|ui| {
         for (index, hz) in EQ_BAND_HZ.iter().enumerate() {
@@ -2451,6 +2455,7 @@ mod tests {
                     short_cycles: 0,
                     nonfinite: 0,
                     quantum_changes: 0,
+                    quantum: 0,
                     double_capture: &[],
                     latency_ms: 0.0,
                     sample_rate: 48_000,
@@ -2651,6 +2656,7 @@ mod tests {
                     short_cycles: 0,
                     nonfinite: 0,
                     quantum_changes: 0,
+                    quantum: 0,
                     double_capture: &[],
                     latency_ms: 0.0,
                     sample_rate: 48_000,
@@ -3421,6 +3427,7 @@ mod tests {
                     short_cycles: 0,
                     nonfinite: 0,
                     quantum_changes: 0,
+                    quantum: 0,
                     double_capture: &apps,
                     latency_ms: 1.5,
                     sample_rate: 48_000,
@@ -3828,5 +3835,46 @@ sidechain = "default"
         near(again.strips[0].fader_db, -4.0);
         assert!(again.master.publish_mix_minus);
         assert_eq!(again.ducking.sidechain(), "default");
+    }
+
+    fn press_at(time: f64, pos: egui::Pos2, pressed: bool) -> egui::RawInput {
+        let mut raw = wide_raw(time, Some(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        raw
+    }
+
+    fn drop_frame(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn high_pass_cutoff_edits_while_the_filter_is_off() {
+        let ctx = egui::Context::default();
+        let mut edit = eq_edit(false, omamix_core::eq::EqSettings::flat(48_000));
+        assert!(!edit.hpf_enabled);
+        let start = edit.hpf_hz;
+        let laid = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            eq_controls(ui, 1, &mut edit, 48_000, EqLayout::Strip);
+        });
+        let value = text_center(&laid, " Hz").expect("cutoff readout");
+        drop_frame(laid);
+        drop_frame(ctx.run_ui(press_at(0.1, value, true), |ui| {
+            eq_controls(ui, 1, &mut edit, 48_000, EqLayout::Strip);
+        }));
+        let dragged = value + egui::vec2(160.0, 0.0);
+        drop_frame(ctx.run_ui(wide_raw(0.2, Some(dragged)), |ui| {
+            eq_controls(ui, 1, &mut edit, 48_000, EqLayout::Strip);
+        }));
+        assert!(
+            (edit.hpf_hz - start).abs() > 1.0,
+            "cutoff stayed {start}, got {}",
+            edit.hpf_hz
+        );
+        assert!(!edit.hpf_enabled);
     }
 }
