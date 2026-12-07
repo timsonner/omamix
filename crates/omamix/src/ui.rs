@@ -1,3 +1,7 @@
+use crate::help::{
+    self, Control, HEADER_MIC_OFF, HEADER_MIC_ON, HOVER_LINE, MASTER_FADER_TITLE, hint, label,
+    tooltip,
+};
 use eframe::egui;
 use omamix_core::Strip;
 use omamix_core::comp::{
@@ -118,8 +122,6 @@ impl StripMeters {
     }
 }
 
-pub const HEADER_MIC_OFF: &str = "Mic mute";
-pub const HEADER_MIC_ON: &str = "Mic muted";
 pub const HEADER_MIC_PICK: &str = "pick the mic strip's M";
 
 pub struct HeaderMic {
@@ -146,13 +148,16 @@ pub fn header_mic_control(ui: &mut egui::Ui, mic: &HeaderMic) -> Option<bool> {
 
 fn header_mic_widget(ui: &mut egui::Ui, mic: &HeaderMic) -> (Option<bool>, egui::Response) {
     if !mic.note.is_empty() {
-        let response = ui.add_enabled(false, egui::Button::new(HEADER_MIC_OFF));
+        let response = hint(
+            ui.add_enabled(false, egui::Button::new(HEADER_MIC_OFF)),
+            Control::HeaderMic,
+        );
         ui.label(&mic.note);
         return (None, response);
     }
     let mut mute = mic.mute;
-    let label = if mute { HEADER_MIC_ON } else { HEADER_MIC_OFF };
-    let response = ui.toggle_value(&mut mute, label);
+    let caption = if mute { HEADER_MIC_ON } else { HEADER_MIC_OFF };
+    let response = hint(ui.toggle_value(&mut mute, caption), Control::HeaderMic);
     let next = if response.changed() { Some(mute) } else { None };
     (next, response)
 }
@@ -262,10 +267,6 @@ pub struct MasterView<'a> {
     pub limit_reduction_db: f32,
     pub limit_ceiling_db: f32,
     pub limit_lookahead_ms: f32,
-    pub xruns: u64,
-    pub listen_underruns: u64,
-    pub listen_overruns: u64,
-    pub listen_fill: u32,
     pub listen_rate_fault: bool,
     pub listen_trim_db: f32,
     pub null_cycles: u64,
@@ -297,6 +298,7 @@ pub struct StripFace<'a> {
     pub monitor_mix: bool,
     pub peer_rate: u32,
     pub graph_rate: u32,
+    pub show_duck_tooltip: bool,
 }
 
 pub fn strip_panel(
@@ -338,40 +340,52 @@ pub fn strip_panel(
             ui.label(source_label(&strip.source));
             let peer = omamix_core::capture_warn::peer_rate_line(face.peer_rate, face.graph_rate);
             if !peer.is_empty() {
-                ui.label(peer);
+                hint(ui.label(peer), Control::PeerRate);
             }
             if matches!(strip.source, SourceKind::Application(_)) {
-                ui.checkbox(&mut edit.route_to_omamix, "Route to omamix");
+                hint(
+                    ui.checkbox(&mut edit.route_to_omamix, label(Control::RouteToOmamix)),
+                    Control::RouteToOmamix,
+                );
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                meter_column(ui, meters);
+                meter_column(ui, meters, Control::StripMeter);
                 ui.vertical(|ui| {
-                    ui.label("level");
-                    let response = db_fader(ui, &mut edit.fader_db);
+                    hint(ui.label(label(Control::StripLevel)), Control::StripLevel);
+                    let response = hint(db_fader(ui, &mut edit.fader_db), Control::StripLevel);
                     fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
                 ui.vertical(|ui| {
-                    ui.label("trim");
-                    let response = trim_fader(ui, &mut edit.trim_db);
+                    hint(ui.label(label(Control::StripTrim)), Control::StripTrim);
+                    let response = hint(trim_fader(ui, &mut edit.trim_db), Control::StripTrim);
                     fader_db_readout(ui, &mut edit.trim_db, &response, FaderInputKind::Trim);
                 });
             });
-            ui.label(format!(
-                "peak {}  rms {}",
-                format_db(meters.peak.peak_db()),
-                format_db(meters.rms_db)
-            ));
+            hint(
+                ui.label(format!(
+                    "peak {}  rms {}",
+                    format_db(meters.peak.peak_db()),
+                    format_db(meters.rms_db)
+                )),
+                Control::StripMeter,
+            );
             if show_scope {
-                ui.label("scope");
-                scope_plot(ui, scope, STRIP_PANEL_MIN_WIDTH - 16.0, 64.0);
+                hint(ui.label("scope"), Control::StripWave);
+                hint(
+                    scope_plot(ui, scope, STRIP_PANEL_MIN_WIDTH - 16.0, 64.0),
+                    Control::StripWave,
+                );
             }
             ui.horizontal(|ui| {
-                ui.label("pan");
-                let pan_resp = ui.add(
-                    egui::Slider::new(&mut edit.pan, -1.0..=1.0)
-                        .step_by(0.05)
-                        .show_value(false),
+                hint(ui.label(label(Control::Pan)), Control::Pan);
+                let pan_resp = hint(
+                    ui.add(
+                        egui::Slider::new(&mut edit.pan, -1.0..=1.0)
+                            .step_by(0.05)
+                            .show_value(false),
+                    ),
+                    Control::Pan,
                 );
                 if pan_resp.double_clicked() {
                     edit.pan = 0.0;
@@ -379,54 +393,80 @@ pub fn strip_panel(
                 ui.label(format_pan(edit.pan));
             });
             ui.horizontal(|ui| {
-                ui.toggle_value(&mut edit.mute, "M");
-                ui.toggle_value(&mut edit.solo, "S");
-                if ui.button("Remove").clicked() {
+                hint(
+                    ui.toggle_value(&mut edit.mute, label(Control::Mute)),
+                    Control::Mute,
+                );
+                hint(
+                    ui.toggle_value(&mut edit.solo, label(Control::Solo)),
+                    Control::Solo,
+                );
+                if hint(ui.button(label(Control::RemoveStrip)), Control::RemoveStrip).clicked() {
                     edit.remove = true;
                 }
             });
             if matches!(strip.source, SourceKind::Application(_))
                 && let Some(state) = route
             {
-                ui.label(route_status_line(state));
+                hint(ui.label(route_status_line(state)), Control::RouteStatus);
                 if state == RouteState::Routed && !monitor_mix {
-                    ui.label(
-                        "Listen is off, so you will not hear this app. Mix Mic still gets it.",
+                    hint(
+                        ui.label(tooltip(Control::RouteSilent)),
+                        Control::RouteSilent,
                     );
                 }
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut edit.duck_exclude, "Exclude");
-                ui.checkbox(&mut edit.mix_minus_exclude, "Exclude from mix minus");
+                let duck = hint(
+                    ui.checkbox(&mut edit.duck_exclude, label(Control::DuckExclude)),
+                    Control::DuckExclude,
+                );
+                if face.show_duck_tooltip {
+                    show_forced_tooltip(ui, &duck, Control::DuckExclude);
+                }
+                hint(
+                    ui.checkbox(&mut edit.mix_minus_exclude, label(Control::MixMinusExclude)),
+                    Control::MixMinusExclude,
+                );
             });
-            let effects =
-                egui::CollapsingHeader::new("Effects").id_salt(("strip-effects", strip.id.0));
+            let effects = egui::CollapsingHeader::new(label(Control::Effects))
+                .id_salt(("strip-effects", strip.id.0));
             let effects = if expand_effects {
                 effects.default_open(true)
             } else {
                 effects
             };
-            effects.show(ui, |ui| {
+            let shown = effects.show(ui, |ui| {
                 ui.set_min_width(420.0);
-                ui.checkbox(&mut edit.nr.enabled, "Noise reduction");
+                hint(
+                    ui.checkbox(&mut edit.nr.enabled, label(Control::NoiseReduction)),
+                    Control::NoiseReduction,
+                );
                 ui.horizontal(|ui| {
-                    ui.label("mix");
-                    ui.add(
-                        egui::Slider::new(&mut edit.nr.mix, 0.0..=1.0)
-                            .step_by(0.05)
-                            .fixed_decimals(2),
+                    hint(ui.label(label(Control::NrAmount)), Control::NrAmount);
+                    hint(
+                        ui.add(
+                            egui::Slider::new(&mut edit.nr.mix, 0.0..=1.0)
+                                .step_by(0.05)
+                                .fixed_decimals(2),
+                        ),
+                        Control::NrAmount,
                     );
                 });
                 eq_controls(ui, strip.id.0, &mut edit.eq, sample_rate, EqLayout::Strip);
                 comp_controls(ui, strip.id.0, &mut edit.comp);
-                ui.label(format!("gain reduction {}", format_db(reduction_db)));
+                hint(
+                    ui.label(format!("gain reduction {}", format_db(reduction_db))),
+                    Control::StripGainReduction,
+                );
             });
+            hint(shown.header_response, Control::Effects);
         });
     });
     edit
 }
 
-fn sink_picker(ui: &mut egui::Ui, sink: &mut String, sinks: &[ListedSink]) {
+fn sink_picker(ui: &mut egui::Ui, sink: &mut String, sinks: &[ListedSink]) -> egui::Response {
     let caption = sink_caption(sink, sinks);
     egui::ComboBox::from_id_salt("monitor-sink")
         .selected_text(caption)
@@ -441,15 +481,16 @@ fn sink_picker(ui: &mut egui::Ui, sink: &mut String, sinks: &[ListedSink]) {
                 *sink = "default".to_string();
             }
             for item in sinks {
-                let label = sink_label(item);
+                let item_label = sink_label(item);
                 if ui
-                    .selectable_label(sink == &item.node_name, label)
+                    .selectable_label(sink == &item.node_name, item_label)
                     .clicked()
                 {
                     *sink = item.node_name.clone();
                 }
             }
-        });
+        })
+        .response
 }
 
 fn sink_label(sink: &ListedSink) -> String {
@@ -520,38 +561,60 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.strong("Master");
-                ui.checkbox(&mut edit.show_lufs, "LUFS");
-                ui.checkbox(&mut edit.show_scope, "Scope");
-                ui.checkbox(&mut edit.publish_mix_minus, "Mix minus");
+                hint(
+                    ui.checkbox(&mut edit.show_lufs, label(Control::Lufs)),
+                    Control::Lufs,
+                );
+                hint(
+                    ui.checkbox(&mut edit.show_scope, label(Control::Scope)),
+                    Control::Scope,
+                );
+                hint(
+                    ui.checkbox(&mut edit.publish_mix_minus, label(Control::MixMinus)),
+                    Control::MixMinus,
+                );
             });
             if edit.publish_mix_minus {
-                ui.label("Point the call app at Mix Minus, not Mix Mic.");
+                hint(
+                    ui.label("Point the call app at Mix Minus, not Mix Mic."),
+                    Control::MixMinus,
+                );
             }
-            ui.checkbox(&mut edit.monitor_mix, "Listen");
-            ui.label("listen level");
-            let response = listen_fader(ui, &mut edit.listen_trim_db);
+            hint(
+                ui.checkbox(&mut edit.monitor_mix, label(Control::Listen)),
+                Control::Listen,
+            );
+            ui.horizontal(|ui| {
+                hint(ui.label(label(Control::ListenOn)), Control::ListenOn);
+                hint(
+                    sink_picker(ui, &mut edit.monitor_sink, view.sinks),
+                    Control::ListenOn,
+                );
+            });
+            hint(
+                ui.label(label(Control::ListenVolume)),
+                Control::ListenVolume,
+            );
+            let response = hint(listen_fader(ui, &mut edit.listen_trim_db), Control::ListenVolume);
             fader_db_readout(
                 ui,
                 &mut edit.listen_trim_db,
                 &response,
                 FaderInputKind::Listen,
             );
-            ui.label(format!(
-                "xruns {}   listen underruns {}   overruns {}   fill {}",
-                view.xruns, view.listen_underruns, view.listen_overruns, view.listen_fill
-            ));
-            ui.label(format!(
-                "null {}   short {}   nonfinite {}   quantum changes {}",
-                view.null_cycles, view.short_cycles, view.nonfinite, view.quantum_changes
-            ));
             if view.listen_rate_fault {
-                ui.label("Listen rate does not match and cannot be resampled");
+                hint(
+                    ui.label("Listen rate does not match and cannot be resampled"),
+                    Control::ListenRateFault,
+                );
             }
-            sink_picker(ui, &mut edit.monitor_sink, view.sinks);
             for app in view.double_capture {
-                ui.label(format!(
-                    "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
-                ));
+                hint(
+                    ui.label(format!(
+                        "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
+                    )),
+                    Control::DoubleCapture,
+                );
             }
             for line in listen_lines(
                 edit.monitor_mix,
@@ -561,33 +624,47 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 view.catalog,
                 view.default_source,
             ) {
-                ui.label(line);
+                if let Some(control) = help::listen_line_control(&line) {
+                    hint(ui.label(line), control);
+                } else {
+                    ui.label(line);
+                }
             }
+            hint(
+                ui.label(format!(
+                    "null {}   short {}   nonfinite {}   quantum changes {}",
+                    view.null_cycles, view.short_cycles, view.nonfinite, view.quantum_changes
+                )),
+                Control::TapCounters,
+            );
             duck_controls(ui, &mut edit.duck, view.sidechains);
-            ui.label("mix");
+            hint(ui.label(MASTER_FADER_TITLE), Control::MasterLevel);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                meter_column(ui, view.meters);
+                meter_column(ui, view.meters, Control::MasterMeter);
                 ui.vertical(|ui| {
-                    ui.label("level");
-                    let response = db_fader(ui, &mut edit.fader_db);
+                    hint(ui.label(label(Control::MasterLevel)), Control::MasterLevel);
+                    let response = hint(db_fader(ui, &mut edit.fader_db), Control::MasterLevel);
                     fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
             });
-            ui.label(format!(
-                "peak {}  rms {}",
-                format_db(view.meters.peak.peak_db()),
-                format_db(view.meters.rms_db)
-            ));
+            hint(
+                ui.label(format!(
+                    "peak {}  rms {}",
+                    format_db(view.meters.peak.peak_db()),
+                    format_db(view.meters.rms_db)
+                )),
+                Control::MasterMeter,
+            );
             if view.show_lufs && lufs_readout(ui, view.loudness) {
                 edit.reset_integrated = true;
             }
             if view.show_scope {
-                ui.label("scope");
+                hint(ui.label("scope"), Control::MasterWave);
                 let width = ui.available_width();
-                scope_plot(ui, view.scope, width, 48.0);
+                hint(scope_plot(ui, view.scope, width, 48.0), Control::MasterWave);
             }
-            egui::CollapsingHeader::new("EQ")
+            let eq_section = egui::CollapsingHeader::new(label(Control::MasterEq))
                 .id_salt("master-eq")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -599,17 +676,23 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                         EqLayout::Master,
                     );
                 });
-            ui.label("Chain");
+            hint(eq_section.header_response, Control::MasterEq);
+            hint(ui.label("Chain"), Control::ChainHeading);
             chain_rows(ui, view.chain, &mut edit.chain);
-            ui.label(format!("latency {:.1} ms", view.latency_ms));
+            hint(
+                ui.label(format!("latency {:.1} ms", view.latency_ms)),
+                Control::Latency,
+            );
             comp_controls(ui, u64::MAX - 1, &mut edit.comp);
-            ui.label(format!(
-                "gain reduction {} / {}",
-                format_db(view.comp_reduction_db),
-                format_db(view.limit_reduction_db)
-            ));
+            hint(
+                ui.label(format!(
+                    "gain reduction {} / {}",
+                    format_db(view.comp_reduction_db),
+                    format_db(view.limit_reduction_db)
+                )),
+                Control::MasterGainReduction,
+            );
             limit_controls(ui, u64::MAX - 2, &mut edit.limit);
-            ui.label(format!("xruns {}", view.xruns));
         });
     });
     edit
@@ -656,61 +739,71 @@ pub fn duck_sidechain_choices(strips: &[Strip]) -> Vec<DuckChoice> {
 
 fn duck_controls(ui: &mut egui::Ui, edit: &mut DuckEdit, choices: &[DuckChoice]) {
     ui.push_id("ducking", |ui| {
-        ui.checkbox(&mut edit.enabled, "Ducking");
+        hint(
+            ui.checkbox(&mut edit.enabled, label(Control::Ducking)),
+            Control::Ducking,
+        );
         let caption = choices
             .iter()
             .find(|choice| choice.role == edit.sidechain)
             .map(|choice| choice.label.as_str())
             .unwrap_or("Auto");
         ui.horizontal(|ui| {
-            ui.label("Sidechain");
-            egui::ComboBox::from_id_salt("duck-sidechain")
-                .selected_text(caption)
-                .show_ui(ui, |ui| {
-                    for choice in choices {
-                        if ui
-                            .selectable_label(edit.sidechain == choice.role, choice.label.as_str())
-                            .clicked()
-                        {
-                            edit.sidechain = choice.role.clone();
+            hint(ui.label(label(Control::DuckTrigger)), Control::DuckTrigger);
+            hint(
+                egui::ComboBox::from_id_salt("duck-sidechain")
+                    .selected_text(caption)
+                    .show_ui(ui, |ui| {
+                        for choice in choices {
+                            if ui
+                                .selectable_label(
+                                    edit.sidechain == choice.role,
+                                    choice.label.as_str(),
+                                )
+                                .clicked()
+                            {
+                                edit.sidechain = choice.role.clone();
+                            }
                         }
-                    }
-                });
+                    })
+                    .response,
+                Control::DuckTrigger,
+            );
         });
         range_slider(
             ui,
-            "threshold",
             &mut edit.threshold_db,
             DUCK_THRESHOLD_MIN_DB..=DUCK_THRESHOLD_MAX_DB,
             " dB",
+            Control::DuckThreshold,
         );
         range_slider(
             ui,
-            "depth",
             &mut edit.depth_db,
             DUCK_DEPTH_MIN_DB..=DUCK_DEPTH_MAX_DB,
             " dB",
+            Control::DuckDepth,
         );
         range_slider(
             ui,
-            "attack",
             &mut edit.attack_ms,
             DUCK_ATTACK_MIN_MS..=DUCK_ATTACK_MAX_MS,
             " ms",
+            Control::DuckAttack,
         );
         range_slider(
             ui,
-            "release",
             &mut edit.release_ms,
             DUCK_RELEASE_MIN_MS..=DUCK_RELEASE_MAX_MS,
             " ms",
+            Control::DuckRelease,
         );
         range_slider(
             ui,
-            "hold",
             &mut edit.hold_ms,
             DUCK_HOLD_MIN_MS..=DUCK_HOLD_MAX_MS,
             " ms",
+            Control::DuckHold,
         );
     });
 }
@@ -754,29 +847,42 @@ fn eq_controls(
         EqLayout::Master => (MASTER_EQ_BAND_WIDTH, MASTER_EQ_FADER_WIDTH),
     };
     ui.horizontal(|ui| {
-        ui.checkbox(&mut edit.enabled, "EQ");
-        if ui.button("Flat").clicked() {
+        hint(
+            ui.checkbox(&mut edit.enabled, label(Control::Eq)),
+            Control::Eq,
+        );
+        if hint(ui.button(label(Control::Flat)), Control::Flat).clicked() {
             edit.reset = true;
         }
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut edit.hpf_enabled, "High-pass");
-        let slider_w = ui.available_width().max(80.0);
-        ui.add_sized(
-            [slider_w, ui.spacing().interact_size.y],
-            egui::Slider::new(&mut edit.hpf_hz, HPF_MIN_HZ..=HPF_MAX_HZ)
-                .suffix(" Hz")
-                .text("cutoff"),
+        hint(
+            ui.checkbox(&mut edit.hpf_enabled, label(Control::HighPass)),
+            Control::HighPass,
         );
+        let slider_w = ui.available_width().max(80.0);
+        let hpf_on = edit.hpf_enabled;
+        let cutoff = ui.add_enabled_ui(hpf_on, |ui| {
+            ui.add_sized(
+                [slider_w, ui.spacing().interact_size.y],
+                egui::Slider::new(&mut edit.hpf_hz, HPF_MIN_HZ..=HPF_MAX_HZ)
+                    .suffix(" Hz")
+                    .text(label(Control::HighPassCutoff)),
+            )
+        });
+        hint(cutoff.inner, Control::HighPassCutoff);
     });
     ui.horizontal(|ui| {
         for (index, hz) in EQ_BAND_HZ.iter().enumerate() {
             ui.push_id((salt, index), |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(band_w);
-                    ui.label(band_caption(*hz));
+                    hint(ui.label(band_caption(*hz)), Control::EqBand);
                     let inactive = EqSettings::flat(sample_rate).band_disabled(index);
-                    let response = band_fader(ui, &mut edit.bands[index], !inactive, fader_w);
+                    let response = hint(
+                        band_fader(ui, &mut edit.bands[index], !inactive, fader_w),
+                        Control::EqBand,
+                    );
                     fader_eq_readout(ui, &mut edit.bands[index], &response);
                 });
             });
@@ -827,32 +933,42 @@ fn band_fader(ui: &mut egui::Ui, db: &mut f32, active: bool, width: f32) -> egui
     }
     let focused = active && response.has_focus();
     paint_fader(ui, rect, *db, EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB, focused);
-    response.on_hover_text(FADER_INPUT_HINT)
+    response
 }
 
 fn limit_controls(ui: &mut egui::Ui, salt: u64, edit: &mut LimitEdit) {
     ui.push_id(("limit", salt), |ui| {
-        ui.label("Limiter");
+        hint(ui.label("Limiter"), Control::LimiterHeading);
         range_slider(
             ui,
-            "ceiling",
             &mut edit.ceiling_db,
             LIMIT_CEILING_MIN_DB..=LIMIT_CEILING_MAX_DB,
             " dBTP",
+            Control::LimitCeiling,
         );
         range_slider(
             ui,
-            "lookahead",
             &mut edit.lookahead_ms,
             LIMIT_LOOKAHEAD_MIN_MS..=LIMIT_LOOKAHEAD_MAX_MS,
             " ms",
+            Control::LimitLookahead,
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("ceiling default").clicked() {
+            if hint(
+                ui.button(label(Control::ResetCeiling)),
+                Control::ResetCeiling,
+            )
+            .clicked()
+            {
                 edit.ceiling_db = LIMIT_CEILING_DEFAULT_DB;
             }
-            if ui.button("lookahead default").clicked() {
+            if hint(
+                ui.button(label(Control::ResetLookahead)),
+                Control::ResetLookahead,
+            )
+            .clicked()
+            {
                 edit.lookahead_ms = LIMIT_LOOKAHEAD_DEFAULT_MS;
             }
         });
@@ -861,53 +977,63 @@ fn limit_controls(ui: &mut egui::Ui, salt: u64, edit: &mut LimitEdit) {
 
 fn comp_controls(ui: &mut egui::Ui, salt: u64, edit: &mut CompEdit) {
     ui.push_id(("comp", salt), |ui| {
-        ui.checkbox(&mut edit.enabled, "Compressor");
+        hint(
+            ui.checkbox(&mut edit.enabled, label(Control::Compressor)),
+            Control::Compressor,
+        );
         range_slider(
             ui,
-            "threshold",
             &mut edit.threshold_db,
             COMP_THRESHOLD_MIN_DB..=COMP_THRESHOLD_MAX_DB,
             " dB",
+            Control::CompThreshold,
         );
         range_slider(
             ui,
-            "ratio",
             &mut edit.ratio,
             COMP_RATIO_MIN..=COMP_RATIO_MAX,
             ":1",
+            Control::CompRatio,
         );
         range_slider(
             ui,
-            "attack",
             &mut edit.attack_ms,
             COMP_ATTACK_MIN_MS..=COMP_ATTACK_MAX_MS,
             " ms",
+            Control::CompAttack,
         );
         range_slider(
             ui,
-            "release",
             &mut edit.release_ms,
             COMP_RELEASE_MIN_MS..=COMP_RELEASE_MAX_MS,
             " ms",
+            Control::CompRelease,
         );
         range_slider(
             ui,
-            "makeup",
             &mut edit.makeup_db,
             COMP_MAKEUP_MIN_DB..=COMP_MAKEUP_MAX_DB,
             " dB",
+            Control::CompMakeup,
         );
     });
 }
 
 fn range_slider(
     ui: &mut egui::Ui,
-    name: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
+    control: Control,
 ) {
-    ui.add(egui::Slider::new(value, range).text(name).suffix(suffix));
+    hint(
+        ui.add(
+            egui::Slider::new(value, range)
+                .text(label(control))
+                .suffix(suffix),
+        ),
+        control,
+    );
 }
 
 fn chain_rows(ui: &mut egui::Ui, chain: &MasterChain, edit: &mut ChainEdit) {
@@ -917,13 +1043,18 @@ fn chain_rows(ui: &mut egui::Ui, chain: &MasterChain, edit: &mut ChainEdit) {
         ui.push_id(("chain", index), |ui| {
             ui.horizontal(|ui| {
                 if index < edit.bypass.len() {
-                    ui.checkbox(&mut edit.bypass[index], "bypass");
+                    hint(
+                        ui.checkbox(&mut edit.bypass[index], label(Control::ChainBypass)),
+                        Control::ChainBypass,
+                    );
                 }
                 ui.label(blocks[index].kind_id());
-                if up_ok && ui.button("Up").clicked() {
+                if up_ok && hint(ui.button(label(Control::ChainUp)), Control::ChainUp).clicked() {
                     edit.move_up = Some(index);
                 }
-                if down_ok && ui.button("Down").clicked() {
+                if down_ok
+                    && hint(ui.button(label(Control::ChainDown)), Control::ChainDown).clicked()
+                {
                     edit.move_down = Some(index);
                 }
             });
@@ -938,29 +1069,47 @@ fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) -> bool {
     };
     let mut reset = false;
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "M {} LUFS",
-            loudness::format_lufs(reading.momentary_lufs)
-        ));
-        ui.label(format!(
-            "S {} LUFS",
-            loudness::format_lufs(reading.short_term_lufs)
-        ));
-        ui.label(format!("I {integrated} LUFS"));
+        hint(
+            ui.label(format!(
+                "M {} LUFS",
+                loudness::format_lufs(reading.momentary_lufs)
+            )),
+            Control::LufsReading,
+        );
+        hint(
+            ui.label(format!(
+                "S {} LUFS",
+                loudness::format_lufs(reading.short_term_lufs)
+            )),
+            Control::LufsReading,
+        );
+        hint(
+            ui.label(format!("I {integrated} LUFS")),
+            Control::LufsReading,
+        );
     });
     ui.horizontal(|ui| {
-        ui.label(format!("peak {}", format_db(reading.peak_db)));
-        if ui.small_button("Reset I").clicked() {
+        hint(
+            ui.label(format!("peak {}", format_db(reading.peak_db))),
+            Control::LufsReading,
+        );
+        if hint(
+            ui.small_button(label(Control::ResetIntegrated)),
+            Control::ResetIntegrated,
+        )
+        .clicked()
+        {
             reset = true;
         }
     });
     reset
 }
 
-fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) {
+fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) -> egui::Response {
     let width = width.max(80.0).min(ui.available_width().max(80.0));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     paint_scope(ui, rect, wave);
+    response
 }
 
 fn paint_scope(ui: &egui::Ui, rect: egui::Rect, wave: &Waveform) {
@@ -1021,10 +1170,12 @@ fn paint_scope(ui: &egui::Ui, rect: egui::Rect, wave: &Waveform) {
     );
 }
 
-fn meter_column(ui: &mut egui::Ui, meters: &StripMeters) {
+fn meter_column(ui: &mut egui::Ui, meters: &StripMeters, control: Control) {
     ui.vertical(|ui| {
-        ui.label("meter");
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 220.0), egui::Sense::hover());
+        hint(ui.label("meter"), control);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(18.0, 220.0), egui::Sense::hover());
+        hint(response, control);
         paint_meter(ui, rect, meters.rms_db, meters.peak.peak_db());
     });
 }
@@ -1063,6 +1214,7 @@ fn meter_y(rect: egui::Rect, db: f32) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
+#[cfg(test)]
 pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type. Faders set this strip's level in Mix Mic. Use Mix Mic as the microphone in OBS or Chrome.";
 
 pub(crate) const NOBODY_LISTENING: &str = "Mix Mic: nobody listening. Faders shape Mix Mic, which OBS and Chrome can use as a microphone. Turn on Listen to hear it.";
@@ -1322,18 +1474,18 @@ fn db_type_popup(
         .show(&ctx, |ui| {
             ui.set_min_width(140.0);
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.label("Type dB");
+                hint(ui.label(label(Control::TypeDb)), Control::TypeDb);
                 let mut text = ui.ctx().data_mut(|data| {
                     data.get_temp_mut_or_insert_with(text_id, || kind.edit_caption(*db))
                         .clone()
                 });
-                let edit = ui.text_edit_singleline(&mut text);
+                let edit = hint(ui.text_edit_singleline(&mut text), Control::TypeDb);
                 ui.ctx()
                     .data_mut(|data| *data.get_temp_mut_or_default::<String>(text_id) = text);
-                if ui.button("OK").clicked() {
+                if hint(ui.button(label(Control::TypeOk)), Control::TypeOk).clicked() {
                     pending.commit = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if hint(ui.button(label(Control::TypeCancel)), Control::TypeCancel).clicked() {
                     pending.cancel = true;
                 }
                 if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -1375,7 +1527,7 @@ fn fader_db_readout(
     kind: FaderInputKind,
 ) {
     let caption = kind.edit_caption(*db);
-    let readout = ui.selectable_label(false, caption);
+    let readout = hint(ui.selectable_label(false, caption), Control::DbReadout);
     if readout.clicked() {
         ui.ctx().data_mut(|data| {
             *data.get_temp_mut_or_default::<bool>(anchor.id.with("db_type")) = true;
@@ -1386,7 +1538,7 @@ fn fader_db_readout(
 
 fn fader_eq_readout(ui: &mut egui::Ui, db: &mut f32, anchor: &egui::Response) {
     let caption = format!("{:.1}", *db);
-    let readout = ui.selectable_label(false, caption);
+    let readout = hint(ui.selectable_label(false, caption), Control::DbReadout);
     if readout.clicked() {
         ui.ctx().data_mut(|data| {
             *data.get_temp_mut_or_default::<bool>(anchor.id.with("db_type")) = true;
@@ -1423,7 +1575,7 @@ fn db_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, FADER_MIN_DB, FADER_MAX_DB, focused);
     db_type_open_on_ctrl(ui, &response);
-    response.on_hover_text(FADER_INPUT_HINT)
+    response
 }
 
 fn listen_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
@@ -1455,7 +1607,7 @@ fn listen_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
         focused,
     );
     db_type_open_on_ctrl(ui, &response);
-    response.on_hover_text(FADER_INPUT_HINT)
+    response
 }
 
 fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
@@ -1483,7 +1635,7 @@ fn trim_fader(ui: &mut egui::Ui, db: &mut f32) -> egui::Response {
     let focused = response.has_focus();
     paint_fader(ui, rect, *db, INPUT_GAIN_MIN_DB, INPUT_GAIN_MAX_DB, focused);
     db_type_open_on_ctrl(ui, &response);
-    response.on_hover_text(FADER_INPUT_HINT)
+    response
 }
 
 fn allocate_fader(ui: &mut egui::Ui, height: f32) -> (egui::Rect, egui::Response) {
@@ -1604,7 +1756,7 @@ pub fn setup_panel(ui: &mut egui::Ui, view: SetupView<'_>) -> SetupAction {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width(column);
-            ui.strong("Microphone");
+            hint(ui.strong("Microphone"), Control::SetupMic);
             let default_device = view
                 .default_source
                 .and_then(|name| view.captures.iter().find(|device| device.node_name == name));
@@ -1622,49 +1774,65 @@ pub fn setup_panel(ui: &mut egui::Ui, view: SetupView<'_>) -> SetupAction {
                 }
                 None => "Default source".to_string(),
             };
-            ui.radio_value(&mut view.state.mic, MicChoice::Default, default_label);
+            hint(
+                ui.radio_value(&mut view.state.mic, MicChoice::Default, default_label),
+                Control::SetupMic,
+            );
             for device in view.captures {
                 let shares = omamix_core::device_role::shares_device_id(
                     &device.device_id,
                     sink_ids.iter().copied(),
                 );
                 let role = setup::device_role_label(device, true, shares);
-                let label = setup::entry_label(role, &device.description, &device.node_name);
-                ui.radio_value(
-                    &mut view.state.mic,
-                    MicChoice::Device(device.node_name.clone()),
-                    label,
+                let caption = setup::entry_label(role, &device.description, &device.node_name);
+                hint(
+                    ui.radio_value(
+                        &mut view.state.mic,
+                        MicChoice::Device(device.node_name.clone()),
+                        caption,
+                    ),
+                    Control::SetupMic,
                 );
             }
         });
         ui.vertical(|ui| {
             ui.set_max_width(column);
-            ui.strong("Listen output");
+            hint(ui.strong("Listen output"), Control::SetupListen);
             for device in view.sinks {
                 let shares = omamix_core::device_role::shares_device_id(
                     &device.device_id,
                     capture_ids.iter().copied(),
                 );
                 let role = setup::device_role_label(device, false, shares);
-                let label = setup::entry_label(role, &device.description, &device.node_name);
-                ui.radio_value(&mut view.state.sink, Some(device.node_name.clone()), label);
+                let caption = setup::entry_label(role, &device.description, &device.node_name);
+                hint(
+                    ui.radio_value(
+                        &mut view.state.sink,
+                        Some(device.node_name.clone()),
+                        caption,
+                    ),
+                    Control::SetupListen,
+                );
             }
-            ui.radio_value(
-                &mut view.state.sink,
-                Some("default".to_string()),
-                "Default sink",
+            hint(
+                ui.radio_value(
+                    &mut view.state.sink,
+                    Some("default".to_string()),
+                    "Default sink",
+                ),
+                Control::SetupListen,
             );
         });
     });
     let notice = setup::setup_notice(view.state, view.captures, view.sinks, view.default_source);
     if notice.combo {
-        ui.label(HARDWARE_MONITOR_HINT);
+        hint_line(ui, HARDWARE_MONITOR_HINT);
     }
     if notice.speaker {
-        ui.label(SPEAKER_WARNING);
+        hint_line(ui, SPEAKER_WARNING);
     }
     if notice.hfp {
-        ui.label(BLUETOOTH_HFP_WARNING);
+        hint_line(ui, BLUETOOTH_HFP_WARNING);
     }
     ui.add_space(8.0);
     let sink_ready = view
@@ -1673,25 +1841,33 @@ pub fn setup_panel(ui: &mut egui::Ui, view: SetupView<'_>) -> SetupAction {
         .as_ref()
         .is_some_and(|sink| !sink.is_empty());
     ui.add_enabled_ui(sink_ready, |ui| {
-        ui.checkbox(
-            &mut view.state.listen,
-            "Turn Listen on for the chosen output",
+        hint(
+            ui.checkbox(&mut view.state.listen, label(Control::SetupListenOn)),
+            Control::SetupListenOn,
         );
     });
     if !sink_ready {
         view.state.listen = false;
     }
-    ui.checkbox(&mut view.state.other_desktop, "Add other desktop audio");
-    ui.checkbox(
-        &mut view.state.highpass,
-        "High-pass the microphone at 80 Hz",
+    hint(
+        ui.checkbox(&mut view.state.other_desktop, label(Control::SetupOther)),
+        Control::SetupOther,
+    );
+    hint(
+        ui.checkbox(&mut view.state.highpass, label(Control::SetupHighpass)),
+        Control::SetupHighpass,
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if ui.button("Confirm").clicked() {
+        if hint(
+            ui.button(label(Control::SetupConfirm)),
+            Control::SetupConfirm,
+        )
+        .clicked()
+        {
             action.confirm = true;
         }
-        if ui.button("Skip").clicked() {
+        if hint(ui.button(label(Control::SetupSkip)), Control::SetupSkip).clicked() {
             action.skip = true;
         }
     });
@@ -1704,8 +1880,234 @@ pub fn setup_panel(ui: &mut egui::Ui, view: SetupView<'_>) -> SetupAction {
     action
 }
 
+fn hint_line(ui: &mut egui::Ui, line: &str) {
+    if let Some(control) = help::listen_line_control(line) {
+        hint(ui.label(line), control);
+    } else {
+        ui.label(line);
+    }
+}
+
+fn show_forced_tooltip(ui: &egui::Ui, response: &egui::Response, control: Control) {
+    let text = tooltip(control);
+    let ctx = ui.ctx().clone();
+    egui::Area::new(response.id.with("forced-tip"))
+        .fixed_pos(response.rect.left_bottom() + egui::vec2(0.0, 4.0))
+        .order(egui::Order::Tooltip)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(280.0);
+                ui.label(text);
+            });
+        });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarSource {
+    Default,
+    Listed(usize),
+    Other,
+}
+
+pub(crate) struct WindowBar<'a> {
+    pub engine: &'a str,
+    pub attached: bool,
+    pub mic: &'a HeaderMic,
+    pub xruns: u64,
+    pub detail: &'a str,
+    pub mix_count: &'a str,
+    pub listen_underruns: u64,
+    pub listen_overruns: u64,
+    pub listen_fill: u32,
+    pub null_cycles: u64,
+    pub short_cycles: u64,
+    pub nonfinite: u64,
+    pub quantum_changes: u64,
+    pub quantum: u32,
+    pub double_capture: &'a [String],
+    pub nobody: Option<&'a str>,
+    pub routed: Option<&'a str>,
+    pub retarget_note: &'a str,
+    pub save_note: &'a str,
+    pub preset_name: &'a mut String,
+    pub preset_names: &'a [String],
+    pub preset_pick: usize,
+    pub preset_note: &'a str,
+    pub source_caption: &'a str,
+    pub source_labels: &'a [String],
+    pub source: BarSource,
+}
+
+pub(crate) struct WindowBarEdit {
+    pub mic_mute: Option<bool>,
+    pub save_preset: bool,
+    pub load_preset: bool,
+    pub refresh_presets: bool,
+    pub preset_pick: usize,
+    pub refresh_sources: bool,
+    pub add_strip: bool,
+    pub source: BarSource,
+}
+
+pub(crate) fn window_bar(ui: &mut egui::Ui, bar: WindowBar<'_>) -> WindowBarEdit {
+    let mut edit = WindowBarEdit {
+        mic_mute: None,
+        save_preset: false,
+        load_preset: false,
+        refresh_presets: false,
+        preset_pick: bar.preset_pick,
+        refresh_sources: false,
+        add_strip: false,
+        source: bar.source,
+    };
+    ui.horizontal(|ui| {
+        ui.heading("omamix");
+        hint(ui.label(format!("engine: {}", bar.engine)), Control::Engine);
+        edit.mic_mute = header_mic_control(ui, bar.mic);
+        if bar.attached {
+            hint(ui.label("mode: attached"), Control::Attached);
+        }
+        hint(ui.label(format!("xruns {}", bar.xruns)), Control::Xruns);
+        ui.separator();
+        ui.label(bar.detail);
+        hint(ui.label(bar.mix_count), Control::MixMicClients);
+    });
+    hint(
+        ui.label(format!(
+            "listen underruns {}   overruns {}   fill {}",
+            bar.listen_underruns, bar.listen_overruns, bar.listen_fill
+        )),
+        Control::ListenCounters,
+    );
+    hint(
+        ui.label(format!(
+            "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
+            bar.null_cycles, bar.short_cycles, bar.nonfinite, bar.quantum_changes, bar.quantum
+        )),
+        Control::TapCounters,
+    );
+    for app in bar.double_capture {
+        hint(
+            ui.label(format!(
+                "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
+            )),
+            Control::DoubleCapture,
+        );
+    }
+    if let Some(text) = bar.nobody {
+        hint(ui.label(text), Control::NobodyListening);
+    }
+    if let Some(text) = bar.routed {
+        hint(ui.label(text), Control::RoutedApps);
+    }
+    if !bar.retarget_note.is_empty() {
+        ui.label(bar.retarget_note);
+    }
+    if !bar.save_note.is_empty() {
+        ui.label(bar.save_note);
+    }
+    ui.horizontal(|ui| {
+        hint(ui.label(label(Control::PresetName)), Control::PresetName);
+        hint(
+            ui.text_edit_singleline(bar.preset_name),
+            Control::PresetName,
+        );
+        if hint(ui.button(label(Control::SavePreset)), Control::SavePreset).clicked() {
+            edit.save_preset = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        let caption = bar
+            .preset_names
+            .get(bar.preset_pick)
+            .map(String::as_str)
+            .unwrap_or(label(Control::PresetList));
+        hint(
+            egui::ComboBox::from_id_salt("preset-picker")
+                .selected_text(caption)
+                .show_ui(ui, |ui| {
+                    for (index, name) in bar.preset_names.iter().enumerate() {
+                        if ui
+                            .selectable_label(bar.preset_pick == index, name.as_str())
+                            .clicked()
+                        {
+                            edit.preset_pick = index;
+                        }
+                    }
+                })
+                .response,
+            Control::PresetList,
+        );
+        if hint(ui.button(label(Control::LoadPreset)), Control::LoadPreset).clicked() {
+            edit.load_preset = true;
+        }
+        if hint(
+            ui.button(label(Control::RefreshPresets)),
+            Control::RefreshPresets,
+        )
+        .clicked()
+        {
+            edit.refresh_presets = true;
+        }
+    });
+    if !bar.preset_note.is_empty() {
+        ui.label(bar.preset_note);
+    }
+    ui.separator();
+    ui.label(HOVER_LINE);
+    ui.horizontal(|ui| {
+        if hint(
+            ui.button(label(Control::RefreshSources)),
+            Control::RefreshSources,
+        )
+        .clicked()
+        {
+            edit.refresh_sources = true;
+        }
+        hint(ui.label(label(Control::Source)), Control::Source);
+        let selected = bar.source;
+        hint(
+            egui::ComboBox::from_id_salt("source-picker")
+                .selected_text(bar.source_caption)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(selected == BarSource::Default, "Default source")
+                        .clicked()
+                    {
+                        edit.source = BarSource::Default;
+                    }
+                    for (index, caption) in bar.source_labels.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                selected == BarSource::Listed(index),
+                                caption.as_str(),
+                            )
+                            .clicked()
+                        {
+                            edit.source = BarSource::Listed(index);
+                        }
+                    }
+                    if ui
+                        .selectable_label(selected == BarSource::Other, "other desktop")
+                        .clicked()
+                    {
+                        edit.source = BarSource::Other;
+                    }
+                })
+                .response,
+            Control::Source,
+        );
+        if hint(ui.button(label(Control::AddStrip)), Control::AddStrip).clicked() {
+            edit.add_strip = true;
+        }
+    });
+    edit
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -1935,6 +2337,7 @@ mod tests {
                     monitor_mix,
                     peer_rate: 0,
                     graph_rate: 0,
+                    show_duck_tooltip: false,
                 },
             );
         });
@@ -2000,7 +2403,8 @@ mod tests {
             SourceKind::Application(RouteKey::new("call", "call")),
         );
         let app_text = paint_strip(&app, None, true);
-        assert!(app_text.contains("Exclude from mix minus"));
+        assert!(app_text.contains("Leave out of Mix Minus"));
+        assert!(app_text.contains("Don't duck"));
         let device = omamix_core::Strip::new(
             2,
             "mic",
@@ -2008,9 +2412,10 @@ mod tests {
                 node_name: "mic-node".into(),
             },
         );
-        assert!(paint_strip(&device, None, true).contains("Exclude from mix minus"));
+        assert!(paint_strip(&device, None, true).contains("Leave out of Mix Minus"));
         let off = paint_master(true, "", &[], &[], &[], None);
-        assert!(off.contains("Mix minus"));
+        assert!(off.contains("Mix Minus for calls"));
+        assert!(!off.contains("Calls"));
         assert!(!off.contains("Point the call app at Mix Minus, not Mix Mic."));
         let meters = StripMeters::silent();
         let chain = omamix_core::effect::MasterChain::default();
@@ -2040,10 +2445,6 @@ mod tests {
                     limit_reduction_db: 0.0,
                     limit_ceiling_db: -1.0,
                     limit_lookahead_ms: 5.0,
-                    xruns: 0,
-                    listen_underruns: 0,
-                    listen_overruns: 0,
-                    listen_fill: 0,
                     listen_rate_fault: false,
                     listen_trim_db: 0.0,
                     null_cycles: 0,
@@ -2071,7 +2472,7 @@ mod tests {
         });
         let on = painted(&output);
         output.textures_delta.clear();
-        assert!(on.contains("Mix minus"));
+        assert!(on.contains("Mix Minus for calls"));
         assert!(on.contains("Point the call app at Mix Minus, not Mix Mic."));
     }
 
@@ -2244,10 +2645,6 @@ mod tests {
                     limit_reduction_db: 0.0,
                     limit_ceiling_db: -1.0,
                     limit_lookahead_ms: 5.0,
-                    xruns: 0,
-                    listen_underruns: 0,
-                    listen_overruns: 0,
-                    listen_fill: 0,
                     listen_rate_fault: false,
                     listen_trim_db: 6.0,
                     null_cycles: 0,
@@ -2292,8 +2689,9 @@ mod tests {
             None,
         );
         assert!(combo.contains("Listen"));
-        assert!(combo.contains("listen level"));
-        assert!(combo.contains("listen underruns"));
+        assert!(combo.contains("Listen volume"));
+        assert!(combo.contains("Listen on"));
+        assert!(!combo.contains("listen underruns"));
         assert!(!combo.contains("Monitor mix"));
         assert!(combo.contains("Listening on Combo headphones (combo-sink)"));
         assert!(combo.contains(super::HARDWARE_MONITOR_HINT));
@@ -2695,5 +3093,740 @@ mod tests {
         assert!(after_add.contains("speaker-sink"));
         assert!(after_add.contains("Headphones"));
         assert!(!after_add.contains(super::SPEAKER_WARNING));
+    }
+
+    fn wide_raw(time: f64, pointer: Option<egui::Pos2>) -> egui::RawInput {
+        let mut events = Vec::new();
+        if let Some(pos) = pointer {
+            events.push(egui::Event::PointerMoved(pos));
+        }
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1600.0, 2400.0),
+            )),
+            time: Some(time),
+            events,
+            viewport_id: egui::ViewportId::ROOT,
+            ..Default::default()
+        }
+    }
+
+    fn finish(mut output: egui::FullOutput) -> String {
+        let text = painted(&output);
+        output.textures_delta.clear();
+        text
+    }
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| walk(shape, needle))
+                }
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    fn assert_controls(got: &BTreeSet<Control>, expected: &[Control]) {
+        let want: BTreeSet<Control> = expected.iter().copied().collect();
+        let missing: Vec<Control> = want.difference(got).copied().collect();
+        let extra: Vec<Control> = got.difference(&want).copied().collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "missing {missing:?}\nextra {extra:?}"
+        );
+    }
+
+    fn near(left: f32, right: f32) {
+        assert!((left - right).abs() < 0.001, "{left} vs {right}");
+    }
+
+    const HEADER_CONTROLS: &[Control] = &[
+        Control::HeaderMic,
+        Control::PresetName,
+        Control::SavePreset,
+        Control::PresetList,
+        Control::LoadPreset,
+        Control::RefreshPresets,
+        Control::RefreshSources,
+        Control::Source,
+        Control::AddStrip,
+        Control::Engine,
+        Control::Attached,
+        Control::MixMicClients,
+        Control::Xruns,
+        Control::ListenCounters,
+        Control::TapCounters,
+        Control::DoubleCapture,
+        Control::NobodyListening,
+        Control::RoutedApps,
+    ];
+
+    const APP_CONTROLS: &[Control] = &[
+        Control::StripLevel,
+        Control::StripTrim,
+        Control::DbReadout,
+        Control::Pan,
+        Control::Mute,
+        Control::Solo,
+        Control::RemoveStrip,
+        Control::RouteToOmamix,
+        Control::DuckExclude,
+        Control::MixMinusExclude,
+        Control::Effects,
+        Control::NoiseReduction,
+        Control::NrAmount,
+        Control::StripGainReduction,
+        Control::Eq,
+        Control::Flat,
+        Control::HighPass,
+        Control::HighPassCutoff,
+        Control::EqBand,
+        Control::Compressor,
+        Control::CompThreshold,
+        Control::CompRatio,
+        Control::CompAttack,
+        Control::CompRelease,
+        Control::CompMakeup,
+        Control::StripMeter,
+        Control::RouteStatus,
+        Control::PeerRate,
+        Control::RouteSilent,
+        Control::StripWave,
+    ];
+
+    const DEVICE_CONTROLS: &[Control] = &[
+        Control::StripMeter,
+        Control::StripLevel,
+        Control::StripTrim,
+        Control::DbReadout,
+        Control::Pan,
+        Control::Mute,
+        Control::Solo,
+        Control::RemoveStrip,
+        Control::DuckExclude,
+        Control::MixMinusExclude,
+        Control::Effects,
+    ];
+
+    const MASTER_CONTROLS: &[Control] = &[
+        Control::Lufs,
+        Control::Scope,
+        Control::Listen,
+        Control::ListenOn,
+        Control::ListenVolume,
+        Control::MixMinus,
+        Control::Ducking,
+        Control::DuckTrigger,
+        Control::DuckThreshold,
+        Control::DuckDepth,
+        Control::DuckAttack,
+        Control::DuckRelease,
+        Control::DuckHold,
+        Control::MasterLevel,
+        Control::ResetIntegrated,
+        Control::MasterEq,
+        Control::ChainBypass,
+        Control::ChainUp,
+        Control::ChainDown,
+        Control::LimitCeiling,
+        Control::LimitLookahead,
+        Control::ResetCeiling,
+        Control::ResetLookahead,
+        Control::DbReadout,
+        Control::TapCounters,
+        Control::DoubleCapture,
+        Control::ListenRateFault,
+        Control::MasterMeter,
+        Control::LufsReading,
+        Control::MasterGainReduction,
+        Control::Latency,
+        Control::MasterWave,
+        Control::LimiterHeading,
+        Control::ChainHeading,
+        Control::ListenPick,
+        Control::ListeningOn,
+        Control::ListenHardware,
+        Control::ListenSpeaker,
+        Control::ListenBluetooth,
+        Control::Eq,
+        Control::Flat,
+        Control::HighPass,
+        Control::HighPassCutoff,
+        Control::EqBand,
+        Control::Compressor,
+        Control::CompThreshold,
+        Control::CompRatio,
+        Control::CompAttack,
+        Control::CompRelease,
+        Control::CompMakeup,
+    ];
+
+    const POPUP_CONTROLS: &[Control] = &[Control::TypeDb, Control::TypeOk, Control::TypeCancel];
+
+    const SETUP_CONTROLS: &[Control] = &[
+        Control::SetupMic,
+        Control::SetupListen,
+        Control::SetupListenOn,
+        Control::SetupOther,
+        Control::SetupHighpass,
+        Control::SetupConfirm,
+        Control::SetupSkip,
+    ];
+
+    fn paint_header_bar() -> String {
+        let mut name = String::from("desk");
+        let names = vec!["desk".to_string()];
+        let labels = vec!["Mic node".to_string()];
+        let apps = vec!["Recorder".to_string()];
+        let mic = HeaderMic {
+            mute: false,
+            note: String::new(),
+        };
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            window_bar(
+                ui,
+                WindowBar {
+                    engine: "null",
+                    attached: true,
+                    mic: &mic,
+                    xruns: 1,
+                    detail: "Mix Mic published",
+                    mix_count: "Mix Mic: 0 listening",
+                    listen_underruns: 0,
+                    listen_overruns: 0,
+                    listen_fill: 0,
+                    null_cycles: 1,
+                    short_cycles: 2,
+                    nonfinite: 3,
+                    quantum_changes: 4,
+                    quantum: 1024,
+                    double_capture: &apps,
+                    nobody: Some(NOBODY_LISTENING),
+                    routed: Some(ROUTED_THROUGH_LISTEN),
+                    retarget_note: "",
+                    save_note: "",
+                    preset_name: &mut name,
+                    preset_names: &names,
+                    preset_pick: 0,
+                    preset_note: "",
+                    source_caption: "Default source",
+                    source_labels: &labels,
+                    source: BarSource::Default,
+                },
+            );
+        });
+        finish(output)
+    }
+
+    fn paint_app_strip(expand: bool) -> String {
+        use omamix_core::route::RouteKey;
+        let strip = omamix_core::Strip::new(
+            11,
+            "browser",
+            SourceKind::Application(RouteKey::new("browser", "browser")),
+        );
+        let wave = Waveform::new();
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            strip_panel(
+                ui,
+                &strip,
+                &StripMeters::silent(),
+                1.5,
+                48_000,
+                expand,
+                StripFace {
+                    source_muted: false,
+                    scope: Some(&wave),
+                    route: Some(RouteState::Routed),
+                    monitor_mix: false,
+                    peer_rate: 48_000,
+                    graph_rate: 48_000,
+                    show_duck_tooltip: false,
+                },
+            );
+        });
+        finish(output)
+    }
+
+    fn paint_device_strip() -> String {
+        let strip = capture_strip("mic-node");
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            strip_panel(
+                ui,
+                &strip,
+                &StripMeters::silent(),
+                0.0,
+                48_000,
+                false,
+                StripFace {
+                    source_muted: false,
+                    scope: None,
+                    route: None,
+                    monitor_mix: true,
+                    peer_rate: 0,
+                    graph_rate: 48_000,
+                    show_duck_tooltip: false,
+                },
+            );
+        });
+        finish(output)
+    }
+
+    fn paint_full_master() -> String {
+        let meters = StripMeters::silent();
+        let comp = omamix_core::comp::CompSettings::bypass(48_000);
+        let chain_comp = omamix_core::comp::CompSettings::bypass(48_000);
+        let limit = omamix_core::limit::LimitSettings::master(48_000);
+        let (chain, warnings) = omamix_core::effect::MasterChain::from_blocks(&[
+            omamix_core::effect::EffectBlock::compressor(chain_comp),
+            omamix_core::effect::EffectBlock::gain(0.0),
+            omamix_core::effect::EffectBlock::limiter(limit),
+        ]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let duck = omamix_core::duck::Ducking::off();
+        let scope = Waveform::new();
+        let choices = duck_sidechain_choices(&[]);
+        let apps = vec!["Recorder".to_string()];
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            master_panel(
+                ui,
+                MasterView {
+                    fader_db: 0.0,
+                    meters: &meters,
+                    eq_enabled: false,
+                    eq: omamix_core::eq::EqSettings::flat(48_000),
+                    comp,
+                    chain: &chain,
+                    comp_reduction_db: 0.0,
+                    limit_reduction_db: 0.0,
+                    limit_ceiling_db: -1.0,
+                    limit_lookahead_ms: 5.0,
+                    listen_rate_fault: true,
+                    listen_trim_db: 0.0,
+                    null_cycles: 0,
+                    short_cycles: 0,
+                    nonfinite: 0,
+                    quantum_changes: 0,
+                    double_capture: &apps,
+                    latency_ms: 1.5,
+                    sample_rate: 48_000,
+                    monitor_mix: true,
+                    monitor_sink: "",
+                    sinks: &[],
+                    ducking: &duck,
+                    sidechains: &choices,
+                    show_lufs: true,
+                    show_scope: true,
+                    loudness: omamix_core::loudness::LoudnessReading::silence(),
+                    scope: &scope,
+                    strips: &[],
+                    catalog: &[],
+                    default_source: None,
+                    publish_mix_minus: true,
+                },
+            );
+        });
+        finish(output)
+    }
+
+    fn paint_type_popup() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            let response = ui.label("anchor");
+            let open_id = response.id.with("db_type");
+            ui.ctx().data_mut(|data| {
+                *data.get_temp_mut_or_default::<bool>(open_id) = true;
+            });
+            let mut db = -6.0f32;
+            db_type_popup(
+                ui,
+                &mut db,
+                &response,
+                FaderInputKind::Channel,
+                response.rect,
+            );
+        });
+        let _ = finish(output);
+    }
+
+    fn paint_first_run() {
+        let mut state = SetupState::new();
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            setup_panel(
+                ui,
+                SetupView {
+                    captures: &[],
+                    sinks: &[],
+                    default_source: None,
+                    state: &mut state,
+                },
+            );
+        });
+        let _ = finish(output);
+    }
+
+    fn paint_listen_warnings() {
+        let mic = capture_strip("combo-source");
+        let _ = paint_master(
+            true,
+            "combo-sink",
+            &[role_sink(
+                "combo-sink",
+                "Combo headphones",
+                "headset",
+                "dev-1",
+                "",
+                "",
+            )],
+            std::slice::from_ref(&mic),
+            &[role_node("combo-source", "headset", "dev-1", "", "")],
+            None,
+        );
+        let _ = paint_master(
+            true,
+            "speaker-sink",
+            &[role_sink(
+                "speaker-sink",
+                "Room speakers",
+                "speaker",
+                "out-1",
+                "",
+                "",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "", "")],
+            None,
+        );
+        let _ = paint_master(
+            true,
+            "bt-sink",
+            &[role_sink(
+                "bt-sink",
+                "Headset",
+                "headset",
+                "bt-out",
+                "bluetooth",
+                "headset-head-unit",
+            )],
+            &[capture_strip("mic-source")],
+            &[role_node("mic-source", "microphone", "in-1", "usb", "")],
+            None,
+        );
+    }
+
+    #[test]
+    fn every_surface_registers_its_controls() {
+        let mut union = BTreeSet::new();
+        for control in HEADER_CONTROLS
+            .iter()
+            .chain(APP_CONTROLS)
+            .chain(DEVICE_CONTROLS)
+            .chain(MASTER_CONTROLS)
+            .chain(POPUP_CONTROLS)
+            .chain(SETUP_CONTROLS)
+        {
+            union.insert(*control);
+        }
+        let all: BTreeSet<Control> = Control::ALL.iter().copied().collect();
+        let missing: Vec<Control> = all.difference(&union).copied().collect();
+        let extra: Vec<Control> = union.difference(&all).copied().collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "table missing {missing:?}\nextra {extra:?}"
+        );
+
+        crate::help::clear_registered();
+        let header = paint_header_bar();
+        assert!(header.contains(HOVER_LINE));
+        assert!(header.contains("Refresh sources"));
+        assert!(header.contains("Source"));
+        assert!(!header.contains("Drag a fader"));
+        assert_controls(&crate::help::take_registered(), HEADER_CONTROLS);
+
+        crate::help::clear_registered();
+        let app = paint_app_strip(true);
+        assert!(app.contains("Don't duck"));
+        assert!(app.contains("Leave out of Mix Minus"));
+        assert!(app.contains("Amount"));
+        assert!(app.contains("Makeup gain"));
+        assert_controls(&crate::help::take_registered(), APP_CONTROLS);
+
+        crate::help::clear_registered();
+        let device = paint_device_strip();
+        assert!(device.contains("Don't duck"));
+        assert!(device.contains("Leave out of Mix Minus"));
+        assert!(!device.contains("Route to omamix"));
+        assert_controls(&crate::help::take_registered(), DEVICE_CONTROLS);
+
+        crate::help::clear_registered();
+        let _ = paint_full_master();
+        paint_listen_warnings();
+        assert_controls(&crate::help::take_registered(), MASTER_CONTROLS);
+
+        crate::help::clear_registered();
+        paint_type_popup();
+        assert_controls(&crate::help::take_registered(), POPUP_CONTROLS);
+
+        crate::help::clear_registered();
+        paint_first_run();
+        assert_controls(&crate::help::take_registered(), SETUP_CONTROLS);
+    }
+
+    #[test]
+    fn dont_duck_tooltip_is_painted() {
+        use omamix_core::route::RouteKey;
+        let strip = omamix_core::Strip::new(
+            12,
+            "browser",
+            SourceKind::Application(RouteKey::new("browser", "browser")),
+        );
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut pointer = egui::pos2(48.0, 520.0);
+        let mut saw = false;
+        let sentence = "It only applies while Ducking is on.";
+        for frame in 0..5 {
+            let output = ctx.run_ui(wide_raw(frame as f64 * 0.25, Some(pointer)), |ui| {
+                strip_panel(
+                    ui,
+                    &strip,
+                    &StripMeters::silent(),
+                    0.0,
+                    48_000,
+                    false,
+                    StripFace {
+                        source_muted: false,
+                        scope: None,
+                        route: None,
+                        monitor_mix: true,
+                        peer_rate: 0,
+                        graph_rate: 0,
+                        show_duck_tooltip: false,
+                    },
+                );
+            });
+            if let Some(pos) = text_center(&output, "Don't duck") {
+                pointer = pos;
+            }
+            if painted(&output).contains(sentence) {
+                saw = true;
+            }
+            drop(finish(output));
+        }
+        assert!(saw, "tooltip was not painted");
+    }
+
+    #[test]
+    fn feature_controls_stay_visible_when_switches_are_off() {
+        let open = paint_app_strip(true);
+        assert!(open.contains("Don't duck"));
+        assert!(open.contains("Leave out of Mix Minus"));
+        assert!(open.contains("Amount"));
+        assert!(open.contains("Makeup gain"));
+        assert!(open.contains("ratio"));
+        assert!(!open.contains("Loudness"));
+        assert!(!open.contains("Waveform"));
+        let master = paint_full_master();
+        assert!(master.contains("Ducking"));
+        assert!(master.contains("Triggered by"));
+        assert!(master.contains("threshold"));
+        assert!(master.contains("depth"));
+        assert!(master.contains("attack"));
+        assert!(master.contains("release"));
+        assert!(master.contains("hold"));
+        assert!(master.contains("Makeup gain"));
+        assert!(master.contains("Mix Minus for calls"));
+        assert!(master.contains("Listen volume"));
+        assert!(master.contains("Listen on"));
+        assert!(master.contains("LUFS"));
+        assert!(master.contains("Scope"));
+        assert!(!master.contains("Calls"));
+        assert!(!master.contains("Timing"));
+        assert!(!master.contains("Loudness"));
+        assert!(!master.contains("Waveform"));
+        assert!(!master.contains("listen underruns"));
+    }
+
+    #[test]
+    fn exclude_flags_survive_a_render_with_both_features_off() {
+        use omamix_core::route::RouteKey;
+        let mut strip = omamix_core::Strip::new(
+            9,
+            "call",
+            SourceKind::Application(RouteKey::new("call", "call")),
+        );
+        strip.duck_exclude = true;
+        strip.mix_minus_exclude = true;
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
+            let edit = strip_panel(
+                ui,
+                &strip,
+                &StripMeters::silent(),
+                0.0,
+                48_000,
+                false,
+                StripFace {
+                    source_muted: false,
+                    scope: None,
+                    route: None,
+                    monitor_mix: false,
+                    peer_rate: 0,
+                    graph_rate: 0,
+                    show_duck_tooltip: false,
+                },
+            );
+            assert!(edit.duck_exclude);
+            assert!(edit.mix_minus_exclude);
+            strip.duck_exclude = edit.duck_exclude;
+            strip.mix_minus_exclude = edit.mix_minus_exclude;
+        });
+        let _ = finish(output);
+        let mut scene = omamix_core::Scene::empty("kept");
+        scene.master.publish_mix_minus = false;
+        assert!(!scene.ducking.enabled());
+        scene.strips.push(strip);
+        let dir = omamix_core::test_temp_dir("slice38-kept");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.toml");
+        omamix_core::scene_file::save_scene_file(&path, &scene).unwrap();
+        let loaded = omamix_core::scene_file::load_scene_file(&path).unwrap();
+        assert!(loaded.strips[0].duck_exclude);
+        assert!(loaded.strips[0].mix_minus_exclude);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("duck_exclude = true"));
+        assert!(text.contains("mix_minus_exclude = true"));
+    }
+
+    #[test]
+    fn a_scene_from_7accd58_loads_with_the_same_values() {
+        let text = r#"
+version = 1
+name = "voice"
+setup_done = true
+
+[[strips]]
+role = "app:call:call"
+name = "call"
+id = 7
+fader_db = -4.0
+trim_db = 2.5
+mute = true
+solo = false
+pan = -0.25
+enabled = true
+route_to_omamix = true
+duck_exclude = true
+mix_minus_exclude = true
+eq_enabled = true
+nr_enabled = true
+nr_mix = 0.4
+monitor_headphones = true
+
+[strips.eq]
+sample_rate = 48000
+hpf_enabled = true
+hpf_hz = 100.0
+bands = [0.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[strips.compressor]
+sample_rate = 48000
+enabled = true
+threshold_db = -12.0
+ratio = 3.0
+attack_ms = 12.0
+release_ms = 80.0
+makeup_db = 1.5
+
+[master]
+fader_db = -3.0
+listen_trim_db = -6.0
+eq_enabled = false
+compressor_enabled = false
+limiter_enabled = true
+limiter_ceiling_dbtp = -2.0
+monitor_mix = true
+monitor_sink = "desk"
+show_lufs = true
+show_scope = false
+publish_mix_minus = true
+
+[ducking]
+enabled = true
+threshold_db = -18.0
+depth_db = 6.0
+attack_ms = 15.0
+release_ms = 220.0
+hold_ms = 100.0
+sidechain = "default"
+"#;
+        let dir = omamix_core::test_temp_dir("slice38-old-scene");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.toml");
+        std::fs::write(&path, text).unwrap();
+        let scene = omamix_core::scene_file::load_scene_file(&path).unwrap();
+        let strip = &scene.strips[0];
+        near(strip.fader_db, -4.0);
+        near(strip.input_gain_db, 2.5);
+        assert!(strip.mute);
+        assert!(!strip.solo);
+        near(strip.pan, -0.25);
+        assert!(strip.route_to_omamix);
+        assert!(strip.duck_exclude);
+        assert!(strip.mix_minus_exclude);
+        assert!(strip.eq_enabled);
+        assert!(strip.nr_enabled);
+        near(strip.nr_mix, 0.4);
+        assert!(strip.eq.hpf_enabled());
+        near(strip.eq.hpf_hz(), 100.0);
+        near(strip.eq.band_db()[1], 3.5);
+        assert!(strip.comp.enabled());
+        near(strip.comp.threshold_db(), -12.0);
+        near(strip.comp.ratio(), 3.0);
+        near(strip.comp.attack_ms(), 12.0);
+        near(strip.comp.release_ms(), 80.0);
+        near(strip.comp.makeup_db(), 1.5);
+        near(scene.master.fader_db(), -3.0);
+        near(scene.master.listen_trim_db(), -6.0);
+        assert!(scene.master.monitor_mix);
+        assert_eq!(scene.master.monitor_sink, "desk");
+        assert!(scene.master.show_lufs);
+        assert!(!scene.master.show_scope);
+        assert!(scene.master.publish_mix_minus);
+        near(scene.master.limiter_ceiling_dbtp, -2.0);
+        assert!(scene.ducking.enabled());
+        near(scene.ducking.threshold_db(), -18.0);
+        near(scene.ducking.depth_db(), 6.0);
+        near(scene.ducking.attack_ms(), 15.0);
+        near(scene.ducking.release_ms(), 220.0);
+        near(scene.ducking.hold_ms(), 100.0);
+        assert_eq!(scene.ducking.sidechain(), "default");
+        omamix_core::scene_file::save_scene_file(&path, &scene).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("monitor_headphones"));
+        let again = omamix_core::scene_file::load_scene_file(&path).unwrap();
+        assert!(again.strips[0].duck_exclude);
+        assert!(again.strips[0].mix_minus_exclude);
+        near(again.strips[0].fader_db, -4.0);
+        assert!(again.master.publish_mix_minus);
+        assert_eq!(again.ducking.sidechain(), "default");
     }
 }
