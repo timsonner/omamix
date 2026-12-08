@@ -215,3 +215,4 @@ mod ensure_dir_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+proof-whitespace-line 
