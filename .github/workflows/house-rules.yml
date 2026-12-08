@@ -1,0 +1,16 @@
+name: house-rules
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  house-rules:
+    uses: timsonner/repo-gates/.github/workflows/house-rules.yml@490575cbc6e477d5f6a5fc0a428d15cf481add2b
+    with:
+      gates_ref: 490575cbc6e477d5f6a5fc0a428d15cf481add2b
+      allowed_authors: Cursor Agent <cursoragent@cursor.com>
