@@ -7,6 +7,8 @@
 //! window built without that feature keeps the null engine.
 
 #[cfg(feature = "gui")]
+mod help;
+#[cfg(feature = "gui")]
 mod picker;
 #[cfg(feature = "gui")]
 mod ui;

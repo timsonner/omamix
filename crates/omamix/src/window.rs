@@ -1184,11 +1184,7 @@ impl WindowHost {
         }
     }
 
-    fn paint_header_mic(&mut self, ui: &mut egui::Ui, now: Instant, changed: &mut bool) {
-        let mic = ui::header_mic_from_scene(self.picker.scene());
-        let Some(mute) = ui::header_mic_control(ui, &mic) else {
-            return;
-        };
+    fn apply_header_mic(&mut self, mute: bool, now: Instant, changed: &mut bool) {
         let Ok(index) = omamix_core::graph::resolve_mic_strip(&self.picker.scene().strips, None)
         else {
             return;
@@ -1616,16 +1612,13 @@ impl eframe::App for WindowHost {
             chain: &self.picker.scene().master.chain,
             comp_reduction_db: self.master_gr,
             limit_reduction_db: self.master_limit_gr,
-            xruns: self.xruns,
-            listen_underruns: self.listen_underruns,
-            listen_overruns: self.listen_overruns,
-            listen_fill: self.listen_fill,
             listen_rate_fault: self.listen_rate_fault,
             listen_trim_db: self.picker.scene().master.listen_trim_db(),
             null_cycles: self.null_cycles,
             short_cycles: self.short_cycles,
             nonfinite: self.nonfinite,
             quantum_changes: self.quantum_changes,
+            quantum: self.quantum,
             double_capture: &self.double_capture,
             limit_ceiling_db: self.picker.scene().master.limit.ceiling_db(),
             limit_lookahead_ms: self.picker.scene().master.limit.lookahead_ms(),
@@ -1768,147 +1761,87 @@ impl eframe::App for WindowHost {
                 .id_salt("omamix-left")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("omamix");
-                        ui.label(format!("engine: {}", self.audio.name()));
-                        self.paint_header_mic(ui, now, &mut changed);
-                        if self.attached {
-                            ui.label("mode: attached");
-                        }
-                        ui.label(format!("xruns {}", self.xruns));
-                        ui.separator();
-                        ui.label(self.audio.detail());
-                        ui.label(&copy.count);
-                    });
-                    ui.label(format!(
-                        "listen underruns {}   overruns {}   fill {}",
-                        self.listen_underruns, self.listen_overruns, self.listen_fill
-                    ));
-                    ui.label(format!(
-                        "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
-                        self.null_cycles,
-                        self.short_cycles,
-                        self.nonfinite,
-                        self.quantum_changes,
-                        self.quantum
-                    ));
-                    for app in &self.double_capture {
-                        ui.label(format!(
-                            "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
-                        ));
+                    let detail = self.audio.detail();
+                    let mic = ui::header_mic_from_scene(self.picker.scene());
+                    let source_labels: Vec<String> = self
+                        .picker
+                        .catalog()
+                        .iter()
+                        .map(picker::choice_label)
+                        .collect();
+                    let source = match self.picker.selected() {
+                        PickerChoice::Default => ui::BarSource::Default,
+                        PickerChoice::Listed(index) => ui::BarSource::Listed(index),
+                        PickerChoice::OtherDesktop => ui::BarSource::Other,
+                    };
+                    let source_caption = match source {
+                        ui::BarSource::Default => "Default source".to_string(),
+                        ui::BarSource::Other => "other desktop".to_string(),
+                        ui::BarSource::Listed(index) => source_labels
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| "Default source".to_string()),
+                    };
+                    let bar = ui::window_bar(
+                        ui,
+                        ui::WindowBar {
+                            engine: self.audio.name(),
+                            attached: self.attached,
+                            mic: &mic,
+                            xruns: self.xruns,
+                            detail: &detail,
+                            mix_count: &copy.count,
+                            listen_underruns: self.listen_underruns,
+                            listen_overruns: self.listen_overruns,
+                            listen_fill: self.listen_fill,
+                            null_cycles: self.null_cycles,
+                            short_cycles: self.short_cycles,
+                            nonfinite: self.nonfinite,
+                            quantum_changes: self.quantum_changes,
+                            quantum: self.quantum,
+                            double_capture: &self.double_capture,
+                            nobody: copy.nobody,
+                            routed: copy.routed,
+                            retarget_note: &self.retarget_note,
+                            save_note: &self.save_note,
+                            preset_name: &mut self.preset_name,
+                            preset_names: &self.preset_names,
+                            preset_pick: self.preset_pick,
+                            preset_note: &self.preset_note,
+                            source_caption: &source_caption,
+                            source_labels: &source_labels,
+                            source,
+                        },
+                    );
+                    if let Some(mute) = bar.mic_mute {
+                        self.apply_header_mic(mute, now, &mut changed);
                     }
-                    if self.listen_rate_fault {
-                        ui.label("Listen rate does not match and cannot be resampled");
+                    if bar.save_preset {
+                        self.save_preset(now);
                     }
-                    if let Some(text) = copy.nobody {
-                        ui.label(text);
+                    if bar.load_preset {
+                        self.load_preset(now);
                     }
-                    if let Some(text) = copy.routed {
-                        ui.label(text);
+                    if bar.refresh_presets {
+                        self.refresh_preset_names();
                     }
-                    if !self.retarget_note.is_empty() {
-                        ui.label(&self.retarget_note);
+                    self.preset_pick = bar.preset_pick;
+                    if bar.refresh_sources {
+                        let nodes = self.picker.catalog().to_vec();
+                        let default_source = self.picker.default_source().map(str::to_string);
+                        self.picker.refresh(nodes, default_source);
                     }
-                    if !self.save_note.is_empty() {
-                        ui.label(&self.save_note);
+                    let choice = match bar.source {
+                        ui::BarSource::Default => PickerChoice::Default,
+                        ui::BarSource::Listed(index) => PickerChoice::Listed(index),
+                        ui::BarSource::Other => PickerChoice::OtherDesktop,
+                    };
+                    if choice != self.picker.selected() {
+                        self.picker.select(choice);
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("Preset name");
-                        ui.text_edit_singleline(&mut self.preset_name);
-                        if ui.button("Save preset").clicked() {
-                            self.save_preset(now);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("preset-picker")
-                            .selected_text(
-                                self.preset_names
-                                    .get(self.preset_pick)
-                                    .map(String::as_str)
-                                    .unwrap_or("no presets"),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (index, name) in self.preset_names.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(self.preset_pick == index, name.as_str())
-                                        .clicked()
-                                    {
-                                        self.preset_pick = index;
-                                    }
-                                }
-                            });
-                        if ui.button("Load preset").clicked() {
-                            self.load_preset(now);
-                        }
-                        if ui.button("Refresh presets").clicked() {
-                            self.refresh_preset_names();
-                        }
-                    });
-                    if !self.preset_note.is_empty() {
-                        ui.label(&self.preset_note);
+                    if bar.add_strip && self.picker.add(self.picker.selected(), now) {
+                        changed = true;
                     }
-                    ui.separator();
-                    ui.label(ui::FADER_INPUT_HINT);
-                    ui.horizontal(|ui| {
-                        if ui.button("Refresh").clicked() {
-                            let nodes = self.picker.catalog().to_vec();
-                            let default_source = self.picker.default_source().map(str::to_string);
-                            self.picker.refresh(nodes, default_source);
-                        }
-                        let selected = self.picker.selected();
-                        let labels: Vec<String> = self
-                            .picker
-                            .catalog()
-                            .iter()
-                            .map(picker::choice_label)
-                            .collect();
-                        let caption = match selected {
-                            PickerChoice::Default => "Default source".to_string(),
-                            PickerChoice::OtherDesktop => "other desktop".to_string(),
-                            PickerChoice::Listed(index) => labels
-                                .get(index)
-                                .cloned()
-                                .unwrap_or_else(|| "Default source".to_string()),
-                        };
-                        egui::ComboBox::from_id_salt("source-picker")
-                            .selected_text(caption)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        selected == PickerChoice::Default,
-                                        "Default source",
-                                    )
-                                    .clicked()
-                                {
-                                    self.picker.select(PickerChoice::Default);
-                                }
-                                for (index, label) in labels.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(
-                                            selected == PickerChoice::Listed(index),
-                                            label.as_str(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.picker.select(PickerChoice::Listed(index));
-                                    }
-                                }
-                                if ui
-                                    .selectable_label(
-                                        selected == PickerChoice::OtherDesktop,
-                                        "other desktop",
-                                    )
-                                    .clicked()
-                                {
-                                    self.picker.select(PickerChoice::OtherDesktop);
-                                }
-                            });
-                        if ui.button("Add strip").clicked()
-                            && self.picker.add(self.picker.selected(), now)
-                        {
-                            changed = true;
-                        }
-                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let mut remove_id = None;
@@ -1951,6 +1884,9 @@ impl eframe::App for WindowHost {
                                             .map(|(_, rate)| *rate)
                                             .unwrap_or(0),
                                         graph_rate: self.sample_rate,
+                                        show_duck_tooltip: index == 0
+                                            && std::env::var("OMAMIX_TOOLTIP_SHOT").ok().as_deref()
+                                                == Some("1"),
                                     },
                                 )
                             };
