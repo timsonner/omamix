@@ -12,6 +12,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: agnostic
+        run: bash scripts/check-agnostic.sh
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - name: whitespace
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff --check "origin/${BASE_REF}...HEAD"
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
         with:
           toolchain: "1.95"
@@ -22,6 +33,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace
+      - name: clean tree
+        run: test -z "$(git status --porcelain)"
 
   pipewire:
     runs-on: ubuntu-latest
@@ -67,3 +80,5 @@ jobs:
         run: cargo test --workspace --features pipewire
       - name: smoke
         run: bash scripts/ci-smoke.sh
+      - name: clean tree
+        run: test -z "$(git status --porcelain)"

@@ -54,7 +54,7 @@ sudo apt install clang libclang-dev pkg-config libpipewire-0.3-dev
 
 ## Build, test, and run
 
-From the repo root. These match [`.github/workflows/ci.yml`](.github/workflows/ci.yml), plus the agnostic guard and the local window:
+From the repo root. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --workspace`, fmt, clippy, `bash scripts/check-agnostic.sh`, and on pull requests a whitespace diff check against the base branch. Locally you can mirror that and open the window:
 
 ```sh
 cargo test --workspace
