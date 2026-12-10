@@ -36,16 +36,14 @@ fn library_delay_samples(rate: u32) -> u32 {
     scaled_samples(LIB_AT_48K, rate)
 }
 
-const FADE_MS: f32 = 15.0;
+const FADE_MS: u32 = 15;
 
 pub fn fade_samples(rate: u32) -> u32 {
     let rate = clamp_rate(rate);
-    let samples = (FADE_MS * 0.001 * rate as f32).ceil();
-    if samples.is_finite() {
-        (samples as u32).max(1)
-    } else {
-        1
-    }
+    let num = u64::from(FADE_MS) * u64::from(rate);
+    u32::try_from(num.div_ceil(1_000))
+        .unwrap_or(u32::MAX)
+        .max(1)
 }
 
 fn fade_step(rate: u32) -> f32 {
@@ -634,5 +632,37 @@ pub fn scene_delay_samples(mut enabled: impl Iterator<Item = bool>, rate: u32) -
         delay_samples(rate)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fade_samples_integer_ceil(rate: u32) -> u32 {
+        let rate = clamp_rate(rate);
+        let num = u64::from(FADE_MS) * u64::from(rate);
+        u32::try_from(num.div_ceil(1_000))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+
+    #[test]
+    fn fade_samples_matches_integer_ceil_across_clamp_range() {
+        for rate in RATE_MIN..=RATE_MAX {
+            assert_eq!(
+                fade_samples(rate),
+                fade_samples_integer_ceil(rate),
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn fade_samples_spot_values() {
+        assert_eq!(fade_samples(8_000), 120);
+        assert_eq!(fade_samples(44_100), 662);
+        assert_eq!(fade_samples(48_000), 720);
+        assert_eq!(fade_samples(96_000), 1_440);
     }
 }
