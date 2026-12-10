@@ -10,6 +10,6 @@ concurrency:
   cancel-in-progress: true
 jobs:
   house-rules:
-    uses: timsonner/repo-gates/.github/workflows/house-rules.yml@490575cbc6e477d5f6a5fc0a428d15cf481add2b
+    uses: timsonner/repo-gates/.github/workflows/house-rules.yml@31a62141b091622d36af58951b6875de8245b02d
     with:
-      gates_ref: 490575cbc6e477d5f6a5fc0a428d15cf481add2b
+      gates_ref: 31a62141b091622d36af58951b6875de8245b02d
