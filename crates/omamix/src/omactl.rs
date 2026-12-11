@@ -44,6 +44,7 @@ mod tests {
         path: std::path::PathBuf,
         state: Arc<ControlState>,
         server: ControlServer,
+        queue: omamix_pw::rt::CommandQueue,
     }
 
     impl Socket {
@@ -52,20 +53,22 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("omamix.sock");
-            let state = ControlState::new(scene, omamix_pw::rt::CommandQueue::new().sender());
+            let queue = omamix_pw::rt::CommandQueue::new();
+            let state = ControlState::new(scene, queue.sender());
             let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
             Self {
                 path,
                 state,
                 server,
+                queue,
             }
         }
     }
 
     fn close(socket: Socket) {
         let dir = socket.path.parent().map(std::path::Path::to_path_buf);
-        let _held = socket.server;
-        drop(_held);
+        drop(socket.queue);
+        drop(socket.server);
         drop(socket.state);
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);

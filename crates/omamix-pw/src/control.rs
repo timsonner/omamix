@@ -412,25 +412,56 @@ impl ControlState {
         if source.auto_attach_default {
             scene.ensure_default_capture_strip();
         }
-        {
-            let mut held = lock(&self.scene);
-            let ids = strip_ids(&scene);
-            let scene_name = scene.name.clone();
-            *held = scene.clone();
-            *lock(&self.load_hold) = Some((scene_name, ids, Instant::now()));
-            self.mute_hold.store(false, Ordering::Release);
-            self.scene_epoch.fetch_add(1, Ordering::AcqRel);
-            let next = self.load_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut held = lock(&self.scene);
+        let previous = held.clone();
+        let previous_hold = lock(&self.load_hold).clone();
+        let previous_mute = self.mute_hold.load(Ordering::Acquire);
+        let previous_scene_epoch = self.scene_epoch.fetch_add(1, Ordering::AcqRel);
+        let previous_load_epoch = self.load_epoch.fetch_add(1, Ordering::AcqRel);
+        let next = previous_load_epoch.wrapping_add(1);
+        let ids = strip_ids(&scene);
+        let scene_name = scene.name.clone();
+        *held = scene.clone();
+        *lock(&self.load_hold) = Some((scene_name, ids, Instant::now()));
+        self.mute_hold.store(false, Ordering::Release);
+        let previous_seen = {
             let mut seen = lock(&self.client_seen);
+            let previous_seen = seen
+                .iter()
+                .find(|(id, _)| *id == client)
+                .map(|(_, epoch)| *epoch);
             if let Some((_, have)) = seen.iter_mut().find(|(id, _)| *id == client) {
                 *have = next;
             } else {
                 seen.push((client, next));
             }
+            previous_seen
+        };
+        let queued = self
+            .commands
+            .try_submit(EngineCommand::ReplaceScene(Box::new(scene)));
+        if !queued {
+            *held = previous;
+            *lock(&self.load_hold) = previous_hold;
+            self.mute_hold.store(previous_mute, Ordering::Release);
+            self.scene_epoch
+                .store(previous_scene_epoch, Ordering::Release);
+            self.load_epoch
+                .store(previous_load_epoch, Ordering::Release);
+            let mut seen = lock(&self.client_seen);
+            match previous_seen {
+                Some(epoch) => {
+                    if let Some((_, have)) = seen.iter_mut().find(|(id, _)| *id == client) {
+                        *have = epoch;
+                    }
+                }
+                None => seen.retain(|(id, _)| *id != client),
+            }
+            return Err(ControlError::new(
+                "the engine command queue is closed. Nothing was changed",
+            ));
         }
         self.mark_scene_dirty();
-        self.commands
-            .submit(EngineCommand::ReplaceScene(Box::new(scene)));
         Ok(())
     }
 
@@ -494,25 +525,22 @@ impl ControlState {
             ));
         }
         let levels = self.levels();
-        let changed_mute = {
-            let mut scene = lock(&self.scene);
-            if let Some(client) = client {
-                let current = self.load_epoch.load(Ordering::Acquire);
-                let seen = {
-                    let mut map = lock(&self.client_seen);
-                    remembered_epoch(&mut map, client, current)
-                };
-                if seen < current {
-                    return Err(ControlError::new(
-                        "the scene was replaced by a preset load. Fetch hello and retry",
-                    ));
-                }
+        let mut scene = lock(&self.scene);
+        if let Some(client) = client {
+            let current = self.load_epoch.load(Ordering::Acquire);
+            let seen = {
+                let mut map = lock(&self.client_seen);
+                remembered_epoch(&mut map, client, current)
+            };
+            if seen < current {
+                return Err(ControlError::new(
+                    "the scene was replaced by a preset load. Fetch hello and retry",
+                ));
             }
-            let before = mute_flags(&scene);
-            apply_command_to_scene(&mut scene, &levels, &command);
-            before != mute_flags(&scene)
-        };
-        if changed_mute {
+        }
+        let before = mute_flags(&scene);
+        apply_command_to_scene(&mut scene, &levels, &command);
+        if before != mute_flags(&scene) {
             self.scene_epoch.fetch_add(1, Ordering::AcqRel);
             self.mute_hold.store(true, Ordering::Release);
             self.mark_scene_dirty();
@@ -3043,6 +3071,7 @@ mod preset_protocol_tests {
     use super::*;
     use omamix_core::params::StripParamUpdate;
     use omamix_core::route::SourceKind;
+    use std::sync::Barrier;
     use std::time::Duration;
 
     fn queue_and_state(name: &str) -> (crate::rt::CommandQueue, Arc<ControlState>) {
@@ -3267,6 +3296,96 @@ mod preset_protocol_tests {
         assert_eq!(state.scene().name, "back");
         assert!(state.submit(EngineCommand::Shutdown).is_err());
         assert_eq!(state.scene().name, "back");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_client_command_cannot_queue_after_the_load_that_made_it_stale() {
+        let (queue, state) = queue_and_state("live");
+        let dir = preset_dir("preset-load-race");
+        let preset = capture_scene("Stream", false);
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        let stale = capture_scene("stale", true);
+        state.hello_for(1);
+        for _ in 0..40 {
+            let barrier = Arc::new(Barrier::new(2));
+            let start_load = Arc::clone(&barrier);
+            let start_client = Arc::clone(&barrier);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    start_load.wait();
+                    state.load_preset(2, "Stream").unwrap();
+                });
+                scope.spawn(|| {
+                    start_client.wait();
+                    for _ in 0..24 {
+                        let _ = state
+                            .submit_from(1, EngineCommand::ReplaceScene(Box::new(stale.clone())));
+                        let _ = state.submit_from(1, EngineCommand::SetMasterFaderDb(-9.0));
+                        let _ = state.submit_from(
+                            1,
+                            EngineCommand::SetStripParam {
+                                slot: 0,
+                                update: StripParamUpdate::Mute(true),
+                            },
+                        );
+                    }
+                });
+            });
+            let mut seen_load = false;
+            for command in drain(&queue) {
+                if matches!(
+                    command,
+                    EngineCommand::ReplaceScene(ref scene) if scene.name == "Stream"
+                ) {
+                    seen_load = true;
+                    continue;
+                }
+                assert!(
+                    !seen_load,
+                    "a client command landed after the preset load: {command:?}"
+                );
+            }
+            assert!(seen_load, "the preset load was not queued");
+            assert_eq!(state.scene(), preset);
+            let _ = state.hello_for(1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_command_queue_rolls_the_load_back() {
+        let queue = crate::rt::CommandQueue::new();
+        let state = ControlState::new(Scene::empty("live"), queue.sender());
+        let dir = preset_dir("preset-load-closed");
+        let preset = capture_scene("Stream", true);
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        let before = state.scene();
+        let _ = state.hello_for(7);
+        let (extra, rx) = queue.split();
+        drop(extra);
+        drop(rx);
+        let err = state.load_preset(7, "Stream").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the engine command queue is closed. Nothing was changed"
+        );
+        assert_eq!(state.scene(), before);
+        assert_eq!(state.scene_epoch(), 0);
+        assert_eq!(state.load_epoch(), 0);
+        assert!(state.take_autosave(Duration::ZERO).is_none());
+        state
+            .submit_from(7, EngineCommand::SetMasterFaderDb(-3.0))
+            .unwrap();
+        assert_eq!(state.scene().master.fader_db(), -3.0);
         let _ = fs::remove_dir_all(&dir);
     }
 

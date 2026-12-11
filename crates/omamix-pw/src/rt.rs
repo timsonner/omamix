@@ -70,7 +70,11 @@ pub struct CommandSender {
 impl CommandSender {
     /// Non-blocking enqueue. Does not run DSP or touch PipeWire.
     pub fn submit(&self, command: EngineCommand) {
-        let _ = self.tx.send(command);
+        let _ = self.try_submit(command);
+    }
+
+    pub(crate) fn try_submit(&self, command: EngineCommand) -> bool {
+        self.tx.send(command).is_ok()
     }
 }
 
