@@ -496,6 +496,8 @@ fn start_headless(cli: Cli, scene: Scene, fallback_missing_devices: bool) -> Exi
         tone: cli.tone,
         fallback_missing_devices,
         scene_path,
+        preset_dir: omamix_core::scenes_config_dir().ok(),
+        auto_attach_default: auto_attach_enabled(),
     };
     match omamix_pw::run_headless(options) {
         Ok(_report) => ExitCode::SUCCESS,

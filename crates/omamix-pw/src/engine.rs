@@ -66,7 +66,7 @@ use pw::spa::pod::Pod;
 
 use crate::EngineError;
 use crate::contract;
-use crate::control::{ControlState, Levels};
+use crate::control::{ControlState, Levels, PresetSource};
 use crate::display::ScopeFeed;
 use crate::filter::{MixFilter, ProcessShared};
 use crate::rt::{CommandQueue, DeliveryRing, EngineCommand, listen_frame_request};
@@ -85,6 +85,8 @@ pub struct HeadlessOptions {
     pub tone: bool,
     pub fallback_missing_devices: bool,
     pub scene_path: Option<std::path::PathBuf>,
+    pub preset_dir: Option<std::path::PathBuf>,
+    pub auto_attach_default: bool,
 }
 
 /// Identifiers printed once the filter node is in the graph.
@@ -448,6 +450,8 @@ pub fn open_window_engine(scene: Scene) -> Result<WindowEngine, EngineError> {
         tone: false,
         fallback_missing_devices: true,
         scene_path: None,
+        preset_dir: None,
+        auto_attach_default: false,
     };
     let view_thread = Arc::clone(&view);
     let thread = std::thread::Builder::new()
@@ -490,6 +494,10 @@ pub fn run_headless(options: HeadlessOptions) -> Result<HeadlessReport, EngineEr
     let (pw_tx, pw_rx) = pw::channel::channel::<LoopMsg>();
     let queue = CommandQueue::new();
     let control = ControlState::new(options.scene.clone(), queue.sender());
+    control.set_preset_source(options.preset_dir.clone().map(|dir| PresetSource {
+        dir,
+        auto_attach_default: options.auto_attach_default,
+    }));
     arm_signals();
 
     let duration = options.duration;
@@ -731,6 +739,8 @@ pub fn run_list() -> Result<String, EngineError> {
         tone: false,
         fallback_missing_devices: false,
         scene_path: None,
+        preset_dir: None,
+        auto_attach_default: false,
     };
     let thread = std::thread::Builder::new()
         .name("omamix-pw".into())
@@ -1949,6 +1959,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 strip_scopes: Vec::new(),
                 strip_routes: strip_routes.clone(),
                 scene_epoch: 0,
+                preset_epoch: 0,
                 mix_mic_listeners,
                 publish_mix_minus,
                 mix_minus_exclude,

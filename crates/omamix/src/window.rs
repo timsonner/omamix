@@ -55,6 +55,7 @@ pub struct WindowHost {
     tone_seeded: bool,
     remote_epoch: Option<u64>,
     seen_epoch: Option<u64>,
+    seen_load_epoch: Option<u64>,
     mix_mic_listeners: u32,
     setup_open: bool,
     setup: omamix_core::setup::SetupState,
@@ -500,6 +501,7 @@ impl WindowHost {
             tone_seeded: false,
             remote_epoch: None,
             seen_epoch: None,
+            seen_load_epoch: None,
             mix_mic_listeners: 0,
             setup_open,
             setup: omamix_core::setup::SetupState::new(),
@@ -1168,6 +1170,36 @@ impl WindowHost {
         self.seen_epoch = Some(epoch);
     }
 
+    fn pull_remote_load(&mut self, now: Instant) {
+        if !self.attached {
+            return;
+        }
+        let Some(epoch) = self.audio.preset_epoch() else {
+            return;
+        };
+        if load_epoch_moved(self.seen_load_epoch, epoch) != Some(true) {
+            self.seen_load_epoch = seen_load_after(self.seen_load_epoch, epoch, false);
+            return;
+        }
+        let Some(scene) = self.audio.fetch_scene() else {
+            self.seen_load_epoch = seen_load_after(self.seen_load_epoch, epoch, false);
+            return;
+        };
+        let dirty = self.picker.is_dirty();
+        let name = scene.name.clone();
+        self.picker.replace_scene(scene, now);
+        self.picker.mark_saved();
+        self.seen_load_epoch = seen_load_after(self.seen_load_epoch, epoch, true);
+        if let Some(scene_epoch) = self.audio.scene_epoch() {
+            self.seen_epoch = Some(scene_epoch);
+        }
+        self.preset_note = format!("the service loaded preset {name}");
+        if dirty {
+            self.preset_note
+                .push_str("; edits made in this window since then were replaced");
+        }
+    }
+
     fn pull_remote_mix_minus(&mut self, now: Instant) {
         if !self.attached || self.picker.is_dirty() {
             return;
@@ -1480,6 +1512,13 @@ impl Audio {
         }
     }
 
+    fn preset_epoch(&self) -> Option<u64> {
+        match self {
+            Audio::Remote(session) => Some(session.levels().preset_epoch),
+            _ => None,
+        }
+    }
+
     fn fetch_scene(&self) -> Option<Scene> {
         match self {
             Audio::Remote(session) => session.hello().ok(),
@@ -1595,6 +1634,7 @@ impl eframe::App for WindowHost {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
             return;
         }
+        self.pull_remote_load(now);
         self.pull_remote_mutes(now);
         self.pull_remote_mix_minus(now);
         self.save_if_due(now);
@@ -1961,6 +2001,23 @@ impl eframe::App for WindowHost {
     }
 }
 
+fn load_epoch_moved(seen: Option<u64>, now: u64) -> Option<bool> {
+    match seen {
+        None => None,
+        Some(have) if have == now => Some(false),
+        Some(_) => Some(true),
+    }
+}
+
+fn seen_load_after(seen: Option<u64>, now: u64, fetched: bool) -> Option<u64> {
+    match load_epoch_moved(seen, now) {
+        None => Some(now),
+        Some(false) => seen,
+        Some(true) if fetched => Some(now),
+        Some(true) => seen,
+    }
+}
+
 fn write_ppm(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
@@ -1971,4 +2028,20 @@ fn write_ppm(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::R
     }
     file.write_all(&rgb)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_epoch_moved, seen_load_after};
+
+    #[test]
+    fn load_epoch_helper_adopts_only_a_moved_epoch() {
+        assert_eq!(load_epoch_moved(None, 1), None);
+        assert_eq!(seen_load_after(None, 1, false), Some(1));
+        assert_eq!(load_epoch_moved(Some(1), 1), Some(false));
+        assert_eq!(seen_load_after(Some(1), 1, false), Some(1));
+        assert_eq!(load_epoch_moved(Some(1), 2), Some(true));
+        assert_eq!(seen_load_after(Some(1), 2, true), Some(2));
+        assert_eq!(seen_load_after(Some(1), 2, false), Some(1));
+    }
 }

@@ -133,6 +133,30 @@ This is a sample Hyprland bind. omamix does not install it and does not edit you
 bind = SUPER, M, exec, omactl toggle-mute
 ```
 
+`omactl presets` lists the saved preset names, one per line. `omactl preset` prints the running scene name. `omactl load-preset NAME` loads that file preset from the service's scenes directory into the running headless service. A name with spaces is one argument. The loaded scene becomes the live `scene.toml` through the existing autosave. An attached window switches to that preset and drops any edit that raced the load. An attached window from an older build should be restarted after updating. The built-in loudness starts in the window list are not files, and `omactl load-preset` does not load them. This writes no default source, sink, or volume.
+
+```sh
+omactl presets
+omactl preset
+omactl load-preset Stream
+omactl load-preset "Late night"
+```
+
+This is a sample Hyprland bind. omamix does not install it and does not edit your binds:
+
+```
+bind = SUPER SHIFT, 1, exec, omactl load-preset Stream
+```
+
+This is a sample Waybar custom module. omamix does not install it and does not edit your Waybar config:
+
+```json
+"custom/omamix-scene": {
+  "exec": "omactl preset",
+  "interval": 5
+}
+```
+
 ## Usage
 
 ```text
@@ -150,7 +174,7 @@ omamix [--list]
 
 `--headless` does not open a window. A binary built without the `gui` feature is headless only, and starting it without `--headless` prints an error. On a build without `--features pipewire` it exits and opens no audio client. `--mix-mic`, `--strips`, `--monitor-mix`, `--tone`, `--duration`, `--save-scene`, `--scene`, and `--scene-name` require `--headless`. `--duration 2` stops the process after two seconds. `--tone` writes a 440 Hz sine on Mix Mic for a recorder aimed at that node. `--monitor-mix` also publishes the monitor playback stream. `--strips` may be repeated. `default` uses the metadata name `default.audio.source`, or `default.configured.audio.source` when that name is absent. `device:` is a capture `node.name`. `app:NAME:BINARY` is `application.name` and `application.process.binary`. A window start and a headless start attach the current default capture device to a strip when the scene has none, unless that device is Mix Mic. That strip follows a later change of the default source, and it is not moved onto Mix Mic. If the default source is or becomes Mix Mic, omamix stays running and leaves Mix Mic published. A `device:` strip is linked as well. One capture port is copied to both sides. FL and FR are used when both exist. Otherwise the first two ports in port id order are used, and further channels are not summed. Mix Mic is never linked into the engine. `OMAMIX_DISABLE_AUTO_ATTACH=1` skips the automatic strip. If no default name is stored, or a `device:` name passed on the command line is not a capture node in the graph, omamix prints an error and exits 2.
 
-`--save-scene` writes that command's scene before the audio client starts. The file is `$XDG_CONFIG_HOME/omamix/scene.toml`. When `XDG_CONFIG_HOME` is unset or empty, the file is `$HOME/.config/omamix/scene.toml`. `--scene PATH` uses that path for both the write and the load. Named presets live under `$XDG_CONFIG_HOME/omamix/scenes/NAME.toml` (or `$HOME/.config/omamix/scenes/`). Names with spaces are allowed. Names containing `/`, `\`, or `..` are rejected. Nothing is written there until you save a preset from the window. `--scene-name NAME` loads that preset at a headless start instead of the live `scene.toml`. A missing preset prints an error and exits before the audio client starts. It does not remove or change `scene.toml`. Switching a running service to another preset is still a follow-up: the control socket is where that command would write, and this build does not add it. A headless start with no `--strips` and no `--scene-name` loads the live file when it is present. Strips are stored by role (`default`, `device:NODE_NAME`, `app:NAME:BINARY`, `other`), plus fader, trim, mute, and the EQ, compressor, limiter, and master-chain settings the scene already holds. PipeWire node ids are not stored. The write is a temp file in the same directory followed by a rename. The format is TOML via `serde` and `toml`, which are already in the workspace lockfile. An unreadable or invalid file prints a warning and the process starts from the CLI scene, which is empty when `--strips` was omitted. A saved `device:` name that is not a capture node on this machine becomes the default source and prints a warning.
+`--save-scene` writes that command's scene before the audio client starts. The file is `$XDG_CONFIG_HOME/omamix/scene.toml`. When `XDG_CONFIG_HOME` is unset or empty, the file is `$HOME/.config/omamix/scene.toml`. `--scene PATH` uses that path for both the write and the load. Named presets live under `$XDG_CONFIG_HOME/omamix/scenes/NAME.toml` (or `$HOME/.config/omamix/scenes/`). Names with spaces are allowed. Names containing `/`, `\`, or `..` are rejected. Nothing is written there until you save a preset from the window. `--scene-name NAME` loads that preset at a headless start instead of the live `scene.toml`. A missing preset prints an error and exits before the audio client starts. It does not remove or change `scene.toml`. `omactl load-preset NAME` switches a running service to a saved preset (see the omactl section). A headless start with no `--strips` and no `--scene-name` loads the live file when it is present. Strips are stored by role (`default`, `device:NODE_NAME`, `app:NAME:BINARY`, `other`), plus fader, trim, mute, and the EQ, compressor, limiter, and master-chain settings the scene already holds. PipeWire node ids are not stored. The write is a temp file in the same directory followed by a rename. The format is TOML via `serde` and `toml`, which are already in the workspace lockfile. An unreadable or invalid file prints a warning and the process starts from the CLI scene, which is empty when `--strips` was omitted. A saved `device:` name that is not a capture node on this machine becomes the default source and prints a warning.
 
 ```sh
 cargo run -p omamix --features pipewire -- --list

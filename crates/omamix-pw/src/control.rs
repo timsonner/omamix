@@ -31,6 +31,7 @@ const MAX_FRAME: usize = 1_048_576;
 const SOCKET_NAME: &str = "omamix.sock";
 const IO_TIMEOUT: Duration = Duration::from_millis(200);
 const SHUTDOWN_BOUND: Duration = Duration::from_millis(500);
+const LOAD_HOLD_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct ControlError {
     message: String,
@@ -126,6 +127,7 @@ pub struct Levels {
     pub strip_scopes: Vec<(u64, Vec<f32>, Vec<f32>)>,
     pub strip_routes: Vec<(u64, RouteState)>,
     pub scene_epoch: u64,
+    pub preset_epoch: u64,
     pub mix_mic_listeners: u32,
     pub publish_mix_minus: bool,
     pub mix_minus_exclude: Vec<(u64, bool)>,
@@ -171,6 +173,7 @@ impl Levels {
             strip_scopes: Vec::new(),
             strip_routes: Vec::new(),
             scene_epoch: 0,
+            preset_epoch: 0,
             mix_mic_listeners: 0,
             publish_mix_minus: false,
             mix_minus_exclude: Vec::new(),
@@ -218,6 +221,7 @@ impl Clone for Levels {
             strip_scopes: self.strip_scopes.clone(),
             strip_routes: self.strip_routes.clone(),
             scene_epoch: self.scene_epoch,
+            preset_epoch: self.preset_epoch,
             mix_mic_listeners: self.mix_mic_listeners,
             publish_mix_minus: self.publish_mix_minus,
             mix_minus_exclude: self.mix_minus_exclude.clone(),
@@ -232,6 +236,12 @@ impl Clone for Levels {
     }
 }
 
+#[derive(Clone)]
+pub struct PresetSource {
+    pub dir: PathBuf,
+    pub auto_attach_default: bool,
+}
+
 pub struct ControlState {
     scene: Mutex<Scene>,
     levels: Mutex<Levels>,
@@ -240,6 +250,10 @@ pub struct ControlState {
     scene_epoch: AtomicU64,
     mute_hold: AtomicBool,
     dirty_at: Mutex<Option<Instant>>,
+    load_epoch: AtomicU64,
+    client_seen: Mutex<Vec<(u64, u64)>>,
+    presets: Mutex<Option<PresetSource>>,
+    load_hold: Mutex<Option<(String, Vec<u64>, Instant)>>,
 }
 
 impl ControlState {
@@ -252,6 +266,10 @@ impl ControlState {
             scene_epoch: AtomicU64::new(0),
             mute_hold: AtomicBool::new(false),
             dirty_at: Mutex::new(None),
+            load_epoch: AtomicU64::new(0),
+            client_seen: Mutex::new(Vec::new()),
+            presets: Mutex::new(None),
+            load_hold: Mutex::new(None),
         })
     }
 
@@ -265,6 +283,7 @@ impl ControlState {
 
     pub fn end_client(&self, client: u64) {
         self.displays.clear_ask(client);
+        lock(&self.client_seen).retain(|(id, _)| *id != client);
     }
 
     pub fn reset_integrated(&self) {
@@ -311,25 +330,48 @@ impl ControlState {
         lock(&self.levels).clone()
     }
 
-    pub fn publish(&self, mut scene: Scene, mut levels: Levels) {
+    pub fn publish(&self, scene: Scene, levels: Levels) {
+        self.publish_at(scene, levels, Instant::now());
+    }
+
+    fn publish_at(&self, mut scene: Scene, mut levels: Levels, now: Instant) {
         self.displays.set_slots(levels.strip_slots.clone());
         {
             let mut current = lock(&self.scene);
-            if self.mute_hold.load(Ordering::Acquire) {
-                if mute_flags(&current) == mute_flags(&scene) {
-                    self.mute_hold.store(false, Ordering::Release);
-                    *current = scene;
-                } else {
-                    let kept = mute_flags(&current);
-                    for strip in &mut scene.strips {
-                        if let Some((_, mute)) = kept.iter().find(|(id, _)| *id == strip.id.0) {
-                            strip.mute = *mute;
+            let accept = {
+                let mut hold = lock(&self.load_hold);
+                match hold.as_ref() {
+                    Some((name, ids, started)) => {
+                        let same = scene.name == *name && strip_ids(&scene) == *ids;
+                        let expired = now.saturating_duration_since(*started) > LOAD_HOLD_LIMIT;
+                        if same || expired {
+                            *hold = None;
+                            self.mute_hold.store(false, Ordering::Release);
+                            true
+                        } else {
+                            false
                         }
                     }
+                    None => true,
+                }
+            };
+            if accept {
+                if self.mute_hold.load(Ordering::Acquire) {
+                    if mute_flags(&current) == mute_flags(&scene) {
+                        self.mute_hold.store(false, Ordering::Release);
+                        *current = scene;
+                    } else {
+                        let kept = mute_flags(&current);
+                        for strip in &mut scene.strips {
+                            if let Some((_, mute)) = kept.iter().find(|(id, _)| *id == strip.id.0) {
+                                strip.mute = *mute;
+                            }
+                        }
+                        *current = scene;
+                    }
+                } else {
                     *current = scene;
                 }
-            } else {
-                *current = scene;
             }
         }
         levels.scene_epoch = self.scene_epoch.load(Ordering::Acquire);
@@ -338,6 +380,72 @@ impl ControlState {
 
     pub fn scene_epoch(&self) -> u64 {
         self.scene_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn load_epoch(&self) -> u64 {
+        let _scene = lock(&self.scene);
+        self.load_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn set_preset_source(&self, source: Option<PresetSource>) {
+        *lock(&self.presets) = source;
+    }
+
+    pub fn preset_names(&self) -> Result<Vec<String>, ControlError> {
+        let source = lock(&self.presets).clone();
+        let Some(source) = source else {
+            return Err(ControlError::new("this service does not load presets"));
+        };
+        omamix_core::scene_file::list_scene_presets_in(&source.dir)
+            .map_err(|err| ControlError::new(err.to_string()))
+    }
+
+    pub fn load_preset(&self, client: u64, name: &str) -> Result<(), ControlError> {
+        let source = lock(&self.presets).clone();
+        let Some(source) = source else {
+            return Err(ControlError::new(
+                "this service does not load presets. Nothing was changed",
+            ));
+        };
+        let mut scene = omamix_core::scene_file::load_scene_preset_in(&source.dir, name)
+            .map_err(|err| preset_load_error(name, err))?;
+        if source.auto_attach_default {
+            scene.ensure_default_capture_strip();
+        }
+        {
+            let mut held = lock(&self.scene);
+            let ids = strip_ids(&scene);
+            let scene_name = scene.name.clone();
+            *held = scene.clone();
+            *lock(&self.load_hold) = Some((scene_name, ids, Instant::now()));
+            self.mute_hold.store(false, Ordering::Release);
+            self.scene_epoch.fetch_add(1, Ordering::AcqRel);
+            let next = self.load_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut seen = lock(&self.client_seen);
+            if let Some((_, have)) = seen.iter_mut().find(|(id, _)| *id == client) {
+                *have = next;
+            } else {
+                seen.push((client, next));
+            }
+        }
+        self.mark_scene_dirty();
+        self.commands
+            .submit(EngineCommand::ReplaceScene(Box::new(scene)));
+        Ok(())
+    }
+
+    pub fn hello_for(&self, client: u64) -> Scene {
+        let scene = lock(&self.scene);
+        let epoch = self.load_epoch.load(Ordering::Acquire);
+        {
+            let mut seen = lock(&self.client_seen);
+            if let Some((_, have)) = seen.iter_mut().find(|(id, _)| *id == client) {
+                *have = epoch;
+            } else {
+                seen.push((client, epoch));
+            }
+        }
+        scene.clone()
     }
 
     pub fn take_autosave(&self, debounce: Duration) -> Option<Scene> {
@@ -368,6 +476,18 @@ impl ControlState {
     }
 
     pub fn submit(&self, command: EngineCommand) -> Result<(), ControlError> {
+        self.submit_gated(None, command)
+    }
+
+    pub fn submit_from(&self, client: u64, command: EngineCommand) -> Result<(), ControlError> {
+        self.submit_gated(Some(client), command)
+    }
+
+    fn submit_gated(
+        &self,
+        client: Option<u64>,
+        command: EngineCommand,
+    ) -> Result<(), ControlError> {
         if matches!(command, EngineCommand::Shutdown) {
             return Err(ControlError::new(
                 "an attached client cannot stop the engine",
@@ -376,22 +496,20 @@ impl ControlState {
         let levels = self.levels();
         let changed_mute = {
             let mut scene = lock(&self.scene);
-            let before = mute_flags(&scene);
-            match &command {
-                EngineCommand::ReplaceScene(next) => {
-                    *scene = (**next).clone();
+            if let Some(client) = client {
+                let current = self.load_epoch.load(Ordering::Acquire);
+                let seen = {
+                    let mut map = lock(&self.client_seen);
+                    remembered_epoch(&mut map, client, current)
+                };
+                if seen < current {
+                    return Err(ControlError::new(
+                        "the scene was replaced by a preset load. Fetch hello and retry",
+                    ));
                 }
-                EngineCommand::SetMasterFaderDb(db) => {
-                    scene.master.set_fader_db(*db);
-                }
-                EngineCommand::SetMonitorMix(on) => {
-                    scene.master.monitor_mix = *on;
-                }
-                EngineCommand::SetStripParam { slot, update } => {
-                    let _ = apply_strip_param(&mut scene, &levels, *slot, *update);
-                }
-                _ => {}
             }
+            let before = mute_flags(&scene);
+            apply_command_to_scene(&mut scene, &levels, &command);
             before != mute_flags(&scene)
         };
         if changed_mute {
@@ -402,6 +520,16 @@ impl ControlState {
         self.commands.submit(command);
         Ok(())
     }
+
+    fn note_client(&self, client: u64) {
+        let _scene = lock(&self.scene);
+        let mut seen = lock(&self.client_seen);
+        if seen.iter().any(|(id, _)| *id == client) {
+            return;
+        }
+        let epoch = self.load_epoch.load(Ordering::Acquire);
+        seen.push((client, epoch));
+    }
 }
 
 fn mute_flags(scene: &Scene) -> Vec<(u64, bool)> {
@@ -410,6 +538,48 @@ fn mute_flags(scene: &Scene) -> Vec<(u64, bool)> {
         .iter()
         .map(|strip| (strip.id.0, strip.mute))
         .collect()
+}
+
+fn strip_ids(scene: &Scene) -> Vec<u64> {
+    scene.strips.iter().map(|strip| strip.id.0).collect()
+}
+
+fn remembered_epoch(seen: &mut Vec<(u64, u64)>, client: u64, current: u64) -> u64 {
+    if let Some((_, epoch)) = seen.iter().find(|(id, _)| *id == client) {
+        *epoch
+    } else {
+        seen.push((client, current));
+        current
+    }
+}
+
+fn apply_command_to_scene(scene: &mut Scene, levels: &Levels, command: &EngineCommand) {
+    match command {
+        EngineCommand::ReplaceScene(next) => {
+            *scene = (**next).clone();
+        }
+        EngineCommand::SetMasterFaderDb(db) => {
+            scene.master.set_fader_db(*db);
+        }
+        EngineCommand::SetMonitorMix(on) => {
+            scene.master.monitor_mix = *on;
+        }
+        EngineCommand::SetStripParam { slot, update } => {
+            let _ = apply_strip_param(scene, levels, *slot, *update);
+        }
+        _ => {}
+    }
+}
+
+fn preset_load_error(name: &str, err: omamix_core::SceneFileError) -> ControlError {
+    let message = if err.is_missing() {
+        format!("no preset named {name}")
+    } else if matches!(err, omamix_core::SceneFileError::InvalidPresetName) {
+        "scene preset name is invalid".to_string()
+    } else {
+        format!("preset {name} could not be read: {err}")
+    };
+    ControlError::new(format!("{message}. Nothing was changed"))
 }
 
 fn apply_strip_param(
@@ -566,6 +736,23 @@ impl ControlClient {
 
     pub fn reset_integrated(&mut self) -> Result<(), ControlError> {
         let reply = self.roundtrip("reset-integrated")?;
+        expect_ok(&reply)
+    }
+
+    pub fn presets(&mut self) -> Result<Vec<String>, ControlError> {
+        let reply = self.roundtrip("presets")?;
+        let mut lines = reply.split('\n');
+        if lines.next() != Some("presets") {
+            return Err(unexpected(&reply));
+        }
+        Ok(lines
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub fn load_preset(&mut self, name: &str) -> Result<(), ControlError> {
+        let reply = self.roundtrip(&format!("load-preset\n{name}"))?;
         expect_ok(&reply)
     }
 
@@ -789,6 +976,7 @@ fn peer_uid_allowed(peer: Option<rustix::process::Uid>) -> bool {
 
 fn serve_client(mut stream: UnixStream, state: &ControlState, stop: &AtomicBool, client: u64) {
     let _end = ClientEnd { state, client };
+    state.note_client(client);
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -828,9 +1016,30 @@ impl Drop for ClientEnd<'_> {
 }
 
 fn dispatch(frame: &str, state: &ControlState, client: u64) -> String {
+    state.note_client(client);
     if frame == "hello" {
-        return match scene_to_toml(&state.scene()) {
+        return match scene_to_toml(&state.hello_for(client)) {
             Ok(text) => format!("hello\n{text}"),
+            Err(err) => format!("err\n{err}"),
+        };
+    }
+    if frame == "presets" {
+        return match state.preset_names() {
+            Ok(names) => {
+                let mut text = String::from("presets");
+                for name in names {
+                    text.push('\n');
+                    text.push_str(&name.replace(['\n', '\r', '\t'], " "));
+                }
+                text
+            }
+            Err(err) => format!("err\n{err}"),
+        };
+    }
+    if let Some(body) = frame.strip_prefix("load-preset\n") {
+        let name = body.strip_suffix('\n').unwrap_or(body);
+        return match state.load_preset(client, name) {
+            Ok(()) => "ok".to_string(),
             Err(err) => format!("err\n{err}"),
         };
     }
@@ -857,7 +1066,7 @@ fn dispatch(frame: &str, state: &ControlState, client: u64) -> String {
     }
     if let Some(body) = frame.strip_prefix("command\n") {
         return match decode_command(body) {
-            Ok(command) => match state.submit(command) {
+            Ok(command) => match state.submit_from(client, command) {
                 Ok(()) => "ok".to_string(),
                 Err(err) => format!("err\n{err}"),
             },
@@ -1354,7 +1563,8 @@ fn flag(on: bool) -> &'static str {
 }
 
 fn finish_levels(state: &ControlState, body: String) -> String {
-    format!("{body}\nscene={}", state.scene_epoch())
+    let loaded = state.load_epoch();
+    format!("{body}\nscene={}\nloaded={loaded}", state.scene_epoch())
 }
 
 fn listed_node_has_role(node: &route::ListedNode) -> bool {
@@ -1678,6 +1888,8 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.strip_slots.push((id, slot));
         } else if let Some(rest) = line.strip_prefix("scene=") {
             levels.scene_epoch = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("loaded=") {
+            levels.preset_epoch = parse_u64(rest)?;
         } else if let Some(rest) = line.strip_prefix("muted\t") {
             let mut parts = rest.split('\t');
             let id = parse_u64(parts.next().unwrap_or(""))?;
@@ -2823,5 +3035,411 @@ mod levels_protocol_tests {
         let unknown = dispatch("command\nreset-integrated", &state, 1);
         assert!(unknown.starts_with("err\n"), "{unknown}");
         assert!(queue.try_recv().is_none());
+    }
+}
+
+#[cfg(test)]
+mod preset_protocol_tests {
+    use super::*;
+    use omamix_core::params::StripParamUpdate;
+    use omamix_core::route::SourceKind;
+    use std::time::Duration;
+
+    fn queue_and_state(name: &str) -> (crate::rt::CommandQueue, Arc<ControlState>) {
+        let queue = crate::rt::CommandQueue::new();
+        let state = ControlState::new(Scene::empty(name), queue.sender());
+        (queue, state)
+    }
+
+    fn drain(queue: &crate::rt::CommandQueue) -> Vec<EngineCommand> {
+        let mut commands = Vec::new();
+        while let Some(command) = queue.try_recv() {
+            commands.push(command);
+        }
+        commands
+    }
+
+    fn preset_dir(label: &str) -> std::path::PathBuf {
+        let dir = omamix_core::test_temp_dir(label);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn save_preset(dir: &std::path::Path, name: &str, scene: &Scene) {
+        omamix_core::save_scene_file(&dir.join(format!("{name}.toml")), scene).unwrap();
+    }
+
+    fn capture_scene(name: &str, muted: bool) -> Scene {
+        let mut scene = Scene::empty(name);
+        let mut strip = omamix_core::Strip::new(
+            3,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        );
+        strip.mute = muted;
+        scene.strips.push(strip);
+        scene
+    }
+
+    #[test]
+    fn load_preset_replaces_the_scene_and_queues_one_replace() {
+        let (queue, state) = queue_and_state("live");
+        let dir = preset_dir("preset-load-replaces");
+        let mut preset = capture_scene("Stream", false);
+        preset.strips.push(omamix_core::Strip::new(
+            4,
+            "default",
+            SourceKind::DefaultSource,
+        ));
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        assert_eq!(state.scene_epoch(), 0);
+        assert_eq!(state.load_epoch(), 0);
+        state.load_preset(1, "Stream").unwrap();
+        assert_eq!(state.scene(), preset);
+        assert_eq!(state.scene_epoch(), 1);
+        assert_eq!(state.load_epoch(), 1);
+        match drain(&queue).as_slice() {
+            [EngineCommand::ReplaceScene(scene)] => assert_eq!(**scene, preset),
+            other => panic!("queue was {other:?}"),
+        }
+        assert_eq!(state.take_autosave(Duration::ZERO).as_ref(), Some(&preset));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_preset_errors_leave_the_scene_and_queue_alone() {
+        let (queue, state) = queue_and_state("live");
+        let before = state.scene();
+        let err = state.load_preset(1, "Stream").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this service does not load presets. Nothing was changed"
+        );
+        assert_eq!(state.scene(), before);
+        assert_eq!(state.scene_epoch(), 0);
+        assert_eq!(state.load_epoch(), 0);
+        assert!(state.take_autosave(Duration::ZERO).is_none());
+        assert!(queue.try_recv().is_none());
+
+        let dir = preset_dir("preset-load-errors");
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        let err = state.load_preset(1, "../x").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "scene preset name is invalid. Nothing was changed"
+        );
+        let err = state.load_preset(1, "Gone").unwrap_err();
+        assert_eq!(err.to_string(), "no preset named Gone. Nothing was changed");
+        fs::write(dir.join("Bad.toml"), "{{{ not a scene").unwrap();
+        let err = state.load_preset(1, "Bad").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("preset Bad could not be read: scene file is invalid:"),
+            "{err}"
+        );
+        assert!(err.to_string().ends_with(". Nothing was changed"), "{err}");
+        assert_eq!(state.scene(), before);
+        assert_eq!(state.scene_epoch(), 0);
+        assert_eq!(state.load_epoch(), 0);
+        assert!(state.take_autosave(Duration::ZERO).is_none());
+        assert!(queue.try_recv().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_attach_adds_a_default_strip_only_when_asked() {
+        let dir = preset_dir("preset-auto-attach");
+        let preset = capture_scene("Stream", false);
+        save_preset(&dir, "Stream", &preset);
+        let (queue, on) = queue_and_state("live");
+        on.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: true,
+        }));
+        on.load_preset(1, "Stream").unwrap();
+        let loaded = on.scene();
+        assert!(
+            loaded
+                .strips
+                .iter()
+                .any(|strip| matches!(strip.source, SourceKind::DefaultSource))
+        );
+        assert_eq!(loaded.strips.len(), 2);
+        match drain(&queue).as_slice() {
+            [EngineCommand::ReplaceScene(scene)] => assert_eq!(scene.strips, loaded.strips),
+            other => panic!("queue was {other:?}"),
+        }
+        let (queue, off) = queue_and_state("live");
+        off.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        off.load_preset(1, "Stream").unwrap();
+        assert_eq!(off.scene().strips, preset.strips);
+        assert!(
+            !off.scene()
+                .strips
+                .iter()
+                .any(|strip| matches!(strip.source, SourceKind::DefaultSource))
+        );
+        let _ = drain(&queue);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_client_cannot_write_until_hello() {
+        let (queue, state) = queue_and_state("live");
+        let dir = preset_dir("preset-stale-write");
+        let preset = capture_scene("Stream", false);
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        let old = state.hello_for(1);
+        state.load_preset(2, "Stream").unwrap();
+        assert!(drain(&queue).len() == 1);
+        let refused = "the scene was replaced by a preset load. Fetch hello and retry";
+        for command in [
+            EngineCommand::ReplaceScene(Box::new(old.clone())),
+            EngineCommand::SetStripParam {
+                slot: 0,
+                update: StripParamUpdate::Mute(true),
+            },
+            EngineCommand::SetMasterFaderDb(-3.0),
+        ] {
+            let err = state.submit_from(1, command).unwrap_err();
+            assert_eq!(err.to_string(), refused);
+            assert!(queue.try_recv().is_none());
+        }
+        assert_eq!(state.scene(), preset);
+        let _ = state.hello_for(1);
+        let mut next = preset.clone();
+        next.name = "after-hello".into();
+        state
+            .submit_from(1, EngineCommand::ReplaceScene(Box::new(next.clone())))
+            .unwrap();
+        assert_eq!(state.scene().name, "after-hello");
+        assert!(matches!(
+            queue.try_recv(),
+            Some(EngineCommand::ReplaceScene(_))
+        ));
+
+        state.load_preset(2, "Stream").unwrap();
+        let _ = drain(&queue);
+        state
+            .submit_from(40, EngineCommand::SetMasterFaderDb(-4.0))
+            .unwrap();
+        assert_eq!(state.scene().master.fader_db(), -4.0);
+        let _ = drain(&queue);
+
+        let _ = state.hello_for(5);
+        state.load_preset(2, "Stream").unwrap();
+        let _ = drain(&queue);
+        assert!(
+            state
+                .submit_from(5, EngineCommand::SetMasterFaderDb(1.0))
+                .is_err()
+        );
+        assert!(queue.try_recv().is_none());
+        state.end_client(5);
+        state
+            .submit_from(5, EngineCommand::SetMasterFaderDb(-2.0))
+            .unwrap();
+        assert_eq!(state.scene().master.fader_db(), -2.0);
+        let _ = drain(&queue);
+
+        let mut back = Scene::empty("back");
+        back.strips = preset.strips.clone();
+        state
+            .submit(EngineCommand::ReplaceScene(Box::new(back.clone())))
+            .unwrap();
+        assert_eq!(state.scene().name, "back");
+        assert!(state.submit(EngineCommand::Shutdown).is_err());
+        assert_eq!(state.scene().name, "back");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_hold_keeps_the_loaded_scene_and_drops_a_stale_mute() {
+        let (queue, state) = queue_and_state("live");
+        let dir = preset_dir("preset-publish-hold");
+        let preset = capture_scene("Stream", false);
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        let mut live = capture_scene("live", false);
+        state
+            .submit(EngineCommand::ReplaceScene(Box::new(live.clone())))
+            .unwrap();
+        state
+            .submit(EngineCommand::SetStripParam {
+                slot: 0,
+                update: StripParamUpdate::Mute(true),
+            })
+            .unwrap();
+        assert!(state.scene().strips[0].mute);
+        live.strips[0].mute = true;
+        let _ = drain(&queue);
+        state.load_preset(1, "Stream").unwrap();
+        let _ = drain(&queue);
+        let loaded = state.scene();
+        assert!(!loaded.strips[0].mute);
+        state.publish_at(live.clone(), Levels::silent(), Instant::now());
+        assert_eq!(state.scene(), loaded);
+
+        let mut caught = loaded.clone();
+        match &mut caught.strips[0].source {
+            SourceKind::CaptureDevice { node_name } => *node_name = "node-b".into(),
+            other => panic!("source was {other:?}"),
+        }
+        state.publish_at(caught.clone(), Levels::silent(), Instant::now());
+        assert_eq!(state.scene(), caught);
+        let other = Scene::empty("other");
+        state.publish_at(other.clone(), Levels::silent(), Instant::now());
+        assert_eq!(state.scene(), other);
+
+        state.load_preset(1, "Stream").unwrap();
+        let _ = drain(&queue);
+        let loaded = state.scene();
+        let mark = Instant::now();
+        state.publish_at(live.clone(), Levels::silent(), mark);
+        assert_eq!(state.scene(), loaded);
+        state.publish_at(
+            live.clone(),
+            Levels::silent(),
+            mark + LOAD_HOLD_LIMIT + Duration::from_millis(1),
+        );
+        assert_eq!(state.scene(), live);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn levels_loaded_key_is_backward_compatible() {
+        let (queue, state) = queue_and_state("live");
+        let dir = preset_dir("preset-levels-loaded");
+        let preset = capture_scene("Stream", false);
+        save_preset(&dir, "Stream", &preset);
+        state.set_preset_source(Some(PresetSource {
+            dir: dir.clone(),
+            auto_attach_default: false,
+        }));
+        state.load_preset(1, "Stream").unwrap();
+        let _ = drain(&queue);
+        let text = finish_levels(&state, "published=1".into());
+        assert!(text.contains("scene=1\nloaded=1"), "{text}");
+        let plain = encode_levels(&Levels::silent());
+        assert!(!plain.contains("loaded="), "{plain}");
+
+        let mut rich = sample_levels(-12.0);
+        rich.scene_epoch = 4;
+        rich.integrated_lufs = Some(-23.0);
+        rich.momentary_lufs = -20.0;
+        rich.short_term_lufs = -21.0;
+        rich.sample_peak = -19.0;
+        rich.master_scope_l = vec![0.1, 0.2];
+        rich.master_scope_r = vec![0.3, 0.4];
+        rich.xruns = 2;
+        rich.null_cycles = 1;
+        rich.publish_mix_minus = true;
+        rich.mix_minus_exclude.push((1, true));
+        rich.double_capture.push("Recorder".to_string());
+        let ask = DisplayAsk {
+            lufs: true,
+            scope: true,
+            strips: vec![1],
+        };
+        let base = format!("{}\nscene=4", encode_levels_for(&rich, &ask));
+        let with_loaded = format!("{base}\nloaded=3");
+        let without = decode_levels(&base).unwrap();
+        let mut with = decode_levels(&with_loaded).unwrap();
+        assert_eq!(without.preset_epoch, 0);
+        assert_eq!(with.preset_epoch, 3);
+        assert_eq!(without.scene_epoch, 4);
+        assert_eq!(with.scene_epoch, without.scene_epoch);
+        assert_eq!(without.xruns, 2);
+        assert_eq!(without.null_cycles, 1);
+        assert_eq!(without.double_capture, vec!["Recorder".to_string()]);
+        assert_eq!(without.integrated_lufs, Some(-23.0));
+        with.preset_epoch = 0;
+        assert_eq!(
+            encode_levels_for(&with, &ask),
+            encode_levels_for(&without, &ask)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_round_trip_lists_loads_and_refuses_a_stale_command() {
+        let dir = preset_dir("preset-socket-round");
+        let files = preset_dir("preset-socket-files");
+        let mut late = Scene::empty("Late\tnight");
+        late.strips
+            .push(omamix_core::Strip::new(1, "mic", SourceKind::DefaultSource));
+        save_preset(&files, "Odd", &late);
+        let day = Scene::empty("Day\nnight");
+        save_preset(&files, "Day", &day);
+        let stream = capture_scene("Stream", false);
+        save_preset(&files, "Stream", &stream);
+        let path = dir.join("omamix.sock");
+        let (queue, state) = queue_and_state("live");
+        state.set_preset_source(Some(PresetSource {
+            dir: files.clone(),
+            auto_attach_default: false,
+        }));
+        let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
+        let mut client = ControlClient::connect(&path).unwrap();
+        assert_eq!(
+            client.presets().unwrap(),
+            vec![
+                "Day night".to_string(),
+                "Late night".to_string(),
+                "Stream".to_string()
+            ]
+        );
+        client.load_preset("Stream").unwrap();
+        assert_eq!(client.hello().unwrap(), stream);
+        assert_eq!(state.scene(), stream);
+
+        let mut raw = UnixStream::connect(&path).unwrap();
+        raw.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        write_frame(&mut raw, "load-preset\n../x").unwrap();
+        let reply = read_client_frame(&mut raw).unwrap();
+        assert!(reply.starts_with("err\n"), "{reply}");
+        assert!(reply.contains("scene preset name is invalid"), "{reply}");
+        drop(raw);
+
+        let mut early = ControlClient::connect(&path).unwrap();
+        let _ = early.hello().unwrap();
+        client.load_preset("Stream").unwrap();
+        let err = early
+            .submit(EngineCommand::SetMasterFaderDb(-3.0))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the scene was replaced by a preset load. Fetch hello and retry"
+        );
+        let _ = early.hello().unwrap();
+        early.submit(EngineCommand::SetMasterFaderDb(-3.0)).unwrap();
+        assert_eq!(state.scene().master.fader_db(), -3.0);
+        drop(early);
+        drop(client);
+        drop(server);
+        let _ = drain(&queue);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&files);
     }
 }

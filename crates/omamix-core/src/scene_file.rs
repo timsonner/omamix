@@ -161,8 +161,9 @@ pub fn load_scene_preset_at(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Result<Scene, SceneFileError> {
-    let path = scene_preset_path(name, xdg_config_home, home)?;
-    load_scene_file(&path)
+    sanitize_preset_name(name)?;
+    let dir = scenes_config_dir_with(xdg_config_home, home)?;
+    load_scene_preset_in(&dir, name)
 }
 
 pub fn list_scene_presets() -> Result<Vec<String>, SceneFileError> {
@@ -197,6 +198,11 @@ pub fn list_scene_presets_in(dir: &Path) -> Result<Vec<String>, SceneFileError> 
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+pub fn load_scene_preset_in(dir: &Path, name: &str) -> Result<Scene, SceneFileError> {
+    let stem = sanitize_preset_name(name)?;
+    load_scene_file(&dir.join(format!("{stem}.toml")))
 }
 
 pub fn save_scene_file(path: &Path, scene: &Scene) -> Result<(), SceneFileError> {
@@ -1527,5 +1533,48 @@ bypass = true
         assert!(written.contains("setup_done = true"));
         assert!(setup_marked_done("not toml"));
         assert!(!setup_marked_done("setup_done = false\n"));
+    }
+
+    #[test]
+    fn load_scene_preset_in_reads_a_saved_name_and_rejects_a_bad_one() {
+        let dir = crate::test_temp_dir("scene-load_scene_preset_in");
+        let _ = fs::remove_dir_all(&dir);
+        let scene = sample_scene();
+        save_scene_preset_at(
+            "Late night",
+            &scene,
+            Some(std::ffi::OsStr::new(dir.as_os_str())),
+            None,
+        )
+        .unwrap();
+        let scenes = dir.join("omamix").join("scenes");
+        let loaded = load_scene_preset_in(&scenes, "Late night").unwrap();
+        assert_eq!(loaded.name, "Late night");
+        assert_eq!(loaded.strips, scene.strips);
+        let via = load_scene_preset_at(
+            "Late night",
+            Some(std::ffi::OsStr::new(dir.as_os_str())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(via, loaded);
+        assert!(matches!(
+            load_scene_preset_in(&scenes, "../x").unwrap_err(),
+            SceneFileError::InvalidPresetName
+        ));
+        assert!(matches!(
+            load_scene_preset_in(&scenes, "a/b").unwrap_err(),
+            SceneFileError::InvalidPresetName
+        ));
+        assert!(matches!(
+            load_scene_preset_in(&scenes, "  ").unwrap_err(),
+            SceneFileError::InvalidPresetName
+        ));
+        assert!(
+            load_scene_preset_in(&scenes, "missing")
+                .unwrap_err()
+                .is_missing()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -124,14 +124,17 @@ fn parse(args: &[&str]) -> Result<Request, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown argument {other}. Usage: omactl status|mute|unmute|toggle-mute [--strip ID|NAME]"
+                    "unknown argument {other}. Usage: omactl status|mute|unmute|toggle-mute|presets|preset|load-preset NAME [--strip ID|NAME]"
                 ));
             }
         }
         index += 1;
     }
     let Some(verb) = verb else {
-        return Err("usage: omactl status|mute|unmute|toggle-mute [--strip ID|NAME]".to_string());
+        return Err(
+            "usage: omactl status|mute|unmute|toggle-mute|presets|preset|load-preset NAME [--strip ID|NAME]"
+                .to_string(),
+        );
     };
     Ok(Request { verb, strip })
 }
