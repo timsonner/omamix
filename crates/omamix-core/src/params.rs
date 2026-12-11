@@ -730,6 +730,7 @@ impl StripMixer {
         self.tap_nonfinite[slot] = 0;
         self.eq.reset_slot(slot);
         self.comp.reset_slot(slot);
+        self.nr.clear_align(slot);
         self.nr.take(slot)
     }
 
@@ -847,6 +848,7 @@ impl StripMixer {
             return;
         }
         self.ensure_rate(sample_rate);
+        self.nr.begin_block();
         let slots = inputs.len().min(STRIP_SLOT_COUNT);
 
         let mut any_solo = false;
@@ -901,11 +903,12 @@ impl StripMixer {
         }
 
         for frame in 0..frames {
+            self.nr.begin_frame();
             let mut left = 0.0f32;
             let mut right = 0.0f32;
             let duck_gain = if self.duck.active() {
-                self.duck
-                    .tick(duck_level(inputs, self.duck.sidechain_slot(), frame))
+                let level = duck_level(inputs, self.duck.sidechain_slot(), frame);
+                self.duck.tick(self.nr.align_level(level))
             } else {
                 1.0
             };
@@ -954,6 +957,7 @@ impl StripMixer {
                     scopes.write_at(slot, frame, y_l, y_r);
                 }
             }
+            self.nr.end_frame();
             out_left[frame] = finite_or(left, 0.0);
             out_right[frame] = finite_or(right, 0.0);
         }
@@ -1544,6 +1548,7 @@ mod tests {
                 ramp_alloc, 0,
                 "EQ and compressor ramp process allocated {ramp_alloc} times at {rate}"
             );
+            alignment_process_allocates_nothing(rate);
         }
         noise_reduction_suite();
     }
@@ -3128,6 +3133,422 @@ mod tests {
         assert_ne!(retired_raw, 0);
         drop(NrState::from_raw(warmup_back as *mut u8));
         drop(NrState::from_raw(retired_raw as *mut u8));
+        alignment_checks();
+    }
+
+    fn alignment_process_allocates_nothing(rate: u32) {
+        let frames = 128usize;
+        let bank = StripParamBank::new();
+        let mut mixer = StripMixer::new(rate);
+        let state = crate::nr::NrState::build(rate);
+        assert!(mixer.install_nr(0, state).is_none());
+        mixer.nr.adopt_slot(0, true, 1.0);
+        let input = vec![0.5f32; frames];
+        let inputs = [Some(StripBlockInput {
+            left: input.as_slice(),
+            right: input.as_slice(),
+        })];
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        let meters = StripMeterBank::new();
+        let mut scopes = ScopeBank::with_capacity(frames);
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut limit = LimitReader::bypassed();
+        let delay = crate::nr::delay_samples(rate) as usize;
+        let fade = crate::nr::fade_samples(rate) as usize;
+        let mut step =
+            |mixer: &mut StripMixer, left: &mut [f32], right: &mut [f32], sample_rate: u32| {
+                mixer.process(
+                    &bank,
+                    &mut eq,
+                    &mut comp,
+                    &mut limit,
+                    &meters,
+                    &mut scopes,
+                    &inputs,
+                    left,
+                    right,
+                    sample_rate,
+                );
+            };
+        let warmup = (delay + fade + 8).div_ceil(frames);
+        for _ in 0..warmup {
+            step(&mut mixer, &mut left, &mut right, rate);
+        }
+        crate::test_alloc::arm();
+        step(&mut mixer, &mut left, &mut right, rate);
+        let aligned = crate::test_alloc::disarm();
+        std::hint::black_box((&left, &right));
+        assert!(
+            left.iter()
+                .chain(right.iter())
+                .any(|sample| sample.abs() > 1.0e-6),
+            "aligned block was silent at {rate}"
+        );
+        assert_eq!(aligned, 0, "aligned block allocated {aligned} at {rate}");
+
+        let release_blocks = (fade * 2 + 8).div_ceil(frames);
+        crate::test_alloc::arm();
+        mixer.nr.adopt_slot(0, false, 1.0);
+        for _ in 0..release_blocks {
+            step(&mut mixer, &mut left, &mut right, rate);
+        }
+        let release = crate::test_alloc::disarm();
+        std::hint::black_box((&left, &right));
+        assert_eq!(release, 0, "release ramp allocated {release} at {rate}");
+
+        let engage_blocks = (fade + 8).div_ceil(frames);
+        crate::test_alloc::arm();
+        mixer.nr.adopt_slot(0, true, 1.0);
+        for _ in 0..engage_blocks {
+            step(&mut mixer, &mut left, &mut right, rate);
+        }
+        let engage = crate::test_alloc::disarm();
+        std::hint::black_box((&left, &right));
+        assert_eq!(engage, 0, "engage ramp allocated {engage} at {rate}");
+
+        let other = if rate == 44_100 { 48_000 } else { 44_100 };
+        crate::test_alloc::arm();
+        step(&mut mixer, &mut left, &mut right, other);
+        let changed = crate::test_alloc::disarm();
+        std::hint::black_box((&left, &right));
+        assert_eq!(changed, 0, "rate change allocated {changed} at {rate}");
+    }
+
+    fn alignment_checks() {
+        use crate::duck::{DuckControl, Ducking};
+        use crate::nr::{NrBank, delay_samples, fade_samples};
+
+        fn render_strips(
+            mixer: &mut StripMixer,
+            bank: &StripParamBank,
+            strips: &[(&[f32], &[f32])],
+            rate: u32,
+        ) -> (Vec<f32>, Vec<f32>) {
+            let frames = strips.iter().map(|(left, _)| left.len()).min().unwrap_or(0);
+            let mut limit = LimitReader::bypassed();
+            let mut eq = EqReader::flat();
+            let mut comp = CompReader::bypassed();
+            let meters = StripMeterBank::new();
+            let mut scopes = ScopeBank::with_capacity(8);
+            let mut left = vec![0.0; frames];
+            let mut right = vec![0.0; frames];
+            let inputs: Vec<Option<StripBlockInput<'_>>> = strips
+                .iter()
+                .map(|(strip_l, strip_r)| {
+                    Some(StripBlockInput {
+                        left: strip_l,
+                        right: strip_r,
+                    })
+                })
+                .collect();
+            mixer.process(
+                bank,
+                &mut eq,
+                &mut comp,
+                &mut limit,
+                &meters,
+                &mut scopes,
+                &inputs,
+                &mut left,
+                &mut right,
+                rate,
+            );
+            (left, right)
+        }
+
+        fn matches_shifted(actual: &[f32], reference: &[f32], delay: usize, tol: f32) {
+            assert_eq!(actual.len(), reference.len());
+            for (index, sample) in actual.iter().enumerate() {
+                let expected = if index < delay {
+                    0.0
+                } else {
+                    reference[index - delay]
+                };
+                let err = (sample - expected).abs();
+                assert!(
+                    err <= tol,
+                    "index {index} actual {sample} expected {expected} err {err}"
+                );
+            }
+        }
+
+        fn only_nonzero_at(samples: &[f32], index: usize) {
+            assert!(index < samples.len(), "index {index} len {}", samples.len());
+            for (cursor, sample) in samples.iter().enumerate() {
+                if cursor == index {
+                    assert!(sample.abs() > 1.0e-5, "missing peak at {index}: {sample}");
+                } else {
+                    assert_eq!(*sample, 0.0, "extra sample at {cursor}: {sample}");
+                }
+            }
+        }
+
+        fn max_step(samples: &[f32]) -> f32 {
+            let mut peak = 0.0f32;
+            for pair in samples.windows(2) {
+                peak = peak.max((pair[1] - pair[0]).abs());
+            }
+            peak
+        }
+
+        for rate in [48_000u32, 44_100] {
+            let delay = delay_samples(rate) as usize;
+            let fade = fade_samples(rate) as usize;
+            let place = delay + fade + 2;
+            let frames = place + delay + 8;
+            let mut input = vec![0.0f32; frames];
+            input[place] = 0.25;
+            let bank = StripParamBank::new();
+            let mut reference = StripMixer::new(rate);
+            reference.set_publish_mix_minus(true);
+            let (ref_l, ref_r) = render_strips(
+                &mut reference,
+                &bank,
+                &[(&input, &input), (&input, &input)],
+                rate,
+            );
+            let (ref_minus_l, ref_minus_r) = {
+                let (left, right) = reference.mix_minus_samples();
+                (left.to_vec(), right.to_vec())
+            };
+            let mut mixer = StripMixer::new(rate);
+            mixer.set_publish_mix_minus(true);
+            mixer.set_nr(1, true, 0.0);
+            let (out_l, out_r) = render_strips(
+                &mut mixer,
+                &bank,
+                &[(&input, &input), (&input, &input)],
+                rate,
+            );
+            let tol = 1.0e-5;
+            let at = place + delay;
+            only_nonzero_at(&out_l, at);
+            only_nonzero_at(&out_r, at);
+            matches_shifted(&out_l, &ref_l, delay, tol);
+            matches_shifted(&out_r, &ref_r, delay, tol);
+            let (minus_l, minus_r) = mixer.mix_minus_samples();
+            only_nonzero_at(minus_l, at);
+            only_nonzero_at(minus_r, at);
+            matches_shifted(minus_l, &ref_minus_l, delay, tol);
+            matches_shifted(minus_r, &ref_minus_r, delay, tol);
+
+            assert!(bank.apply(1, StripParamUpdate::MixMinusExclude(true)));
+            let mut excluded_ref = StripMixer::new(rate);
+            excluded_ref.set_publish_mix_minus(true);
+            let _ = render_strips(
+                &mut excluded_ref,
+                &bank,
+                &[(&input, &input), (&input, &input)],
+                rate,
+            );
+            let (ex_ref_l, ex_ref_r) = {
+                let (left, right) = excluded_ref.mix_minus_samples();
+                (left.to_vec(), right.to_vec())
+            };
+            let mut excluded = StripMixer::new(rate);
+            excluded.set_publish_mix_minus(true);
+            excluded.set_nr(1, true, 0.0);
+            let _ = render_strips(
+                &mut excluded,
+                &bank,
+                &[(&input, &input), (&input, &input)],
+                rate,
+            );
+            let (ex_l, ex_r) = excluded.mix_minus_samples();
+            only_nonzero_at(ex_l, at);
+            only_nonzero_at(ex_r, at);
+            matches_shifted(ex_l, &ex_ref_l, delay, tol);
+            matches_shifted(ex_r, &ex_ref_r, delay, tol);
+
+            let mut dry_in = vec![0.0f32; 64];
+            dry_in[17] = 0.25;
+            let dry_bank = StripParamBank::new();
+            let mut dry = StripMixer::new(rate);
+            let (dry_l, dry_r) = render_strips(&mut dry, &dry_bank, &[(&dry_in, &dry_in)], rate);
+            for (index, sample) in dry_in.iter().enumerate() {
+                assert_eq!(
+                    dry_l[index].to_bits(),
+                    sample.to_bits(),
+                    "dry left {index} at {rate}"
+                );
+                assert_eq!(
+                    dry_r[index].to_bits(),
+                    sample.to_bits(),
+                    "dry right {index} at {rate}"
+                );
+            }
+
+            let nr_bank = NrBank::new();
+            assert_eq!(nr_bank.delay_samples(rate), 0);
+            assert_eq!(nr_bank.delay_samples_included(rate, 0), 0);
+            assert_eq!(nr_bank.delay_samples_included(rate, 1), 0);
+            assert!(nr_bank.store(0, true, 1.0));
+            assert_eq!(nr_bank.delay_samples(rate), delay_samples(rate));
+            assert_eq!(nr_bank.delay_samples_included(rate, 1), delay_samples(rate));
+            nr_bank.reset_slot(0);
+
+            let lead = delay + fade + 2_000;
+            let enable_at = lead;
+            let disable_at = enable_at + fade + 2_000;
+            let chunk = 64usize;
+            let release_at = disable_at + fade * 2 + chunk + 16;
+            let total = release_at + 256;
+            let tone = sine(180.0, 0.5, total, rate);
+            let silence = vec![0.0f32; total];
+            let tone_bank = StripParamBank::new();
+            let mut tone_mixer = StripMixer::new(rate);
+            tone_mixer.align_to_targets(&tone_bank, 2);
+            let mut heard = Vec::with_capacity(total);
+            let push_range =
+                |mixer: &mut StripMixer, start: usize, end: usize, out: &mut Vec<f32>| {
+                    let mut cursor = start;
+                    while cursor < end {
+                        let next = (cursor + chunk).min(end);
+                        let (left, _) = render_strips(
+                            mixer,
+                            &tone_bank,
+                            &[
+                                (&tone[cursor..next], &tone[cursor..next]),
+                                (&silence[cursor..next], &silence[cursor..next]),
+                            ],
+                            rate,
+                        );
+                        out.extend_from_slice(&left);
+                        cursor = next;
+                    }
+                };
+            push_range(&mut tone_mixer, 0, enable_at, &mut heard);
+            tone_mixer.set_nr(1, true, 0.0);
+            push_range(&mut tone_mixer, enable_at, disable_at, &mut heard);
+            tone_mixer.set_nr(1, false, 1.0);
+            push_range(&mut tone_mixer, disable_at, total, &mut heard);
+            assert_eq!(heard.len(), total);
+            for (index, sample) in heard[..enable_at].iter().enumerate() {
+                assert_eq!(
+                    sample.to_bits(),
+                    tone[index].to_bits(),
+                    "lead {index} at {rate}"
+                );
+            }
+            let steady = max_step(&heard[enable_at - 2_000..enable_at]);
+            let engage_step = max_step(&heard[enable_at - 1..enable_at + fade + 8]);
+            let release_step = max_step(&heard[disable_at - 1..release_at]);
+            assert!(
+                engage_step <= steady + 0.02 && engage_step <= 0.05,
+                "engage {engage_step} steady {steady} at {rate}"
+            );
+            assert!(
+                release_step <= steady + 0.02 && release_step <= 0.05,
+                "release {release_step} steady {steady} at {rate}"
+            );
+            for index in (enable_at + fade + 8)..disable_at {
+                let err = (heard[index] - tone[index - delay]).abs();
+                assert!(err <= 1.0e-6, "delayed {index} err {err} at {rate}");
+            }
+            for index in release_at..total {
+                assert_eq!(
+                    heard[index].to_bits(),
+                    tone[index].to_bits(),
+                    "released {index} at {rate}"
+                );
+            }
+            let mut spiked = heard.clone();
+            spiked[enable_at] = spiked[enable_at - 1] + 0.5;
+            let spike = max_step(&spiked[enable_at - 1..enable_at + 2]);
+            assert!(
+                spike > steady + 0.02,
+                "spike {spike} did not clear the slack"
+            );
+            assert!(spike > 0.05, "spike {spike} did not clear 0.05");
+
+            let onset = delay + fade + 64;
+            let duck_frames = onset + rate as usize / 20;
+            let mut side = vec![0.0f32; duck_frames];
+            let music = vec![0.5f32; duck_frames];
+            let quiet = vec![0.0f32; duck_frames];
+            let mut cursor = onset;
+            while cursor < duck_frames {
+                side[cursor] = 0.5;
+                cursor += 50;
+            }
+            let duck_bank = StripParamBank::new();
+            assert!(duck_bank.apply(0, StripParamUpdate::Pan(-1.0)));
+            assert!(duck_bank.apply(1, StripParamUpdate::Pan(1.0)));
+            let mut settings = Ducking::off();
+            settings.set_enabled(true);
+            settings.set_threshold_db(-24.0);
+            settings.set_depth_db(10.0);
+            settings.set_attack_ms(10.0);
+            settings.set_hold_ms(250.0);
+            let control = DuckControl::new();
+            control.store(settings.to_block(0, 0));
+            let duck_offset = |nr_on: bool| -> usize {
+                let mut ducked = StripMixer::new(rate);
+                ducked.align_to_targets(&duck_bank, 3);
+                ducked.load_duck(&control);
+                if nr_on {
+                    ducked.set_nr(2, true, 0.0);
+                }
+                let (voice, music_out) = render_strips(
+                    &mut ducked,
+                    &duck_bank,
+                    &[(&side, &side), (&music, &music), (&quiet, &quiet)],
+                    rate,
+                );
+                let voice_at = voice
+                    .iter()
+                    .position(|sample| sample.abs() > 0.2)
+                    .expect("voice onset");
+                let steady = music_out[voice_at - 1].abs();
+                assert!(steady > 0.4, "music steady {steady} at {rate}");
+                let drop_at = music_out
+                    .iter()
+                    .enumerate()
+                    .skip(voice_at)
+                    .find(|(_, sample)| sample.abs() < steady * 0.9)
+                    .expect("duck drop")
+                    .0;
+                drop_at - voice_at
+            };
+            let off_offset = duck_offset(false);
+            let on_offset = duck_offset(true);
+            assert!(
+                (off_offset as i32 - on_offset as i32).abs() <= 1,
+                "duck offset off {off_offset} on {on_offset} at {rate}"
+            );
+
+            let mut replay = StripMixer::new(rate);
+            replay.set_nr(1, true, 0.0);
+            let settle_n = delay + fade + 4;
+            let zeros = vec![0.0f32; settle_n];
+            let _ = render_strips(
+                &mut replay,
+                &bank,
+                &[(&zeros, &zeros), (&zeros, &zeros)],
+                rate,
+            );
+            let blip = vec![0.25f32; 1];
+            let none = vec![0.0f32; 1];
+            let _ = render_strips(&mut replay, &bank, &[(&blip, &blip), (&none, &none)], rate);
+            let gap_n = delay / 2;
+            let gap = vec![0.0f32; gap_n];
+            let _ = render_strips(&mut replay, &bank, &[(&gap, &gap), (&gap, &gap)], rate);
+            let _ = replay.reset_slot(0);
+            let tail_n = delay + 4;
+            let tail = vec![0.0f32; tail_n];
+            let (tail_l, tail_r) =
+                render_strips(&mut replay, &bank, &[(&tail, &tail), (&tail, &tail)], rate);
+            assert!(
+                tail_l.iter().all(|sample| sample.abs() < 1.0e-6),
+                "reset replayed left audio at {rate}"
+            );
+            assert!(
+                tail_r.iter().all(|sample| sample.abs() < 1.0e-6),
+                "reset replayed right audio at {rate}"
+            );
+        }
     }
 
     fn sine(freq: f32, amp: f32, frames: usize, rate: u32) -> Vec<f32> {

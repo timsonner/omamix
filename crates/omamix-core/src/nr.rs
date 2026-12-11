@@ -8,6 +8,7 @@ pub const NR_FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
 const SCALE: f32 = 32_768.0;
 const HIST: usize = 8;
 const MAX_DELAY: usize = 8_192;
+const ALIGN_CAP: usize = 7_680;
 const WET_CAP: usize = 4_096;
 const RATE_MIN: u32 = 8_000;
 const RATE_MAX: u32 = 384_000;
@@ -414,19 +415,19 @@ impl Slot {
         self.mix_y
     }
 
-    fn tick(&mut self, left: f32, right: f32) -> (f32, f32) {
+    fn tick(&mut self, left: f32, right: f32, base_l: f32, base_r: f32) -> (f32, f32) {
         if !self.enabled && self.gain <= 0.0 {
-            return (left, right);
+            return (base_l, base_r);
         }
         let mix = self.smooth_mix();
         let Some(pair) = self.pair.as_mut() else {
-            return (left, right);
+            return (base_l, base_r);
         };
         let (wet_l, wet_r, ready) = pair.push(left, right, mix);
         if self.enabled {
             if !self.primed {
                 if !ready {
-                    return (left, right);
+                    return (base_l, base_r);
                 }
                 self.primed = true;
             }
@@ -437,7 +438,7 @@ impl Slot {
             self.gain = if next <= 0.0 { 0.0 } else { next };
             if self.gain <= 0.0 {
                 self.primed = false;
-                return (left, right);
+                return (base_l, base_r);
             }
         }
         if self.gain >= 1.0 {
@@ -445,14 +446,128 @@ impl Slot {
         }
         let (dry_g, wet_g) = equal_power(self.gain);
         (
-            finite_sample(left * dry_g + wet_l * wet_g),
-            finite_sample(right * dry_g + wet_r * wet_g),
+            finite_sample(base_l * dry_g + wet_l * wet_g),
+            finite_sample(base_r * dry_g + wet_r * wet_g),
         )
+    }
+}
+
+/// Shared delay that lines every strip up with noise reduction.
+///
+/// `lines` is slot-major, then channel, then [`ALIGN_CAP`] samples. Every
+/// participating slot writes its row on every frame, so the engage ramp
+/// already has history. `gain` crossfades from the raw sample into that delay.
+struct Align {
+    lines: Box<[f32]>,
+    det: Box<[f32]>,
+    len: usize,
+    idx: usize,
+    gain: f32,
+    step: f32,
+    target: bool,
+    warm: usize,
+}
+
+impl Align {
+    fn new(rate: u32) -> Self {
+        let len = delay_samples(rate) as usize;
+        Self {
+            lines: vec![0.0; STRIP_SLOT_COUNT * 2 * ALIGN_CAP].into_boxed_slice(),
+            det: vec![0.0; ALIGN_CAP].into_boxed_slice(),
+            len,
+            idx: 0,
+            gain: 0.0,
+            step: fade_step(rate),
+            target: false,
+            warm: len,
+        }
+    }
+
+    fn set_rate(&mut self, rate: u32) {
+        let len = delay_samples(rate) as usize;
+        self.len = len;
+        self.step = fade_step(rate);
+        self.idx = 0;
+        self.gain = 0.0;
+        self.target = false;
+        self.warm = len;
+        let rows = STRIP_SLOT_COUNT * 2;
+        for row in 0..rows {
+            let start = row * ALIGN_CAP;
+            self.lines[start..start + len].fill(0.0);
+        }
+        self.det[..len].fill(0.0);
+    }
+
+    fn exchange(&mut self, slot: usize, left: f32, right: f32) -> (f32, f32) {
+        let index = self.idx;
+        let left_at = slot * 2 * ALIGN_CAP + index;
+        let right_at = left_at + ALIGN_CAP;
+        let old_l = self.lines[left_at];
+        let old_r = self.lines[right_at];
+        self.lines[left_at] = left;
+        self.lines[right_at] = right;
+        (old_l, old_r)
+    }
+
+    fn base(&self, left: f32, right: f32, delayed_l: f32, delayed_r: f32) -> (f32, f32) {
+        if self.gain <= 0.0 {
+            return (left, right);
+        }
+        if self.gain >= 1.0 {
+            return (delayed_l, delayed_r);
+        }
+        let (dry, wet) = equal_power(self.gain);
+        (
+            finite_sample(left * dry + delayed_l * wet),
+            finite_sample(right * dry + delayed_r * wet),
+        )
+    }
+
+    fn begin_frame(&mut self) {
+        if self.warm > 0 {
+            self.warm -= 1;
+            self.gain = 0.0;
+            return;
+        }
+        if self.target {
+            let next = self.gain + self.step;
+            self.gain = if next >= 1.0 { 1.0 } else { next };
+        } else {
+            let next = self.gain - self.step;
+            self.gain = if next <= 0.0 { 0.0 } else { next };
+        }
+    }
+
+    fn advance(&mut self) {
+        let next = self.idx + 1;
+        self.idx = if next >= self.len { 0 } else { next };
+    }
+
+    fn level(&mut self, level: f32) -> f32 {
+        let index = self.idx;
+        let old = self.det[index];
+        self.det[index] = level;
+        if self.gain <= 0.0 {
+            level
+        } else if self.gain >= 1.0 {
+            old
+        } else {
+            level * (1.0 - self.gain) + old * self.gain
+        }
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        let len = self.len;
+        let left = slot * 2 * ALIGN_CAP;
+        self.lines[left..left + len].fill(0.0);
+        self.lines[left + ALIGN_CAP..left + ALIGN_CAP + len].fill(0.0);
     }
 }
 
 pub struct NrRuntime {
     slots: Box<[Slot]>,
+    align: Align,
     rate: u32,
 }
 
@@ -472,7 +587,11 @@ impl NrRuntime {
             .map(|_| Slot::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { slots, rate }
+        Self {
+            slots,
+            align: Align::new(rate),
+            rate,
+        }
     }
 
     pub fn install(&mut self, slot: usize, state: NrState) -> Option<NrState> {
@@ -512,6 +631,44 @@ impl NrRuntime {
         for slot in self.slots.iter_mut() {
             slot.set_rate(rate);
         }
+        self.align.set_rate(rate);
+    }
+
+    /// Alignment stays up while any slot is enabled or still fading out.
+    pub fn begin_block(&mut self) {
+        self.align.target = self
+            .slots
+            .iter()
+            .any(|slot| slot.enabled || slot.gain > 0.0);
+    }
+
+    /// Advance the alignment crossfade by one frame.
+    ///
+    /// After construction or a rate change, the gain stays at 0 for `len`
+    /// frames so the delay lines hold real samples before the ramp.
+    pub fn begin_frame(&mut self) {
+        self.align.begin_frame();
+    }
+
+    /// Advance the shared write position. No division.
+    pub fn end_frame(&mut self) {
+        self.align.advance();
+    }
+
+    /// Delay a ducking detector level by the same alignment gain as the audio.
+    ///
+    /// At gain 0 this returns `level` with the same bits. At gain 1 it
+    /// returns the level from `len` frames ago.
+    pub fn align_level(&mut self, level: f32) -> f32 {
+        self.align.level(level)
+    }
+
+    /// Zero one slot's delay-line rows. Used when that slot is reused.
+    pub fn clear_align(&mut self, slot: usize) {
+        if slot >= STRIP_SLOT_COUNT {
+            return;
+        }
+        self.align.clear_slot(slot);
     }
 
     pub fn set(&mut self, slot: usize, enabled: bool, mix: f32) {
@@ -538,11 +695,19 @@ impl NrRuntime {
         drop(self.take(slot));
     }
 
+    /// One sample pair for `slot`.
+    ///
+    /// [`Self::begin_block`], [`Self::begin_frame`], and [`Self::end_frame`]
+    /// arm the shared alignment delay. A caller that never calls them leaves
+    /// the alignment gain at 0. A strip with noise reduction off, or one that
+    /// is still priming, then returns `left` and `right` with the same bits.
     pub fn tick(&mut self, slot: usize, left: f32, right: f32) -> (f32, f32) {
-        match self.slots.get_mut(slot) {
-            Some(slot) => slot.tick(left, right),
-            None => (left, right),
+        if slot >= self.slots.len() {
+            return (left, right);
         }
+        let (delayed_l, delayed_r) = self.align.exchange(slot, left, right);
+        let (base_l, base_r) = self.align.base(left, right, delayed_l, delayed_r);
+        self.slots[slot].tick(left, right, base_l, base_r)
     }
 
     pub fn misses(&self, slot: usize) -> u64 {
@@ -599,14 +764,12 @@ impl NrBank {
         }
     }
 
-    pub fn delay_samples_included(&self, rate: u32, excluded: u64) -> u32 {
-        let any = self.slots.iter().enumerate().any(|(slot, cell)| {
-            if slot < 64 && excluded & (1_u64 << slot) != 0 {
-                return false;
-            }
-            unpack(cell.load(Ordering::Acquire)).0
-        });
-        if any { delay_samples(rate) } else { 0 }
+    /// Delay while any strip has noise reduction on.
+    ///
+    /// Alignment delays every strip, including one Mix Minus excludes, so
+    /// the mask does not change this count.
+    pub fn delay_samples_included(&self, rate: u32, _excluded: u64) -> u32 {
+        self.delay_samples(rate)
     }
 }
 
@@ -664,5 +827,91 @@ mod tests {
         assert_eq!(fade_samples(44_100), 662);
         assert_eq!(fade_samples(48_000), 720);
         assert_eq!(fade_samples(96_000), 1_440);
+    }
+
+    #[test]
+    fn align_cap_is_the_max_rate_delay() {
+        let cap = delay_samples(RATE_MAX) as usize;
+        assert_eq!(ALIGN_CAP, cap);
+        assert!(cap <= MAX_DELAY);
+    }
+
+    #[test]
+    fn align_ring_reads_the_sample_from_len_frames_ago() {
+        for rate in [44_100u32, 48_000, RATE_MAX] {
+            let mut align = Align::new(rate);
+            let len = align.len;
+            assert_eq!(len, delay_samples(rate) as usize);
+            assert!(len <= ALIGN_CAP);
+            for frame in 0..(len * 2) {
+                let left = frame as f32 * 0.001;
+                let right = -left;
+                let (old_l, old_r) = align.exchange(3, left, right);
+                let (other_l, other_r) = align.exchange(4, 0.25, -0.5);
+                if frame < len {
+                    assert_eq!(old_l, 0.0, "rate {rate} frame {frame}");
+                    assert_eq!(old_r, 0.0, "rate {rate} frame {frame}");
+                    assert_eq!(other_l, 0.0);
+                    assert_eq!(other_r, 0.0);
+                } else {
+                    let prev = (frame - len) as f32 * 0.001;
+                    assert_eq!(old_l, prev, "rate {rate} frame {frame}");
+                    assert_eq!(old_r, -prev, "rate {rate} frame {frame}");
+                    assert_eq!(other_l.to_bits(), 0.25f32.to_bits());
+                    assert_eq!(other_r.to_bits(), (-0.5f32).to_bits());
+                }
+                align.advance();
+            }
+        }
+    }
+
+    #[test]
+    fn align_gain_ramp_reaches_both_endpoints() {
+        for rate in [44_100u32, 48_000] {
+            let mut runtime = NrRuntime::new(rate);
+            runtime.slots[0].enabled = true;
+            runtime.begin_block();
+            assert!(runtime.align.target);
+            let warm = runtime.align.warm;
+            assert_eq!(warm, delay_samples(rate) as usize);
+            for _ in 0..warm {
+                runtime.begin_frame();
+                assert_eq!(runtime.align.gain, 0.0);
+                runtime.end_frame();
+            }
+            let fade = fade_samples(rate) as usize;
+            for _ in 0..(fade + 1) {
+                runtime.begin_frame();
+                runtime.end_frame();
+            }
+            assert_eq!(runtime.align.gain, 1.0);
+            let mid_off = {
+                runtime.slots[0].enabled = false;
+                runtime.slots[0].gain = 0.0;
+                runtime.begin_block();
+                assert!(!runtime.align.target);
+                runtime.begin_frame();
+                runtime.align.gain
+            };
+            assert!(mid_off < 1.0);
+            runtime.slots[0].enabled = true;
+            runtime.begin_block();
+            assert!(runtime.align.target);
+            runtime.begin_frame();
+            assert!(runtime.align.gain > mid_off);
+            for _ in 0..(fade + 1) {
+                runtime.begin_frame();
+                runtime.end_frame();
+            }
+            assert_eq!(runtime.align.gain, 1.0);
+            runtime.slots[0].enabled = false;
+            runtime.slots[0].gain = 0.0;
+            runtime.begin_block();
+            for _ in 0..(fade + 1) {
+                runtime.begin_frame();
+                runtime.end_frame();
+            }
+            assert_eq!(runtime.align.gain, 0.0);
+        }
     }
 }
