@@ -84,9 +84,12 @@ impl AutoRouteMemory {
 /// Add strips for live apps that match `scene.auto_route`.
 ///
 /// Returns the ids of strips created on this call, in creation order.
-/// An existing strip is never changed. The same inputs a second time
+/// An existing strip is never changed. A live app that already has a
+/// strip is remembered, so deleting that strip while the app is still
+/// playing does not bring it back. The same inputs a second time
 /// return an empty list.
 pub fn apply(scene: &mut Scene, live: &[ListedNode], memory: &mut AutoRouteMemory) -> Vec<u64> {
+    normalize_memory(memory);
     let apps = live_apps(live);
     let live_keys: BTreeSet<(String, String)> = apps.iter().map(|app| app.key.clone()).collect();
     memory.created.retain(|key| live_keys.contains(key));
@@ -95,6 +98,8 @@ pub fn apply(scene: &mut Scene, live: &[ListedNode], memory: &mut AutoRouteMemor
     let mut created_ids = Vec::new();
     for app in apps {
         if scene_has_app(scene, app.application_name, app.binary) {
+            memory.dismissed.remove(&app.key);
+            memory.created.insert(app.key);
             continue;
         }
         if memory.dismissed.contains(&app.key) {
@@ -141,10 +146,7 @@ fn live_apps(live: &[ListedNode]) -> Vec<LiveApp<'_>> {
         {
             continue;
         }
-        let key = (
-            node.application_name.to_lowercase(),
-            node.binary.to_lowercase(),
-        );
+        let key = identity_key(&node.application_name, &node.binary);
         if let Some(app) = grouped.get_mut(&key) {
             app.nodes.push(node);
         } else {
@@ -172,9 +174,31 @@ fn winning_rule(scene: &Scene, app: &LiveApp<'_>) -> Option<(bool, String)> {
         .map(|rule| (rule.route_to_omamix, rule.strip_name.clone()))
 }
 
+fn identity_key(application_name: &str, binary: &str) -> (String, String) {
+    (application_name.to_lowercase(), binary.to_lowercase())
+}
+
+fn normalize_memory(memory: &mut AutoRouteMemory) {
+    memory.created = memory
+        .created
+        .iter()
+        .map(|(name, binary)| identity_key(name, binary))
+        .collect();
+    memory.dismissed = memory
+        .dismissed
+        .iter()
+        .map(|(name, binary)| identity_key(name, binary))
+        .collect();
+}
+
 fn scene_has_app(scene: &Scene, application_name: &str, binary: &str) -> bool {
+    let want = identity_key(application_name, binary);
     scene.strips.iter().any(|strip| match &strip.source {
-        SourceKind::Application(key) => key.matches(application_name, binary),
+        SourceKind::Application(key) => {
+            !key.application_name.is_empty()
+                && !key.binary.is_empty()
+                && identity_key(&key.application_name, &key.binary) == want
+        }
         _ => false,
     })
 }
@@ -644,5 +668,150 @@ mod tests {
         memory.clear();
         assert_eq!(apply(&mut scene, &live, &mut memory), vec![1]);
         assert_eq!(scene.strips.len(), 1);
+    }
+
+    fn app_strip(id: u64, name: &str, application_name: &str, binary: &str) -> Strip {
+        Strip::new(
+            id,
+            name,
+            SourceKind::Application(RouteKey::new(application_name, binary)),
+        )
+    }
+
+    #[test]
+    fn deleting_a_loaded_or_manual_strip_does_not_resurrect_it_while_live() {
+        let player = app("Player", "player-bin", "out");
+        let mut scene = Scene::empty("desk");
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player-bin"));
+        scene
+            .strips
+            .push(app_strip(7, "kept", "Player", "player-bin"));
+        let mut memory = AutoRouteMemory::default();
+        let live = [player.clone()];
+        assert!(apply(&mut scene, &live, &mut memory).is_empty());
+        assert_eq!(scene.strips.len(), 1);
+        assert!(
+            memory
+                .created
+                .contains(&identity_key("Player", "player-bin"))
+        );
+        assert!(memory.dismissed.is_empty());
+
+        scene.strips.clear();
+        for _ in 0..3 {
+            assert!(apply(&mut scene, &live, &mut memory).is_empty());
+            assert!(scene.strips.is_empty());
+        }
+        assert!(
+            memory
+                .dismissed
+                .contains(&identity_key("player", "player-bin"))
+        );
+        assert!(memory.created.is_empty());
+
+        assert!(apply(&mut scene, &[], &mut memory).is_empty());
+        assert!(memory.created.is_empty());
+        assert!(memory.dismissed.is_empty());
+        let ids = apply(&mut scene, &live, &mut memory);
+        assert_eq!(ids, vec![1]);
+        assert_eq!(scene.strips.len(), 1);
+
+        let browser = app("Browser", "browser-bin", "bout");
+        let mut scene = Scene::empty("desk");
+        let mut memory = AutoRouteMemory::default();
+        assert!(apply(&mut scene, std::slice::from_ref(&browser), &mut memory).is_empty());
+        assert!(memory.created.is_empty());
+        scene
+            .strips
+            .push(app_strip(4, "hand", "Browser", "browser-bin"));
+        assert!(apply(&mut scene, std::slice::from_ref(&browser), &mut memory).is_empty());
+        assert_eq!(scene.strips.len(), 1);
+        assert!(
+            memory
+                .created
+                .contains(&identity_key("browser", "browser-bin"))
+        );
+        scene.strips.clear();
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("browser", "browser-bin"));
+        assert!(apply(&mut scene, std::slice::from_ref(&browser), &mut memory).is_empty());
+        assert!(scene.strips.is_empty());
+        assert!(
+            memory
+                .dismissed
+                .contains(&identity_key("Browser", "browser-bin"))
+        );
+        assert!(apply(&mut scene, &[], &mut memory).is_empty());
+        assert_eq!(
+            apply(&mut scene, std::slice::from_ref(&browser), &mut memory),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn an_existing_strip_with_different_case_is_not_duplicated() {
+        let mut scene = Scene::empty("desk");
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player-bin"));
+        scene
+            .strips
+            .push(app_strip(2, "kept", "PLAYER", "PLAYER-BIN"));
+        let before = scene.clone();
+        let mut memory = AutoRouteMemory::default();
+        let live = [app("Player", "player-bin", "out")];
+        assert!(apply(&mut scene, &live, &mut memory).is_empty());
+        assert_eq!(scene, before);
+        assert!(
+            memory
+                .created
+                .contains(&identity_key("PLAYER", "player-bin"))
+        );
+        assert!(memory.dismissed.is_empty());
+
+        scene.strips.clear();
+        let later = [app("PLAYER", "Player-Bin", "out")];
+        assert!(apply(&mut scene, &later, &mut memory).is_empty());
+        assert!(scene.strips.is_empty());
+        assert!(
+            memory
+                .dismissed
+                .contains(&identity_key("player", "PLAYER-BIN"))
+        );
+        assert!(memory.created.is_empty());
+
+        let mut seeded = AutoRouteMemory::default();
+        seeded
+            .created
+            .insert(("Player".into(), "Player-Bin".into()));
+        let mut fresh = Scene::empty("desk");
+        fresh
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player-bin"));
+        assert!(apply(&mut fresh, &live, &mut seeded).is_empty());
+        assert!(fresh.strips.is_empty());
+        assert!(
+            seeded
+                .dismissed
+                .contains(&identity_key("player", "player-bin"))
+        );
+        assert!(!seeded.created.iter().any(|(name, binary)| {
+            name.chars().any(char::is_uppercase) || binary.chars().any(char::is_uppercase)
+        }));
+
+        let music = [app("müzik", "player-bin", "out")];
+        let mut scene = Scene::empty("desk");
+        scene.auto_route.push(with_binary("player-bin"));
+        let mut key = RouteKey::new("Müzik", "Player-Bin");
+        key.media_name = "tab-1".into();
+        scene
+            .strips
+            .push(Strip::new(5, "tab", SourceKind::Application(key)));
+        let before = scene.clone();
+        assert!(apply(&mut scene, &music, &mut AutoRouteMemory::default()).is_empty());
+        assert_eq!(scene, before);
     }
 }
