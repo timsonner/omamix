@@ -1,0 +1,199 @@
+version = 1
+name = "desk"
+
+[master]
+fader_db = -6.0
+eq_enabled = true
+compressor_enabled = true
+limiter_enabled = true
+limiter_ceiling_dbtp = -2.0
+monitor_mix = true
+
+[master.eq]
+sample_rate = 48000
+hpf_enabled = true
+hpf_hz = 100.0
+bands = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    3.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+
+[master.compressor]
+sample_rate = 48000
+enabled = true
+threshold_db = -24.0
+ratio = 2.0
+attack_ms = 20.0
+release_ms = 200.0
+knee_db = 6.0
+makeup_db = 1.0
+
+[master.limiter]
+sample_rate = 48000
+enabled = true
+ceiling_db = -2.0
+lookahead_ms = 10.0
+
+[[strips]]
+role = "device:node-a"
+name = "mic"
+id = 4
+fader_db = -3.0
+trim_db = 2.0
+mute = true
+solo = true
+pan = -0.5
+enabled = false
+monitor_headphones = true
+
+[strips.eq]
+sample_rate = 48000
+hpf_enabled = true
+hpf_hz = 80.0
+bands = [
+    0.0,
+    -6.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+
+[strips.compressor]
+sample_rate = 48000
+enabled = true
+threshold_db = -12.0
+ratio = 4.0
+attack_ms = 10.0
+release_ms = 100.0
+knee_db = 0.0
+makeup_db = 0.0
+
+[[strips]]
+role = "default"
+name = "default"
+id = 5
+fader_db = 0.0
+trim_db = 0.0
+mute = false
+solo = false
+pan = 0.0
+enabled = true
+monitor_headphones = false
+
+[strips.eq]
+sample_rate = 48000
+hpf_enabled = false
+hpf_hz = 80.0
+bands = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+
+[strips.compressor]
+sample_rate = 48000
+enabled = false
+threshold_db = -18.0
+ratio = 4.0
+attack_ms = 10.0
+release_ms = 100.0
+knee_db = 0.0
+makeup_db = 0.0
+
+[[strips]]
+role = "app:player:player-bin"
+name = "player"
+id = 6
+fader_db = 0.0
+trim_db = 0.0
+mute = false
+solo = false
+pan = 0.0
+enabled = true
+monitor_headphones = false
+
+[strips.eq]
+sample_rate = 48000
+hpf_enabled = false
+hpf_hz = 80.0
+bands = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+
+[strips.compressor]
+sample_rate = 48000
+enabled = false
+threshold_db = -18.0
+ratio = 4.0
+attack_ms = 10.0
+release_ms = 100.0
+knee_db = 0.0
+makeup_db = 0.0
+
+[[strips]]
+role = "other"
+name = "other"
+id = 7
+fader_db = 0.0
+trim_db = 0.0
+mute = false
+solo = false
+pan = 0.0
+enabled = true
+monitor_headphones = false
+
+[strips.eq]
+sample_rate = 48000
+hpf_enabled = false
+hpf_hz = 80.0
+bands = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+]
+
+[strips.compressor]
+sample_rate = 48000
+enabled = false
+threshold_db = -18.0
+ratio = 4.0
+attack_ms = 10.0
+release_ms = 100.0
+knee_db = 0.0
+makeup_db = 0.0
