@@ -29,10 +29,12 @@ Tim records screen videos and streams (YouTube, X, Rumble browser studio) with h
 7. Presets: save/load a full scene (sources, levels, effects), e.g. "Voice + OST", "Strudel live". Restore on launch; auto re-attach apps when they start playing.
 8. Clean teardown: quitting removes every node/link it created; nothing left behind in PipeWire, no changes to the user's default sink/source unless he opts in.
 
+The Master panel Record button writes the post-limiter mix to a 32-bit float stereo WAV file (format tag 3) at the live sample rate. The folder is `$XDG_MUSIC_DIR/omamix` when that variable is set, non-empty, and absolute, otherwise `$HOME/Recordings/omamix`. The name is `omamix-YYYYMMDD-HHMMSS.wav` in UTC. Nothing is created until Record is pressed. The scene does not store recording state. A recording started in the service keeps going if the window closes. Stopping it, or shutting the service down, finishes the file.
+
 ## Later (v2+)
 
 - Ducking (music dips when voice is present).
-- Record the master straight to a file (WAV/FLAC) for quick checks.
+- FLAC, file rolling past the WAV size cap, and a recordings browser.
 - Hotkeys / CLI (`omamix scene "Voice + OST"`), tray or Omarchy bar widget.
 - Per-track recording for post.
 

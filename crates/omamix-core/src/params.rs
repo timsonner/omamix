@@ -1432,6 +1432,7 @@ mod tests {
     #[test]
     fn process_allocates_nothing() {
         let mut limit = LimitReader::bypassed();
+        let (mut record_tap, mut record_reader) = crate::record::open_tap();
         for rate in [44_100, 48_000] {
             let bank = StripParamBank::new();
             bank.apply(0, StripParamUpdate::Solo(true));
@@ -1469,6 +1470,8 @@ mod tests {
             ];
             let mut left = vec![0.0f32; frames];
             let mut right = vec![0.0f32; frames];
+            let mut record_l = vec![0.0f32; frames];
+            let mut record_r = vec![0.0f32; frames];
             let meters = StripMeterBank::new();
             let mut scopes = ScopeBank::with_capacity(frames);
             mixer.process(
@@ -1484,6 +1487,18 @@ mod tests {
                 rate,
             );
 
+            record_reader
+                .armed
+                .store(false, std::sync::atomic::Ordering::Release);
+            crate::test_alloc::arm();
+            record_tap.push(&left, &right);
+            let idle_alloc = crate::test_alloc::disarm();
+            assert_eq!(idle_alloc, 0, "idle record tap allocated at {rate}");
+            assert_eq!(record_reader.consumer.pop(&mut record_l, &mut record_r), 0);
+
+            record_reader
+                .armed
+                .store(true, std::sync::atomic::Ordering::Release);
             crate::test_alloc::arm();
             mixer.process(
                 &bank,
@@ -1497,8 +1512,16 @@ mod tests {
                 &mut right,
                 rate,
             );
+            record_tap.push(&left, &right);
             let reading = meters.load(0);
             let allocations = crate::test_alloc::disarm();
+            assert_eq!(
+                record_reader.consumer.pop(&mut record_l, &mut record_r),
+                frames
+            );
+            record_reader
+                .armed
+                .store(false, std::sync::atomic::Ordering::Release);
             let heard = left
                 .iter()
                 .chain(right.iter())

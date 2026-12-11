@@ -22,6 +22,7 @@ pub mod metadata;
 pub mod meter;
 pub mod nr;
 pub mod params;
+pub mod record;
 pub mod route;
 pub mod scene_file;
 pub mod scope;

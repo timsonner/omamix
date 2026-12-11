@@ -29,6 +29,9 @@ pub enum EngineCommand {
     SetMasterFaderDb(f32),
     /// Publish the monitor playback stream. Off unless the CLI asks.
     SetMonitorMix(bool),
+    /// Record the post-limiter master to a WAV file, or stop that recording.
+    /// Runtime only. A scene load does not send this.
+    SetRecord(bool),
     /// One strip field. The loop thread stores it in [`omamix_core::params::StripParamBank`].
     /// `process` does not read this command; it loads the atomics.
     SetStripParam {

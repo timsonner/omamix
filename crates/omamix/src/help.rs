@@ -84,6 +84,7 @@ pub enum Control {
     ListenOn,
     ListenVolume,
     MixMinus,
+    Record,
     Ducking,
     DuckTrigger,
     DuckThreshold,
@@ -183,6 +184,7 @@ impl Control {
         Control::ListenOn,
         Control::ListenVolume,
         Control::MixMinus,
+        Control::Record,
         Control::Ducking,
         Control::DuckTrigger,
         Control::DuckThreshold,
@@ -279,6 +281,7 @@ pub fn label(control: Control) -> &'static str {
         Control::ListenOn => "Listen on",
         Control::ListenVolume => "Listen volume",
         Control::MixMinus => "Mix Minus for calls",
+        Control::Record => "Record",
         Control::Ducking => "Ducking",
         Control::DuckTrigger => "Triggered by",
         Control::DuckDepth => "depth",
@@ -408,6 +411,7 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::MixMinus => {
             "Adds a second mic, Mix Minus, for call apps. It is the mix without strips you leave out."
         }
+        Control::Record => "Record the master output to a WAV file in the omamix recordings folder",
         Control::Ducking => {
             "Lowers the other strips while you talk, like a radio DJ, then brings them back."
         }
