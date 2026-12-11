@@ -346,8 +346,12 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::SavePreset => {
             "Saves the current mixer as a named preset. Your live settings keep autosaving as usual."
         }
-        Control::PresetList => "Pick a saved preset, then press Load preset.",
-        Control::LoadPreset => "Replaces the current mixer with the picked preset.",
+        Control::PresetList => {
+            "Pick a saved preset or a built-in loudness start, then press Load preset."
+        }
+        Control::LoadPreset => {
+            "Saved presets replace the mixer. A loudness start sets only the master compressor, limiter, and LUFS."
+        }
         Control::RefreshPresets => {
             "Rereads the preset folder, for presets saved by another window."
         }

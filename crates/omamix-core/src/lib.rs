@@ -18,6 +18,7 @@ pub mod limit;
 pub mod link;
 pub mod live_cap;
 pub mod loudness;
+pub mod loudness_preset;
 pub mod metadata;
 pub mod meter;
 pub mod nr;

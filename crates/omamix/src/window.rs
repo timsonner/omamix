@@ -5,6 +5,7 @@ use eframe::egui;
 use omamix_core::desktop_route::RouteState;
 use omamix_core::graph::Scene;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
+use omamix_core::loudness_preset::{LoudnessStart, with_built_ins};
 use omamix_core::record::{RecordState, RecordStatus};
 use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
@@ -523,10 +524,10 @@ impl WindowHost {
 
     fn refresh_preset_names(&mut self) {
         self.preset_names = match omamix_core::list_scene_presets() {
-            Ok(names) => names,
+            Ok(names) => with_built_ins(names),
             Err(err) => {
                 self.preset_note = format!("preset list failed: {err}");
-                return;
+                with_built_ins(Vec::new())
             }
         };
         if self.preset_pick >= self.preset_names.len() {
@@ -554,6 +555,12 @@ impl WindowHost {
     }
 
     fn load_preset(&mut self, now: Instant) {
+        if let Some(start) =
+            LoudnessStart::from_list_index(self.preset_names.len(), self.preset_pick)
+        {
+            self.apply_loudness_start(start, now);
+            return;
+        }
         let Some(name) = self.preset_names.get(self.preset_pick).cloned() else {
             self.preset_note = "no preset selected".to_string();
             return;
@@ -569,6 +576,19 @@ impl WindowHost {
                 self.preset_note = format!("preset load failed: {err}");
             }
         }
+    }
+
+    fn apply_loudness_start(&mut self, start: LoudnessStart, now: Instant) {
+        let label = start.label();
+        let mut scene = self.picker.scene().clone();
+        for warning in start.apply(&mut scene.master) {
+            eprintln!("omamix: warning: master chain {warning}");
+        }
+        self.picker.replace_scene(scene, now);
+        self.pusher_after_replace();
+        self.preset_note = format!(
+            "applied {label}: master compressor, limiter, and LUFS only. Watch LUFS I and set levels by ear."
+        );
     }
 
     fn pusher_after_replace(&mut self) {
