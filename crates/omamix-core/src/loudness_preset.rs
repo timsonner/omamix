@@ -6,8 +6,14 @@
 //! change. Shapes are not measured by ear or against a broadcast meter
 //! (UNVERIFIED).
 
-use crate::effect::{EffectBlock, EffectKind, MasterChain};
+use crate::effect::{EffectBlock, EffectKind, MASTER_CHAIN_CAP, MasterChain};
 use crate::graph::MasterBus;
+
+/// Why a loudness start could not be applied to the master chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoudnessApplyError {
+    ChainAtCapacity,
+}
 
 /// Stream-oriented or voice-oriented loudness starting preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +76,21 @@ impl LoudnessStart {
     }
 
     /// Apply this preset to the master bus only. Returns chain rebuild warnings.
-    pub fn apply(self, master: &mut MasterBus) -> Vec<String> {
+    pub fn apply(self, master: &mut MasterBus) -> Result<Vec<String>, LoudnessApplyError> {
+        let blocks = master.chain.blocks();
+        let has_comp = blocks
+            .iter()
+            .any(|block| block.kind() == EffectKind::Compressor);
+        let has_lim = blocks
+            .iter()
+            .any(|block| block.kind() == EffectKind::Limiter);
+        if !has_comp || !has_lim {
+            let extra = usize::from(!has_comp) + usize::from(!has_lim);
+            if blocks.len().saturating_add(extra) > MASTER_CHAIN_CAP {
+                return Err(LoudnessApplyError::ChainAtCapacity);
+            }
+        }
+
         let spec = self.spec();
         master.comp.set_threshold_db(spec.threshold_db);
         master.comp.set_ratio(spec.ratio);
@@ -86,14 +106,6 @@ impl LoudnessStart {
         master.limiter_enabled = true;
         master.limiter_ceiling_dbtp = spec.ceiling_dbtp;
         master.show_lufs = true;
-
-        let blocks = master.chain.blocks();
-        let has_comp = blocks
-            .iter()
-            .any(|block| block.kind() == EffectKind::Compressor);
-        let has_lim = blocks
-            .iter()
-            .any(|block| block.kind() == EffectKind::Limiter);
 
         let warnings = if has_comp && has_lim {
             Vec::new()
@@ -127,7 +139,7 @@ impl LoudnessStart {
             master.chain.set_bypass(index, false);
         }
         master.sync_chain_params();
-        warnings
+        Ok(warnings)
     }
 
     /// When `pick` is one of the built-in tail entries, return that preset.
@@ -206,7 +218,7 @@ mod tests {
 
     fn master_after_apply(start: LoudnessStart) -> MasterBus {
         let mut master = MasterBus::default();
-        let _ = start.apply(&mut master);
+        start.apply(&mut master).unwrap();
         master
     }
 
@@ -236,9 +248,9 @@ mod tests {
     fn apply_is_idempotent() {
         for start in LoudnessStart::ALL {
             let mut master = MasterBus::default();
-            let _ = start.apply(&mut master);
+            start.apply(&mut master).unwrap();
             let once = master.clone();
-            let warnings = start.apply(&mut master);
+            let warnings = start.apply(&mut master).unwrap();
             assert!(warnings.is_empty());
             assert_eq!(master, once);
         }
@@ -256,7 +268,7 @@ mod tests {
         master.show_scope = true;
         master.publish_mix_minus = true;
         let before = master.clone();
-        let _ = LoudnessStart::Stream.apply(&mut master);
+        LoudnessStart::Stream.apply(&mut master).unwrap();
         assert_eq!(master.fader_db(), before.fader_db());
         assert_eq!(master.listen_trim_db(), before.listen_trim_db());
         assert_eq!(master.eq_enabled, before.eq_enabled);
@@ -272,7 +284,7 @@ mod tests {
         let mut master = MasterBus::default();
         master.comp.set_sample_rate(44_100);
         master.limit.set_sample_rate(44_100);
-        let _ = LoudnessStart::Voice.apply(&mut master);
+        LoudnessStart::Voice.apply(&mut master).unwrap();
         assert_eq!(master.comp.sample_rate(), 44_100);
         assert_eq!(master.limit.sample_rate(), 44_100);
     }
@@ -282,7 +294,7 @@ mod tests {
         let mut master = MasterBus::default();
         master.chain.set_bypass(0, true);
         master.chain.set_bypass(1, true);
-        let _ = LoudnessStart::Stream.apply(&mut master);
+        LoudnessStart::Stream.apply(&mut master).unwrap();
         let blocks = master.chain.blocks();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].kind(), EffectKind::Compressor);
@@ -307,7 +319,7 @@ mod tests {
         let mut master = MasterBus::default();
         master.chain = chain;
         let gain_before = master.chain.blocks()[1];
-        let warnings = LoudnessStart::Voice.apply(&mut master);
+        let warnings = LoudnessStart::Voice.apply(&mut master).unwrap();
         assert!(warnings.is_empty());
         let blocks = master.chain.blocks();
         assert_eq!(blocks.len(), 3);
@@ -325,7 +337,7 @@ mod tests {
         let mut master = MasterBus::default();
         master.chain = chain;
         let gain_before = master.chain.blocks()[0];
-        let warnings = LoudnessStart::Stream.apply(&mut master);
+        let warnings = LoudnessStart::Stream.apply(&mut master).unwrap();
         assert!(warnings.is_empty());
         let blocks = master.chain.blocks();
         assert_eq!(blocks.len(), 3);
@@ -342,7 +354,7 @@ mod tests {
         let (chain, _) = MasterChain::from_blocks(&[EffectBlock::compressor(comp), gain]);
         let mut master = MasterBus::default();
         master.chain = chain;
-        let warnings = LoudnessStart::Voice.apply(&mut master);
+        let warnings = LoudnessStart::Voice.apply(&mut master).unwrap();
         assert!(warnings.is_empty());
         let blocks = master.chain.blocks();
         assert_eq!(blocks.len(), 3);
@@ -350,6 +362,23 @@ mod tests {
         assert_eq!(blocks[1].kind(), EffectKind::Gain);
         assert_eq!(blocks[2].kind(), EffectKind::Limiter);
         assert!(!blocks[2].bypassed());
+    }
+
+    #[test]
+    fn apply_refuses_when_insert_would_drop_a_gain_block() {
+        let gains: Vec<EffectBlock> = (0..8)
+            .map(|index| EffectBlock::gain(index as f32))
+            .collect();
+        let (chain, warnings) = MasterChain::from_blocks(&gains);
+        assert!(warnings.is_empty());
+        let mut master = MasterBus::default();
+        master.chain = chain;
+        let before = master.clone();
+        assert_eq!(
+            LoudnessStart::Stream.apply(&mut master),
+            Err(LoudnessApplyError::ChainAtCapacity)
+        );
+        assert_eq!(master, before);
     }
 
     #[test]
@@ -379,7 +408,7 @@ mod tests {
                 "mic",
                 crate::route::SourceKind::DefaultSource,
             ));
-            let _ = start.apply(&mut scene.master);
+            start.apply(&mut scene.master).unwrap();
             let text = scene_to_toml(&scene).unwrap();
             let loaded = scene_from_toml(&text).unwrap();
             assert_eq!(loaded.master, scene.master);
