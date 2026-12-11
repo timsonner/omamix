@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 mod micctl;
 mod presetctl;
+mod routectl;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,6 +16,8 @@ fn main() -> ExitCode {
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = if presetctl::handles(borrowed.first().copied()) {
         presetctl::run(&borrowed, &socket)
+    } else if borrowed.first().copied() == Some("auto-route") {
+        routectl::run(&borrowed[1..], &socket)
     } else {
         micctl::run(&borrowed, &socket)
     };

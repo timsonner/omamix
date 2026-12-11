@@ -217,6 +217,7 @@ pub struct StripEdit {
     pub mute: bool,
     pub solo: bool,
     pub route_to_omamix: bool,
+    pub auto_route: bool,
     pub duck_exclude: bool,
     pub mix_minus_exclude: bool,
     pub remove: bool,
@@ -324,6 +325,7 @@ pub struct StripFace<'a> {
     pub peer_rate: u32,
     pub graph_rate: u32,
     pub show_duck_tooltip: bool,
+    pub auto_route: bool,
 }
 
 pub fn strip_panel(
@@ -348,6 +350,7 @@ pub fn strip_panel(
         mute: strip.mute,
         solo: strip.solo,
         route_to_omamix: strip.route_to_omamix,
+        auto_route: face.auto_route,
         duck_exclude: strip.duck_exclude,
         mix_minus_exclude: strip.mix_minus_exclude,
         remove: false,
@@ -371,6 +374,10 @@ pub fn strip_panel(
                 hint(
                     ui.checkbox(&mut edit.route_to_omamix, label(Control::RouteToOmamix)),
                     Control::RouteToOmamix,
+                );
+                hint(
+                    ui.checkbox(&mut edit.auto_route, label(Control::AutoRoute)),
+                    Control::AutoRoute,
                 );
             }
             ui.add_space(4.0);
@@ -2402,6 +2409,7 @@ mod tests {
                     peer_rate: 0,
                     graph_rate: 0,
                     show_duck_tooltip: false,
+                    auto_route: false,
                 },
             );
         });
@@ -3353,6 +3361,7 @@ mod tests {
         Control::Solo,
         Control::RemoveStrip,
         Control::RouteToOmamix,
+        Control::AutoRoute,
         Control::DuckExclude,
         Control::MixMinusExclude,
         Control::Effects,
@@ -3528,6 +3537,7 @@ mod tests {
                     peer_rate: 48_000,
                     graph_rate: 48_000,
                     show_duck_tooltip: false,
+                    auto_route: false,
                 },
             );
         });
@@ -3553,6 +3563,7 @@ mod tests {
                     peer_rate: 0,
                     graph_rate: 48_000,
                     show_duck_tooltip: false,
+                    auto_route: false,
                 },
             );
         });
@@ -3796,6 +3807,7 @@ mod tests {
                         peer_rate: 0,
                         graph_rate: 0,
                         show_duck_tooltip: false,
+                        auto_route: false,
                     },
                 );
             });
@@ -3868,6 +3880,7 @@ mod tests {
                     peer_rate: 0,
                     graph_rate: 0,
                     show_duck_tooltip: false,
+                    auto_route: false,
                 },
             );
             assert!(edit.duck_exclude);

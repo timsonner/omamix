@@ -196,3 +196,7 @@ Listen is how you hear the mix. There is no per-strip headphone checkbox. An old
 - [ ] **C6 Tap counters.** While C5 plays, `null_cycles` stays 0 over 60 s. `omactl status` shows the counters and the quantum. UNVERIFIED: not run on hardware.
 
 `scripts/tap-rate-proof.sh` is the headless 44.1 kHz tap check. It is not part of the pipewire CI job. UNVERIFIED unless that script is run on a private daemon and the result is recorded.
+
+## Auto-route rules
+
+`cargo test --workspace` covers rule matching, precedence, leaving an existing strip alone, the strip cap, dismissal until the app stops, scene load and save (including a file with no `auto_route` key), and `omactl auto-route list`. Those tests do not connect to PipeWire. Rules run in the window. A headless service with no window does not create strips from them.

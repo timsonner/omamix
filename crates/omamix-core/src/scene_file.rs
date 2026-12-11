@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auto_route::AutoRouteRule;
 use crate::comp::{
     COMP_ATTACK_DEFAULT_MS, COMP_KNEE_DEFAULT_DB, COMP_MAKEUP_DEFAULT_DB, COMP_RATIO_DEFAULT,
     COMP_RELEASE_DEFAULT_MS, COMP_THRESHOLD_DEFAULT_DB, CompSettings,
@@ -356,6 +357,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_route_to_omamix() -> bool {
+    true
+}
+
 fn default_setup_done() -> bool {
     true
 }
@@ -392,8 +397,26 @@ struct SceneDocument {
     strips: Vec<StripDocument>,
     #[serde(default)]
     ducking: DuckDocument,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    auto_route: Vec<AutoRouteDocument>,
     #[serde(default = "default_setup_done")]
     setup_done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AutoRouteDocument {
+    #[serde(default)]
+    application_name: String,
+    #[serde(default)]
+    binary: String,
+    #[serde(default)]
+    node_name: String,
+    #[serde(default)]
+    strip_name: String,
+    #[serde(default = "default_route_to_omamix")]
+    route_to_omamix: bool,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -696,6 +719,7 @@ impl SceneDocument {
             master: MasterDocument::from_master(&scene.master),
             strips: scene.strips.iter().map(StripDocument::from_strip).collect(),
             ducking: DuckDocument::from_ducking(&scene.ducking),
+            auto_route: scene.auto_route.iter().map(document_from_rule).collect(),
             setup_done: true,
         }
     }
@@ -704,6 +728,9 @@ impl SceneDocument {
         let mut scene = Scene::empty(self.name);
         scene.master = self.master.into_master()?;
         scene.ducking = self.ducking.into_ducking();
+        for (index, doc) in self.auto_route.into_iter().enumerate() {
+            scene.auto_route.push(rule_from_document(doc, index));
+        }
         for (index, strip) in self.strips.into_iter().enumerate() {
             scene.strips.push(strip.into_strip(index)?);
         }
@@ -894,6 +921,33 @@ impl StripDocument {
         strip.set_nr_mix(self.nr_mix);
         Ok(strip)
     }
+}
+
+fn document_from_rule(rule: &AutoRouteRule) -> AutoRouteDocument {
+    AutoRouteDocument {
+        application_name: rule.application_name.clone(),
+        binary: rule.binary.clone(),
+        node_name: rule.node_name.clone(),
+        strip_name: rule.strip_name.clone(),
+        route_to_omamix: rule.route_to_omamix,
+        enabled: rule.enabled,
+    }
+}
+
+fn rule_from_document(doc: AutoRouteDocument, index: usize) -> AutoRouteRule {
+    let rule = AutoRouteRule {
+        application_name: doc.application_name.trim().to_string(),
+        binary: doc.binary.trim().to_string(),
+        node_name: doc.node_name.trim().to_string(),
+        strip_name: doc.strip_name.trim().to_string(),
+        route_to_omamix: doc.route_to_omamix,
+        enabled: doc.enabled,
+    };
+    if !rule.is_valid() {
+        let n = index + 1;
+        eprintln!("omamix: warning: auto-route rule {n} has no match field and does nothing");
+    }
+    rule
 }
 
 fn role_token(source: &SourceKind) -> String {
@@ -1207,6 +1261,7 @@ role = "app:player:player-bin"
 role = "other"
 "#;
         let scene = scene_from_toml(text).unwrap();
+        assert!(scene.auto_route.is_empty());
         assert_eq!(scene.name, "later");
         assert_eq!(scene.master.fader_db(), -6.0);
         assert_eq!(scene.master.listen_trim_db(), 0.0);
@@ -1576,5 +1631,108 @@ bypass = true
                 .is_missing()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_route_rules_round_trip_every_field() {
+        let mut scene = Scene::empty("desk");
+        scene.auto_route.push(crate::auto_route::AutoRouteRule {
+            application_name: "Player".into(),
+            binary: "player-bin".into(),
+            node_name: "out-a".into(),
+            strip_name: "desk".into(),
+            route_to_omamix: false,
+            enabled: false,
+        });
+        scene.auto_route.push(crate::auto_route::AutoRouteRule {
+            application_name: String::new(),
+            binary: "browser-bin".into(),
+            node_name: String::new(),
+            strip_name: "browser".into(),
+            route_to_omamix: true,
+            enabled: true,
+        });
+        let loaded = scene_from_toml(&scene_to_toml(&scene).unwrap()).unwrap();
+        assert_eq!(loaded.auto_route, scene.auto_route);
+        assert_eq!(
+            scene_from_toml(&scene_to_toml(&loaded).unwrap())
+                .unwrap()
+                .auto_route,
+            scene.auto_route
+        );
+    }
+
+    #[test]
+    fn old_scenes_load_with_no_rules_and_save_without_the_key() {
+        let fixtures = [
+            "version = 1\nname = \"old\"\n",
+            "version = 1\nname = \"old\"\n\n[master]\nfader_db = -3.0\n",
+            "version = 1\nname = \"old\"\n[[strips]]\nrole = \"app:player:player-bin\"\nname = \"player\"\n",
+            "version = 1\nname = \"old\"\n[[strips]]\nrole = \"app:player:player\"\nname = \"player\"\nmonitor_headphones = true\n",
+        ];
+        for text in fixtures {
+            let scene = scene_from_toml(text).unwrap();
+            assert!(scene.auto_route.is_empty(), "{text}");
+            let saved = scene_to_toml(&scene).unwrap();
+            assert!(!saved.contains("auto_route"), "{saved}");
+        }
+    }
+
+    #[test]
+    fn a_partial_rule_defaults_and_an_inert_rule_stays_inert() {
+        use crate::auto_route::{self, AutoRouteMemory};
+        use crate::route::ListedKind;
+        let partial = "\
+version = 1
+name = \"desk\"
+
+[[auto_route]]
+binary = \"player-bin\"
+spare = true
+";
+        let scene = scene_from_toml(partial).unwrap();
+        assert_eq!(scene.auto_route.len(), 1);
+        let rule = &scene.auto_route[0];
+        assert_eq!(rule.binary, "player-bin");
+        assert!(rule.application_name.is_empty());
+        assert!(rule.node_name.is_empty());
+        assert!(rule.strip_name.is_empty());
+        assert!(rule.route_to_omamix);
+        assert!(rule.enabled);
+
+        let inert = "\
+version = 1
+name = \"desk\"
+
+[[auto_route]]
+application_name = \"   \"
+binary = \"  \"
+node_name = \" \"
+strip_name = \" orphan \"
+route_to_omamix = false
+enabled = false
+";
+        let scene = scene_from_toml(inert).unwrap();
+        assert_eq!(scene.auto_route.len(), 1);
+        assert!(!scene.auto_route[0].is_valid());
+        assert_eq!(scene.auto_route[0].strip_name, "orphan");
+        assert!(!scene.auto_route[0].route_to_omamix);
+        assert!(!scene.auto_route[0].enabled);
+        let again = scene_from_toml(&scene_to_toml(&scene).unwrap()).unwrap();
+        assert_eq!(again.auto_route, scene.auto_route);
+        let mut scene = scene;
+        let live = [crate::route::ListedNode {
+            kind: ListedKind::App,
+            node_name: "out".into(),
+            description: String::new(),
+            application_name: "player".into(),
+            binary: "player-bin".into(),
+            form_factor: String::new(),
+            device_id: String::new(),
+            bus: String::new(),
+            bluez_profile: String::new(),
+        }];
+        assert!(auto_route::apply(&mut scene, &live, &mut AutoRouteMemory::default()).is_empty());
+        assert!(scene.strips.is_empty());
     }
 }

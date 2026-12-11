@@ -3,6 +3,7 @@
 //! This is the data the UI edits and the audio engine will apply. It has no
 //! PipeWire types.
 
+use crate::auto_route::AutoRouteRule;
 use crate::comp::CompSettings;
 use crate::db::{self, BelowMin};
 use crate::duck::{self, DuckBlock, Ducking};
@@ -175,6 +176,7 @@ pub struct Scene {
     pub strips: Vec<Strip>,
     pub master: MasterBus,
     pub ducking: Ducking,
+    pub auto_route: Vec<AutoRouteRule>,
 }
 
 impl Scene {
@@ -184,6 +186,7 @@ impl Scene {
             strips: Vec::new(),
             master: MasterBus::default(),
             ducking: Ducking::off(),
+            auto_route: Vec::new(),
         }
     }
 
