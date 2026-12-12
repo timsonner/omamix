@@ -88,6 +88,7 @@ const FLAG_MUTE: u32 = 1 << 0;
 const FLAG_SOLO: u32 = 1 << 1;
 const FLAG_ENABLED: u32 = 1 << 2;
 const FLAG_MIX_MINUS: u32 = 1 << 3;
+const FLAG_LISTEN: u32 = 1 << 4;
 
 /// `1 - exp(-1 / (tau * sample_rate))`.
 ///
@@ -192,6 +193,7 @@ pub enum StripParamUpdate {
     Solo(bool),
     Enabled(bool),
     MixMinusExclude(bool),
+    ListenExclude(bool),
 }
 
 pub fn apply_strip_update(strip: &mut crate::graph::Strip, update: StripParamUpdate) -> bool {
@@ -252,6 +254,14 @@ pub fn apply_strip_update(strip: &mut crate::graph::Strip, update: StripParamUpd
                 false
             } else {
                 strip.mix_minus_exclude = on;
+                true
+            }
+        }
+        StripParamUpdate::ListenExclude(on) => {
+            if strip.listen_exclude == on {
+                false
+            } else {
+                strip.listen_exclude = on;
                 true
             }
         }
@@ -360,6 +370,7 @@ impl StripParamBank {
             StripParamUpdate::Solo(on) => strip.set_flag(FLAG_SOLO, on),
             StripParamUpdate::Enabled(on) => strip.set_flag(FLAG_ENABLED, on),
             StripParamUpdate::MixMinusExclude(on) => strip.set_flag(FLAG_MIX_MINUS, on),
+            StripParamUpdate::ListenExclude(on) => strip.set_flag(FLAG_LISTEN, on),
         }
         true
     }
@@ -376,6 +387,7 @@ impl StripParamBank {
         strip.set_flag(FLAG_SOLO, false);
         strip.set_flag(FLAG_ENABLED, true);
         strip.set_flag(FLAG_MIX_MINUS, false);
+        strip.set_flag(FLAG_LISTEN, false);
     }
 
     pub fn trim_db(&self, slot: usize) -> f32 {
@@ -434,6 +446,22 @@ impl StripParamBank {
         let mut mask = 0u64;
         for (slot, strip) in self.strips.iter().enumerate() {
             if slot < 64 && strip.flag(FLAG_MIX_MINUS) {
+                mask |= 1_u64 << slot;
+            }
+        }
+        mask
+    }
+
+    pub fn listen_exclude(&self, slot: usize) -> bool {
+        self.strips
+            .get(slot)
+            .is_some_and(|strip| strip.flag(FLAG_LISTEN))
+    }
+
+    pub fn listen_exclude_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (slot, strip) in self.strips.iter().enumerate() {
+            if slot < 64 && strip.flag(FLAG_LISTEN) {
                 mask |= 1_u64 << slot;
             }
         }
@@ -537,12 +565,19 @@ pub struct StripMixer {
     /// Master limiter delay and gain. The bank is shared; this is not.
     limit: LimitRuntime,
     limit_minus: LimitRuntime,
+    limit_listen: LimitRuntime,
     master_linear: f32,
     publish_mix_minus: bool,
     minus_live: bool,
     minus_frames: usize,
     minus_l: Box<[f32]>,
     minus_r: Box<[f32]>,
+    listen_split: bool,
+    listen_live: bool,
+    listen_fade: f32,
+    listen_frames: usize,
+    listen_l: Box<[f32]>,
+    listen_r: Box<[f32]>,
     /// Last chain snapshot. The standard chain is compressor then limiter.
     chain: ChainSnap,
     nr: NrRuntime,
@@ -573,12 +608,19 @@ impl StripMixer {
             comp: CompRuntime::new(),
             limit: LimitRuntime::new(),
             limit_minus: LimitRuntime::new(),
+            limit_listen: LimitRuntime::new(),
             master_linear: 1.0,
             publish_mix_minus: false,
             minus_live: false,
             minus_frames: 0,
             minus_l: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
             minus_r: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
+            listen_split: false,
+            listen_live: false,
+            listen_fade: 0.0,
+            listen_frames: 0,
+            listen_l: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
+            listen_r: vec![0.0; MIX_MINUS_CAP].into_boxed_slice(),
             chain: ChainSnap::standard(),
             nr: NrRuntime::new(sample_rate),
             sample_rate,
@@ -758,6 +800,10 @@ impl StripMixer {
         self.publish_mix_minus = on;
     }
 
+    pub fn set_listen_split(&mut self, on: bool) {
+        self.listen_split = on;
+    }
+
     pub fn set_master_linear(&mut self, gain: f32) {
         self.master_linear = if gain.is_finite() && gain >= 0.0 {
             gain
@@ -800,6 +846,21 @@ impl StripMixer {
 
     pub fn mix_minus_limiter_renders(&self) -> u64 {
         self.limit_minus.renders()
+    }
+
+    pub fn listen_samples(&self) -> (&[f32], &[f32]) {
+        let n = self.listen_frames;
+        (&self.listen_l[..n], &self.listen_r[..n])
+    }
+
+    pub fn listen_samples_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        let n = self.listen_frames;
+        let (left, right) = (&mut self.listen_l, &mut self.listen_r);
+        (&mut left[..n], &mut right[..n])
+    }
+
+    pub fn listen_limiter_renders(&self) -> u64 {
+        self.limit_listen.renders()
     }
 
     pub fn smoothed_gain(&self, slot: usize) -> f32 {
@@ -845,6 +906,7 @@ impl StripMixer {
     ) {
         let frames = out_left.len().min(out_right.len());
         if frames == 0 {
+            self.listen_frames = 0;
             return;
         }
         self.ensure_rate(sample_rate);
@@ -901,6 +963,23 @@ impl StripMixer {
                 minus_keep[slot] = gain_target[slot] != 0.0 && !bank.mix_minus_exclude(slot);
             }
         }
+        let run_listen = self.listen_split || self.listen_fade > 0.0;
+        let listen_n = if run_listen {
+            frames.min(self.listen_l.len())
+        } else {
+            0
+        };
+        let listen_first = listen_n > 0 && !self.listen_live;
+        if listen_n > 0 {
+            self.listen_l[..listen_n].fill(0.0);
+            self.listen_r[..listen_n].fill(0.0);
+        }
+        let mut listen_keep = [false; STRIP_SLOT_COUNT];
+        if listen_n > 0 {
+            for slot in 0..slots {
+                listen_keep[slot] = gain_target[slot] != 0.0 && !bank.listen_exclude(slot);
+            }
+        }
 
         for frame in 0..frames {
             self.nr.begin_frame();
@@ -943,6 +1022,10 @@ impl StripMixer {
                     self.minus_l[frame] += y_l;
                     self.minus_r[frame] += y_r;
                 }
+                if listen_keep[slot] && frame < listen_n {
+                    self.listen_l[frame] += y_l;
+                    self.listen_r[frame] += y_r;
+                }
                 let abs_l = y_l.abs();
                 let abs_r = y_r.abs();
                 if abs_l > peak_l[slot] {
@@ -963,6 +1046,12 @@ impl StripMixer {
         }
 
         self.comp.publish_strips(comp, slots);
+
+        if listen_first {
+            self.eq.arm_listen(true, listen_n, sample_rate);
+            self.comp.arm_listen(true, listen_n, sample_rate);
+            self.limit_listen.copy_running_from(&self.limit);
+        }
 
         self.eq.apply_master(out_left, out_right);
         Self::apply_master_gain(self.master_linear, out_left, out_right);
@@ -992,6 +1081,42 @@ impl StripMixer {
                 .render_bus(&mut self.minus_l[..minus_n], &mut self.minus_r[..minus_n]);
             self.minus_frames = minus_n;
         }
+        if listen_n > 0 {
+            if !listen_first {
+                self.eq.arm_listen(false, listen_n, sample_rate);
+                self.comp.arm_listen(false, listen_n, sample_rate);
+                self.limit_listen
+                    .follow(self.limit.cue(), false, listen_n, sample_rate);
+            }
+            for frame in 0..listen_n {
+                self.listen_l[frame] = finite_or(self.listen_l[frame], 0.0);
+                self.listen_r[frame] = finite_or(self.listen_r[frame], 0.0);
+            }
+            self.eq.apply_listen(
+                &mut self.listen_l[..listen_n],
+                &mut self.listen_r[..listen_n],
+            );
+            let gain = self.master_linear;
+            let chain = self.chain;
+            Self::apply_master_gain(
+                gain,
+                &mut self.listen_l[..listen_n],
+                &mut self.listen_r[..listen_n],
+            );
+            effect::apply_snap_follow(
+                chain,
+                &mut self.listen_l[..listen_n],
+                &mut self.listen_r[..listen_n],
+                &mut self.comp,
+                &mut self.limit_listen,
+            );
+            self.crossfade_listen(listen_n, out_left, out_right);
+            self.listen_live = self.listen_split || self.listen_fade > 0.0;
+            self.listen_frames = listen_n;
+        } else {
+            self.listen_live = false;
+            self.listen_frames = 0;
+        }
 
         for slot in 0..slots {
             scopes.commit(slot);
@@ -1016,6 +1141,36 @@ impl StripMixer {
         self.pan_left[slot] = left;
         self.pan_right[slot] = right;
         (left, right)
+    }
+
+    fn listen_fade_step(&self) -> f32 {
+        let n = SMOOTH_TAU_SECS * self.sample_rate as f32;
+        if n.is_finite() && n >= 1.0 {
+            1.0 / n
+        } else {
+            1.0
+        }
+    }
+
+    fn crossfade_listen(&mut self, frames: usize, out_left: &[f32], out_right: &[f32]) {
+        let step = self.listen_fade_step();
+        let target = if self.listen_split { 1.0 } else { 0.0 };
+        let count = frames.min(out_left.len()).min(out_right.len());
+        for frame in 0..count {
+            let gain = self.listen_fade;
+            let delta = target - gain;
+            self.listen_fade = if delta.abs() <= step {
+                target
+            } else if delta > 0.0 {
+                gain + step
+            } else {
+                (gain - step).max(0.0)
+            };
+            let left = self.listen_l[frame] * gain + out_left[frame] * (1.0 - gain);
+            let right = self.listen_r[frame] * gain + out_right[frame] * (1.0 - gain);
+            self.listen_l[frame] = finite_or(left, 0.0);
+            self.listen_r[frame] = finite_or(right, 0.0);
+        }
     }
 
     fn apply_master_gain(gain: f32, left: &mut [f32], right: &mut [f32]) {
@@ -1503,6 +1658,9 @@ mod tests {
             record_reader
                 .armed
                 .store(true, std::sync::atomic::Ordering::Release);
+            assert!(bank.apply(1, StripParamUpdate::ListenExclude(true)));
+            mixer.set_listen_split(true);
+            mixer.set_publish_mix_minus(true);
             crate::test_alloc::arm();
             mixer.process(
                 &bank,
@@ -3750,5 +3908,256 @@ mod tests {
             minus_peak <= ceiling,
             "minus peak {minus_peak} ceiling {ceiling}"
         );
+    }
+
+    struct Readers<'a> {
+        eq: &'a mut EqReader,
+        comp: &'a mut CompReader,
+        limit: &'a mut LimitReader,
+    }
+
+    fn run_pair(
+        mixer: &mut StripMixer,
+        bank: &StripParamBank,
+        readers: &mut Readers<'_>,
+        left_a: &[f32],
+        left_b: &[f32],
+        rate: u32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let inputs = [
+            Some(StripBlockInput {
+                left: left_a,
+                right: left_a,
+            }),
+            Some(StripBlockInput {
+                left: left_b,
+                right: left_b,
+            }),
+        ];
+        let mut left = vec![0.0; left_a.len()];
+        let mut right = vec![0.0; left_a.len()];
+        let meters = StripMeterBank::new();
+        let mut scopes = ScopeBank::with_capacity(left_a.len());
+        mixer.process(
+            bank,
+            readers.eq,
+            readers.comp,
+            readers.limit,
+            &meters,
+            &mut scopes,
+            &inputs,
+            &mut left,
+            &mut right,
+            rate,
+        );
+        (left, right)
+    }
+
+    #[test]
+    fn listen_exclude_drops_the_strip_and_leaves_mix_mic_and_mix_minus_alone() {
+        let rate = 48_000;
+        let frames = 256;
+        let strip_a = sine(440.0, 0.2, frames, rate);
+        let strip_b = sine(880.0, 0.2, frames, rate);
+        let bank = StripParamBank::new();
+        assert!(bank.apply(1, StripParamUpdate::ListenExclude(true)));
+        assert!(bank.apply(1, StripParamUpdate::MixMinusExclude(true)));
+        let mut split = StripMixer::new(rate);
+        split.align_to_targets(&bank, 2);
+        split.set_listen_split(true);
+        split.set_publish_mix_minus(true);
+        let mut plain = StripMixer::new(rate);
+        plain.align_to_targets(&bank, 2);
+        plain.set_publish_mix_minus(true);
+        let mut eq_s = EqReader::flat();
+        let mut eq_p = EqReader::flat();
+        let mut comp_s = CompReader::bypassed();
+        let mut comp_p = CompReader::bypassed();
+        let mut limit_s = LimitReader::bypassed();
+        let mut limit_p = LimitReader::bypassed();
+        let mut heard = Vec::new();
+        for _ in 0..3 {
+            let (mix_l, _) = run_pair(
+                &mut split,
+                &bank,
+                &mut Readers {
+                    eq: &mut eq_s,
+                    comp: &mut comp_s,
+                    limit: &mut limit_s,
+                },
+                &strip_a,
+                &strip_b,
+                rate,
+            );
+            let (plain_l, _) = run_pair(
+                &mut plain,
+                &bank,
+                &mut Readers {
+                    eq: &mut eq_p,
+                    comp: &mut comp_p,
+                    limit: &mut limit_p,
+                },
+                &strip_a,
+                &strip_b,
+                rate,
+            );
+            assert_eq!(mix_l, plain_l);
+            let (minus_l, _) = split.mix_minus_samples();
+            let (plain_minus, _) = plain.mix_minus_samples();
+            assert_eq!(minus_l, plain_minus);
+            heard = mix_l;
+        }
+        let (listen_l, listen_r) = split.listen_samples();
+        assert_eq!(listen_l.len(), frames);
+        for index in 0..frames {
+            near(heard[index], strip_a[index] + strip_b[index], 1.0e-4);
+            near(listen_l[index], strip_a[index], 1.0e-4);
+            near(listen_r[index], strip_a[index], 1.0e-4);
+        }
+        assert!(split.listen_limiter_renders() >= 1);
+
+        let mut idle = StripMixer::new(rate);
+        idle.align_to_targets(&bank, 2);
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut limit = LimitReader::bypassed();
+        let _ = run_pair(
+            &mut idle,
+            &bank,
+            &mut Readers {
+                eq: &mut eq,
+                comp: &mut comp,
+                limit: &mut limit,
+            },
+            &strip_a,
+            &strip_b,
+            rate,
+        );
+        assert!(idle.listen_samples().0.is_empty());
+        assert_eq!(idle.listen_limiter_renders(), 0);
+    }
+
+    #[test]
+    fn listen_matches_mix_mic_when_the_excluded_strip_is_silent() {
+        let rate = 48_000;
+        let frames = 256;
+        let loud = sine(220.0, 0.5, frames, rate);
+        let silent = vec![0.0f32; frames];
+        let mut bus = crate::graph::MasterBus::default();
+        crate::loudness_preset::LoudnessStart::Stream
+            .apply(&mut bus)
+            .unwrap();
+        let (mut comp_w, mut comp) = open_comp();
+        assert!(comp_w.set_sample_rate(rate));
+        comp_w.apply_master_settings(bus.comp);
+        let (mut limit_w, mut limit) = open_limit();
+        assert!(limit_w.set_sample_rate(rate));
+        limit_w.apply_master_settings(bus.limit);
+        let mut eq = EqReader::flat();
+        let bank = StripParamBank::new();
+        assert!(bank.apply(1, StripParamUpdate::ListenExclude(true)));
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 2);
+        mixer.set_listen_split(true);
+        let mut last_l = Vec::new();
+        let mut last_listen = Vec::new();
+        for _ in 0..12 {
+            let (mix_l, _) = run_pair(
+                &mut mixer,
+                &bank,
+                &mut Readers {
+                    eq: &mut eq,
+                    comp: &mut comp,
+                    limit: &mut limit,
+                },
+                &loud,
+                &silent,
+                rate,
+            );
+            last_l = mix_l;
+            last_listen = mixer.listen_samples().0.to_vec();
+        }
+        assert!(!last_listen.is_empty());
+        for index in 0..frames {
+            near(last_listen[index], last_l[index], 1.0e-3);
+        }
+        assert!(peak_abs(&last_l) > 0.05, "peak {}", peak_abs(&last_l));
+        assert!(comp.master_gain_reduction_db() < 0.0);
+    }
+
+    #[test]
+    fn soloing_an_excluded_strip_silences_listen() {
+        let rate = 48_000;
+        let frames = 256;
+        let strip_a = sine(440.0, 0.2, frames, rate);
+        let strip_b = sine(880.0, 0.2, frames, rate);
+        let bank = StripParamBank::new();
+        assert!(bank.apply(1, StripParamUpdate::ListenExclude(true)));
+        assert!(bank.apply(1, StripParamUpdate::Solo(true)));
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 2);
+        mixer.set_listen_split(true);
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut limit = LimitReader::bypassed();
+        let mut last_l = Vec::new();
+        let mut last_listen = Vec::new();
+        for _ in 0..3 {
+            let (mix_l, _) = run_pair(
+                &mut mixer,
+                &bank,
+                &mut Readers {
+                    eq: &mut eq,
+                    comp: &mut comp,
+                    limit: &mut limit,
+                },
+                &strip_a,
+                &strip_b,
+                rate,
+            );
+            last_l = mix_l;
+            last_listen = mixer.listen_samples().0.to_vec();
+        }
+        for index in 0..frames {
+            near(last_l[index], strip_b[index], 1.0e-4);
+            near(last_listen[index], 0.0, 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn listen_outputs_stay_finite_when_an_input_is_nan() {
+        let rate = 48_000;
+        let frames = 64;
+        let bad = vec![f32::NAN; frames];
+        let tone = sine(440.0, 0.2, frames, rate);
+        let bank = StripParamBank::new();
+        assert!(bank.apply(0, StripParamUpdate::ListenExclude(true)));
+        let mut mixer = StripMixer::new(rate);
+        mixer.align_to_targets(&bank, 2);
+        mixer.set_listen_split(true);
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut limit = LimitReader::bypassed();
+        let (mix_l, mix_r) = run_pair(
+            &mut mixer,
+            &bank,
+            &mut Readers {
+                eq: &mut eq,
+                comp: &mut comp,
+                limit: &mut limit,
+            },
+            &bad,
+            &tone,
+            rate,
+        );
+        let (listen_l, listen_r) = mixer.listen_samples();
+        for sample in mix_l
+            .iter()
+            .chain(mix_r.iter())
+            .chain(listen_l.iter())
+            .chain(listen_r.iter())
+        {
+            assert!(sample.is_finite(), "{sample}");
+        }
     }
 }

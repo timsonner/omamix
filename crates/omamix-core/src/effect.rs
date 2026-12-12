@@ -715,6 +715,42 @@ pub(crate) fn apply_snap(
     }
 }
 
+pub(crate) fn apply_snap_follow(
+    snap: ChainSnap,
+    left: &mut [f32],
+    right: &mut [f32],
+    comp: &mut CompRuntime,
+    limit: &mut LimitRuntime,
+) {
+    let mut saw_comp = false;
+    let mut saw_limit = false;
+    for slot in snap.iter() {
+        let Some(kind) = EffectKind::from_tag(slot.kind) else {
+            continue;
+        };
+        if kind == EffectKind::Compressor {
+            if saw_comp {
+                continue;
+            }
+            saw_comp = true;
+        }
+        if kind == EffectKind::Limiter {
+            if saw_limit {
+                continue;
+            }
+            saw_limit = true;
+        }
+        if slot.bypass != 0 {
+            continue;
+        }
+        match kind {
+            EffectKind::Compressor => comp.apply_listen(left, right),
+            EffectKind::Limiter => limit.render_bus(left, right),
+            EffectKind::Gain => apply_gain(left, right, slot.gain_db),
+        }
+    }
+}
+
 /// The only chain producer. Not `Clone`. Not `Sync`.
 ///
 /// Publishing takes `&mut self`. The callback holds [`ChainReader`].

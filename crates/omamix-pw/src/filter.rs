@@ -408,6 +408,8 @@ pub struct ProcessShared {
     pub minus_fl: AtomicPtr<c_void>,
     pub minus_fr: AtomicPtr<c_void>,
     pub publish_mix_minus: AtomicBool,
+    pub monitor_live: AtomicBool,
+    pub listen_split: AtomicBool,
     pub inputs_fl: [AtomicPtr<c_void>; MAX_TAP_PORTS],
     pub inputs_fr: [AtomicPtr<c_void>; MAX_TAP_PORTS],
     pub input_count: AtomicUsize,
@@ -588,6 +590,8 @@ impl ProcessShared {
                 minus_fl: AtomicPtr::new(ptr::null_mut()),
                 minus_fr: AtomicPtr::new(ptr::null_mut()),
                 publish_mix_minus: AtomicBool::new(false),
+                monitor_live: AtomicBool::new(false),
+                listen_split: AtomicBool::new(false),
                 inputs_fl: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
                 inputs_fr: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
                 input_count: AtomicUsize::new(0),
@@ -1989,8 +1993,7 @@ fn render(shared: &ProcessShared, position: &SpaIoPosition) {
         }
     }
 
-    let rate = shared.observed_rate.load(Ordering::Relaxed);
-    shared.listen.push(out_l, out_r, rate);
+    deliver_listen(shared, out_l, out_r);
     note_callback(
         shared,
         started,
@@ -2037,6 +2040,10 @@ pub(crate) fn mix_resolved_strips(
     let publish = shared.publish_mix_minus.load(Ordering::Acquire);
     mixer.set_master_linear(shared.params.master_linear());
     mixer.set_publish_mix_minus(publish);
+    let split =
+        shared.monitor_live.load(Ordering::Acquire) && shared.strips.listen_exclude_mask() != 0;
+    shared.listen_split.store(split, Ordering::Release);
+    mixer.set_listen_split(split);
     let scopes = unsafe { &mut *shared.scopes.writers() };
     // SAFETY: one `&mut EqReader`, one `&mut CompReader`, one `&mut LimitReader`, and one `&mut ChainReader` for this callback. The cells are not borrowed again until `process` returns. They do not alias `strips` or the meters.
     let eq = unsafe { &mut *shared.eq.reader_ptr() };
@@ -2078,7 +2085,13 @@ pub(crate) fn mix_resolved_strips(
     }
 
     if shared.tone.load(Ordering::Acquire) {
-        write_tone(shared, n, num, denom, out_l, out_r);
+        let (listen_l, listen_r) = mixer.listen_samples_mut();
+        let listen = if listen_l.is_empty() {
+            None
+        } else {
+            Some((listen_l, listen_r))
+        };
+        write_tone(shared, n, num, denom, out_l, out_r, listen);
     }
 
     shared.scopes.push_master(out_l, out_r);
@@ -2124,6 +2137,21 @@ pub(crate) fn negotiated_rate(num: u32, denom: u32) -> u32 {
     }
 }
 
+fn deliver_listen(shared: &ProcessShared, out_l: &[f32], out_r: &[f32]) {
+    let rate = shared.observed_rate.load(Ordering::Relaxed);
+    let mixer = unsafe { &*shared.mixer.get() };
+    let (listen_l, listen_r) = mixer.listen_samples();
+    if shared.listen_split.load(Ordering::Acquire) || !listen_l.is_empty() {
+        if listen_l.is_empty() {
+            shared.listen.push(out_l, out_r, rate);
+        } else {
+            shared.listen.push(listen_l, listen_r, rate);
+        }
+    } else {
+        shared.listen.push(out_l, out_r, rate);
+    }
+}
+
 fn write_tone(
     shared: &ProcessShared,
     n: u32,
@@ -2131,6 +2159,7 @@ fn write_tone(
     denom: u32,
     out_l: &mut [f32],
     out_r: &mut [f32],
+    mut listen: Option<(&mut [f32], &mut [f32])>,
 ) {
     let rate = negotiated_rate(num, denom);
     let mut phase = f32::from_bits(shared.tone_phase.load(Ordering::Relaxed));
@@ -2141,6 +2170,14 @@ fn write_tone(
         let (sample, next) = advance_tone(phase, rate);
         out_l[index] += sample;
         out_r[index] += sample;
+        if let Some((left, right)) = listen.as_mut() {
+            if index < left.len() {
+                left[index] += sample;
+            }
+            if index < right.len() {
+                right[index] += sample;
+            }
+        }
         phase = next;
     }
     shared.tone_phase.store(phase.to_bits(), Ordering::Relaxed);
@@ -3401,6 +3438,189 @@ mod tests {
             minus_peak <= ceiling,
             "minus peak {minus_peak} ceiling {ceiling}"
         );
+    }
+
+    #[test]
+    fn render_routes_the_listen_ring_and_keeps_the_recorder_on_out() {
+        let rate = 48_000u32;
+        let frames = 256usize;
+        let blocks = 4usize;
+        let strip_a = vec![0.25f32; frames];
+        let strip_b = vec![0.50f32; frames];
+        let inputs = [
+            Some(StripBlockInput {
+                left: strip_a.as_slice(),
+                right: strip_a.as_slice(),
+            }),
+            Some(StripBlockInput {
+                left: strip_b.as_slice(),
+                right: strip_b.as_slice(),
+            }),
+        ];
+
+        let mut fast_filter = MixFilter::without_filter();
+        assert!(fast_filter.apply_master_limit(omamix_core::limit::LimitUpdate::Enabled(false)));
+        let mut fast_reader = fast_filter.take_record_reader().expect("record reader");
+        fast_reader
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let fast = fast_filter.shared();
+        fast.listen.set_stream_rate(rate);
+        let mut first_out = Vec::new();
+        let mut pushed = Vec::new();
+        for block in 0..blocks {
+            let mut out_l = vec![0.0f32; frames];
+            let mut out_r = vec![0.0f32; frames];
+            mix_resolved_strips(
+                &fast,
+                &inputs,
+                &mut out_l,
+                &mut out_r,
+                frames as u32,
+                rate,
+                1,
+            );
+            deliver_listen(&fast, &out_l, &out_r);
+            if block == 0 {
+                first_out = out_l.clone();
+            }
+            pushed.extend_from_slice(&out_l);
+            let mut rec_l = vec![0.0f32; frames];
+            let mut rec_r = vec![0.0f32; frames];
+            assert_eq!(fast_reader.consumer.pop(&mut rec_l, &mut rec_r), frames);
+            assert_eq!(rec_l, out_l);
+            assert_eq!(rec_r, out_r);
+        }
+        let mixer = unsafe { &*fast.mixer.get() };
+        assert!(mixer.listen_samples().0.is_empty());
+        assert_eq!(mixer.listen_limiter_renders(), 0);
+        let mut ring_l = vec![0.0f32; frames];
+        let mut ring_r = vec![0.0f32; frames];
+        let popped = fast
+            .listen
+            .pop_planar(&mut ring_l, &mut ring_r, frames, 1.0);
+        assert!(!popped.silence, "fast path listen ring stayed silent");
+        assert_eq!(popped.frames, frames);
+        assert_eq!(ring_l, first_out);
+        assert_eq!(&pushed[..frames], first_out.as_slice());
+
+        let mut filter = MixFilter::without_filter();
+        assert!(filter.apply_master_limit(omamix_core::limit::LimitUpdate::Enabled(false)));
+        let mut reader = filter.take_record_reader().expect("record reader");
+        reader
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let shared = filter.shared();
+        shared.listen.set_stream_rate(rate);
+        shared.monitor_live.store(true, Ordering::Release);
+        assert!(shared.strips.apply(
+            1,
+            omamix_core::params::StripParamUpdate::ListenExclude(true)
+        ));
+        let mut first_listen = Vec::new();
+        let mut first_split_out = Vec::new();
+        let mut last_out = Vec::new();
+        let mut last_listen = Vec::new();
+        for block in 0..blocks {
+            let mut block_l = vec![0.0f32; frames];
+            let mut block_r = vec![0.0f32; frames];
+            mix_resolved_strips(
+                &shared,
+                &inputs,
+                &mut block_l,
+                &mut block_r,
+                frames as u32,
+                rate,
+                1,
+            );
+            let mixer = unsafe { &*shared.mixer.get() };
+            let listen_l = mixer.listen_samples().0.to_vec();
+            deliver_listen(&shared, &block_l, &block_r);
+            if block == 0 {
+                first_listen = listen_l.clone();
+                first_split_out = block_l.clone();
+            }
+            let mut rec_l = vec![0.0f32; frames];
+            let mut rec_r = vec![0.0f32; frames];
+            assert_eq!(reader.consumer.pop(&mut rec_l, &mut rec_r), frames);
+            assert_eq!(rec_l, block_l);
+            assert_eq!(rec_r, block_r);
+            last_out = block_l;
+            last_listen = listen_l;
+        }
+        let popped = shared
+            .listen
+            .pop_planar(&mut ring_l, &mut ring_r, frames, 1.0);
+        assert!(!popped.silence, "split listen ring stayed silent");
+        assert_eq!(popped.frames, frames);
+        let listen_gap = ring_l
+            .iter()
+            .zip(first_listen.iter())
+            .fold(0.0f32, |gap, (got, want)| gap.max((got - want).abs()));
+        let out_gap = ring_l
+            .iter()
+            .zip(first_split_out.iter())
+            .fold(0.0f32, |gap, (got, want)| gap.max((got - want).abs()));
+        assert!(listen_gap < 1.0e-3, "listen ring gap {listen_gap}");
+        assert!(out_gap > 0.05, "listen ring matched Mix Mic, gap {out_gap}");
+        for index in 0..frames {
+            let sum = strip_a[index] + strip_b[index];
+            assert!(
+                (last_out[index] - sum).abs() < 1.0e-4,
+                "{}",
+                last_out[index]
+            );
+            assert!(
+                (last_listen[index] - strip_a[index]).abs() < 1.0e-4,
+                "{}",
+                last_listen[index]
+            );
+        }
+
+        let mut tone_filter = MixFilter::without_filter();
+        assert!(tone_filter.apply_master_limit(omamix_core::limit::LimitUpdate::Enabled(false)));
+        let tone = tone_filter.shared();
+        tone.monitor_live.store(true, Ordering::Release);
+        tone.tone.store(true, Ordering::Release);
+        assert!(tone.strips.apply(
+            1,
+            omamix_core::params::StripParamUpdate::ListenExclude(true)
+        ));
+        let silence = vec![0.0f32; frames];
+        let tone_inputs = [
+            Some(StripBlockInput {
+                left: strip_a.as_slice(),
+                right: strip_a.as_slice(),
+            }),
+            Some(StripBlockInput {
+                left: silence.as_slice(),
+                right: silence.as_slice(),
+            }),
+        ];
+        let mut tone_out = Vec::new();
+        let mut tone_listen = Vec::new();
+        for _ in 0..blocks {
+            let mut block_l = vec![0.0f32; frames];
+            let mut block_r = vec![0.0f32; frames];
+            mix_resolved_strips(
+                &tone,
+                &tone_inputs,
+                &mut block_l,
+                &mut block_r,
+                frames as u32,
+                rate,
+                1,
+            );
+            let mixer = unsafe { &*tone.mixer.get() };
+            tone_listen = mixer.listen_samples().0.to_vec();
+            tone_out = block_l;
+        }
+        let mut tone_gap = 0.0f32;
+        for index in 0..frames {
+            assert!((tone_listen[index] - tone_out[index]).abs() < 1.0e-3);
+            tone_gap = tone_gap.max((tone_out[index] - strip_a[index]).abs());
+        }
+        assert!(tone_gap > 0.05, "tone gap {tone_gap}");
     }
 
     fn full_scale_khz(frames: usize, rate: u32) -> Vec<f32> {

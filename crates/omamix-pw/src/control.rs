@@ -132,6 +132,8 @@ pub struct Levels {
     pub publish_mix_minus: bool,
     pub mix_minus_exclude: Vec<(u64, bool)>,
     pub mix_minus_known: bool,
+    pub listen_exclude: Vec<(u64, bool)>,
+    pub listen_exclude_known: bool,
     pub null_cycles: u64,
     pub short_cycles: u64,
     pub nonfinite: u64,
@@ -179,6 +181,8 @@ impl Levels {
             publish_mix_minus: false,
             mix_minus_exclude: Vec::new(),
             mix_minus_known: false,
+            listen_exclude: Vec::new(),
+            listen_exclude_known: false,
             null_cycles: 0,
             short_cycles: 0,
             nonfinite: 0,
@@ -228,6 +232,8 @@ impl Clone for Levels {
             publish_mix_minus: self.publish_mix_minus,
             mix_minus_exclude: self.mix_minus_exclude.clone(),
             mix_minus_known: self.mix_minus_known,
+            listen_exclude: self.listen_exclude.clone(),
+            listen_exclude_known: self.listen_exclude_known,
             null_cycles: self.null_cycles,
             short_cycles: self.short_cycles,
             nonfinite: self.nonfinite,
@@ -1372,6 +1378,7 @@ fn encode_strip_param(update: &StripParamUpdate) -> String {
         StripParamUpdate::Solo(on) => format!("solo\n{}", flag(*on)),
         StripParamUpdate::Enabled(on) => format!("enabled\n{}", flag(*on)),
         StripParamUpdate::MixMinusExclude(on) => format!("mix-minus\n{}", flag(*on)),
+        StripParamUpdate::ListenExclude(on) => format!("listen-exclude\n{}", flag(*on)),
     }
 }
 
@@ -1478,6 +1485,7 @@ fn decode_strip_param(kind: &str, rest: &str) -> Result<StripParamUpdate, Contro
         "solo" => Ok(StripParamUpdate::Solo(parse_flag(value)?)),
         "enabled" => Ok(StripParamUpdate::Enabled(parse_flag(value)?)),
         "mix-minus" => Ok(StripParamUpdate::MixMinusExclude(parse_flag(value)?)),
+        "listen-exclude" => Ok(StripParamUpdate::ListenExclude(parse_flag(value)?)),
         other => Err(ControlError::new(format!("unknown strip param {other}"))),
     }
 }
@@ -1651,6 +1659,9 @@ fn encode_levels(levels: &Levels) -> String {
     lines.push(format!("mix_minus={}", flag(levels.publish_mix_minus)));
     for (id, on) in &levels.mix_minus_exclude {
         lines.push(format!("minus\t{id}\t{}", flag(*on)));
+    }
+    for (id, on) in &levels.listen_exclude {
+        lines.push(format!("listen_out\t{id}\t{}", flag(*on)));
     }
     lines.push(format!("ready={}", flag(levels.catalog_ready)));
     lines.push(format!(
@@ -1885,6 +1896,12 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             let on = parse_flag(parts.next().unwrap_or(""))?;
             levels.mix_minus_exclude.push((id, on));
             levels.mix_minus_known = true;
+        } else if let Some(rest) = line.strip_prefix("listen_out\t") {
+            let mut parts = rest.split('\t');
+            let id = parse_u64(parts.next().unwrap_or(""))?;
+            let on = parse_flag(parts.next().unwrap_or(""))?;
+            levels.listen_exclude.push((id, on));
+            levels.listen_exclude_known = true;
         } else if let Some(rest) = line.strip_prefix("ready=") {
             levels.catalog_ready = parse_flag(rest)?;
         } else if let Some(rest) = line.strip_prefix("failure=") {
@@ -2956,6 +2973,48 @@ mod levels_protocol_tests {
         assert!(!legacy_levels_body(&body));
         let decoded = decode_levels(&body).unwrap();
         assert_eq!(decoded.xruns, 2);
+    }
+
+    #[test]
+    fn listen_exclude_command_and_status_round_trip() {
+        let on = encode_command(&EngineCommand::SetStripParam {
+            slot: 3,
+            update: StripParamUpdate::ListenExclude(true),
+        })
+        .unwrap();
+        let off = encode_command(&EngineCommand::SetStripParam {
+            slot: 3,
+            update: StripParamUpdate::ListenExclude(false),
+        })
+        .unwrap();
+        assert_eq!(on, "strip-param\n3\nlisten-exclude\n1");
+        assert_eq!(off, "strip-param\n3\nlisten-exclude\n0");
+        assert_eq!(
+            decode_command(&on).unwrap(),
+            EngineCommand::SetStripParam {
+                slot: 3,
+                update: StripParamUpdate::ListenExclude(true),
+            }
+        );
+        assert_eq!(
+            decode_command(&off).unwrap(),
+            EngineCommand::SetStripParam {
+                slot: 3,
+                update: StripParamUpdate::ListenExclude(false),
+            }
+        );
+        let mut levels = Levels::silent();
+        levels.listen_exclude.push((7, true));
+        levels.listen_exclude.push((8, false));
+        let encoded = encode_levels(&levels);
+        assert!(encoded.contains("listen_out\t7\t1"), "{encoded}");
+        assert!(encoded.contains("listen_out\t8\t0"), "{encoded}");
+        let decoded = decode_levels(&encoded).unwrap();
+        assert!(decoded.listen_exclude_known);
+        assert_eq!(decoded.listen_exclude, levels.listen_exclude);
+        let older = decode_levels("published=1\nready=1\nrate=48000\n").unwrap();
+        assert!(!older.listen_exclude_known);
+        assert!(older.listen_exclude.is_empty());
     }
 
     #[test]

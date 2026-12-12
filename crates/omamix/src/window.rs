@@ -444,6 +444,8 @@ struct LevelSnap {
     mix_minus_exclude: Vec<(u64, bool)>,
     record: RecordStatus,
     mix_minus_known: bool,
+    listen_exclude: Vec<(u64, bool)>,
+    listen_exclude_known: bool,
 }
 
 impl WindowHost {
@@ -1318,14 +1320,18 @@ impl WindowHost {
             return;
         }
         let snap = self.audio.levels(None);
-        if !snap.mix_minus_known {
-            return;
+        if snap.mix_minus_known {
+            let _ = self
+                .picker
+                .set_publish_mix_minus(snap.publish_mix_minus, now);
+            for (id, on) in snap.mix_minus_exclude {
+                let _ = self.picker.set_mix_minus_exclude(id, on, now);
+            }
         }
-        let _ = self
-            .picker
-            .set_publish_mix_minus(snap.publish_mix_minus, now);
-        for (id, on) in snap.mix_minus_exclude {
-            let _ = self.picker.set_mix_minus_exclude(id, on, now);
+        if snap.listen_exclude_known {
+            for (id, on) in snap.listen_exclude {
+                let _ = self.picker.set_listen_exclude(id, on, now);
+            }
         }
     }
 
@@ -1529,6 +1535,8 @@ impl Audio {
                     publish_mix_minus: false,
                     mix_minus_exclude: Vec::new(),
                     mix_minus_known: false,
+                    listen_exclude: Vec::new(),
+                    listen_exclude_known: false,
                     record: snap.record,
                 }
             }
@@ -1577,6 +1585,8 @@ impl Audio {
                     publish_mix_minus: snap.publish_mix_minus,
                     mix_minus_exclude: snap.mix_minus_exclude,
                     mix_minus_known: snap.mix_minus_known,
+                    listen_exclude: snap.listen_exclude,
+                    listen_exclude_known: snap.listen_exclude_known,
                     record: snap.record,
                 }
             }
@@ -1615,6 +1625,8 @@ impl Audio {
                     publish_mix_minus: false,
                     mix_minus_exclude: Vec::new(),
                     mix_minus_known: false,
+                    listen_exclude: Vec::new(),
+                    listen_exclude_known: false,
                     record: RecordStatus::idle(),
                 }
             }
@@ -2091,6 +2103,9 @@ impl eframe::App for WindowHost {
                             {
                                 changed = true;
                             }
+                            if self.picker.set_listen_exclude(id, edit.listen_exclude, now) {
+                                changed = true;
+                            }
                             if self.picker.set_strip_nr_enabled(id, edit.nr.enabled, now) {
                                 changed = true;
                             }
@@ -2169,6 +2184,7 @@ mod tests {
     use omamix_core::route::SourceKind;
 
     use super::{gui_preset_scene, load_epoch_moved, preset_refresh_note, seen_load_after};
+    use crate::ui;
 
     #[test]
     fn preset_refresh_note_lists_scenes_dir_when_empty() {
@@ -2196,6 +2212,55 @@ mod tests {
             SourceKind::CaptureDevice { ref node_name } if node_name == "node-a"
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leave_out_of_listen_checkbox_starts_off() {
+        use omamix_core::route::{RouteKey, SourceKind};
+        let strip = omamix_core::Strip::new(
+            4,
+            "call",
+            SourceKind::Application(RouteKey::new("call", "call")),
+        );
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let edit = ui::strip_panel(
+                ui,
+                &strip,
+                &ui::StripMeters::silent(),
+                0.0,
+                48_000,
+                false,
+                ui::StripFace {
+                    source_muted: false,
+                    scope: None,
+                    route: None,
+                    monitor_mix: false,
+                    peer_rate: 0,
+                    graph_rate: 0,
+                    show_duck_tooltip: false,
+                    auto_route: false,
+                },
+            );
+            assert!(!edit.listen_exclude);
+            assert!(!edit.mix_minus_exclude);
+            assert!(!edit.duck_exclude);
+        });
+        output.textures_delta.clear();
+        let mut scene = omamix_core::Scene::empty("window");
+        scene.strips.push(strip);
+        let mut picker = crate::picker::Picker::from_scene(scene);
+        let now = std::time::Instant::now();
+        assert!(picker.set_listen_exclude(4, true, now));
+        assert!(picker.scene().strips[0].listen_exclude);
+        assert!(!picker.set_listen_exclude(4, true, now));
     }
 
     #[test]

@@ -7,21 +7,19 @@
 //! meters, and the scope rings, reads [`crate::rt::AtomicParams`], the per-strip
 //! [`omamix_core::params::StripParamBank`], the published EQ coefficients, and
 //! the published compressor block, writes each gain-reduction atomic, and
-//! publishes the master quantum in [`crate::rt::MixSlot`].
+//! pushes the master block into the Listen ring.
 //!
 //! Mix Mic is an adapter node (`media.class` Audio/Source/Virtual,
 //! `node.name` omamix.mix-mic) created with `support.null-audio-sink`. The
 //! `pw_filter` is a separate internal node, `omamix.mix-engine`. Strip taps
 //! are input ports on the filter. The filter's output ports link into the
-//! adapter. Headphone sends and the monitor are separate `Stream/Output/Audio`
-//! streams. They are not a second mixer. The monitor's `process` copies
-//! [`crate::rt::MixSlot`], which is the master mix the filter just wrote. A
-//! headphone send must copy that strip's own tap, not the master mix, because
-//! the master includes the mic. This backend creates the monitor stream when
-//! the scene's `monitor_mix` flag is set (`--monitor-mix`). It does not create
-//! headphone streams: there is no per-strip slot yet, and playing MixSlot into
-//! a headphone send would put the mic in the headphones. Neither stream sets
-//! `target.object` or `AUTOCONNECT`, so neither attaches itself to a sink.
+//! adapter. The monitor is a separate `Stream/Output/Audio` stream. It is not
+//! a second mixer. The monitor's `process` pops the Listen ring. That ring
+//! holds the master mix, or the Listen bus when Listen is on and a strip is
+//! left out. A strip left out of Listen stays in Mix Mic and in the recording.
+//! There is still one monitor stream. This backend creates it when the scene's
+//! `monitor_mix` flag is set (`--monitor-mix`). The stream does not set
+//! `target.object` or `AUTOCONNECT`, so it does not attach itself to a sink.
 //!
 //! Each node that feeds a strip is read for its Props param (`mute`,
 //! `channelVolumes`, and `softMute` / `softVolumes` when the pod has them).
@@ -1163,6 +1161,7 @@ fn apply_loop_msg(
                 for tap in extra {
                     let _ = bank.strips.apply(tap, *update);
                 }
+                refresh_listen_split(&bank);
             }
             false
         }
@@ -1696,6 +1695,7 @@ fn tick(
         sync_source_mute_logs(&mut inner);
     }
     log_strip_meters(shared, filter);
+    log_listen_exclude(shared);
     log_callback_stats(shared, filter, false);
     publish_ready(shared);
     service_routes(shared, &mut PwRoute { shared }, Instant::now(), false);
@@ -1962,6 +1962,11 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         .iter()
         .map(|strip| (strip.id.0, strip.mix_minus_exclude))
         .collect();
+    let listen_exclude: Vec<(u64, bool)> = scene
+        .strips
+        .iter()
+        .map(|strip| (strip.id.0, strip.listen_exclude))
+        .collect();
     if let Some(control) = &shared.control {
         control.publish(
             scene,
@@ -2001,6 +2006,8 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 publish_mix_minus,
                 mix_minus_exclude,
                 mix_minus_known: true,
+                listen_exclude,
+                listen_exclude_known: true,
                 null_cycles: facts.null_cycles,
                 short_cycles: facts.short_cycles,
                 nonfinite: facts.nonfinite,
@@ -2213,6 +2220,29 @@ fn log_strip_meters(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     }
 }
 
+fn log_listen_exclude(shared: &LoopShared) {
+    let inner = shared.inner.borrow();
+    let mut mask = 0u64;
+    for (index, strip) in inner.scene.strips.iter().enumerate() {
+        if index < 64 && strip.listen_exclude {
+            mask |= 1_u64 << index;
+        }
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(mask, Ordering::Relaxed) == mask {
+        return;
+    }
+    if mask == 0 {
+        eprintln!("omamix: listen exclude none");
+        return;
+    }
+    for strip in &inner.scene.strips {
+        if strip.listen_exclude {
+            eprintln!("omamix: listen exclude id {} yes", strip.id.0);
+        }
+    }
+}
+
 fn log_callback_stats(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>, force: bool) {
     let due = {
         let inner = shared.inner.borrow();
@@ -2346,6 +2376,10 @@ fn apply_live_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
         slot,
         StripParamUpdate::MixMinusExclude(strip.mix_minus_exclude),
     );
+    let _ = bank
+        .strips
+        .apply(slot, StripParamUpdate::ListenExclude(strip.listen_exclude));
+    refresh_listen_split(&bank);
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
     engine.set_strip_nr(slot, strip.nr_enabled, strip.nr_mix);
@@ -4015,6 +4049,12 @@ fn apply_saved_strip(engine: &mut MixFilter, strip: &Strip, slot: usize) {
             .strips
             .apply(slot, StripParamUpdate::MixMinusExclude(true));
     }
+    if strip.listen_exclude {
+        let _ = bank
+            .strips
+            .apply(slot, StripParamUpdate::ListenExclude(true));
+    }
+    refresh_listen_split(&bank);
     engine.sync_strip_eq(slot, strip.eq_enabled, strip.eq);
     engine.sync_strip_comp(slot, strip.comp);
     engine.set_strip_nr(slot, strip.nr_enabled, strip.nr_mix);
@@ -4313,7 +4353,16 @@ fn sync_cues(
             keep.monitor = None;
         }
     }
+    let live = cues.borrow().monitor.is_some();
+    audio.monitor_live.store(live, Ordering::Release);
+    refresh_listen_split(&audio);
     reconcile_cue_links(shared, cues, &sink_setting, default_sink.as_deref());
+}
+
+fn refresh_listen_split(shared: &std::sync::Arc<crate::filter::ProcessShared>) {
+    let split =
+        shared.monitor_live.load(Ordering::Acquire) && shared.strips.listen_exclude_mask() != 0;
+    shared.listen_split.store(split, Ordering::Release);
 }
 
 fn drop_cue_links(keep: &mut CueKeep, inner: &mut LoopInner) {
