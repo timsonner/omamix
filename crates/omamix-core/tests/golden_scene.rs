@@ -30,6 +30,7 @@ fn golden_v1_scene_loads_with_safe_defaults() {
     assert_eq!(strip.nr_mix, 1.0);
     assert!(!strip.route_to_omamix);
     assert!(!strip.mix_minus_exclude);
+    assert!(!strip.listen_exclude);
     assert!(!strip.eq_enabled);
     assert!(strip.eq.hpf_enabled());
     assert_eq!(strip.eq.hpf_hz(), 80.0);

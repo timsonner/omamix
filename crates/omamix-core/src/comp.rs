@@ -672,6 +672,8 @@ fn channel_settings(sample_rate: u32, channel: &CompChannel) -> CompSettings {
 pub struct CompRuntime {
     strips: [StripCompRt; STRIP_SLOT_COUNT],
     master: StripCompRt,
+    listen: StripCompRt,
+    master_block: Option<CompBlock>,
 }
 
 impl CompRuntime {
@@ -679,6 +681,8 @@ impl CompRuntime {
         Self {
             strips: std::array::from_fn(|_| StripCompRt::new()),
             master: StripCompRt::new(),
+            listen: StripCompRt::new(),
+            master_block: None,
         }
     }
 
@@ -695,7 +699,28 @@ impl CompRuntime {
             self.strips[slot].begin(polled, frames, sample_rate);
         }
         let polled = reader.poll_master(sample_rate);
+        self.master_block = polled;
         self.master.begin(polled, frames, sample_rate);
+    }
+
+    pub(crate) fn arm_listen(&mut self, first: bool, frames: usize, sample_rate: u32) {
+        if first {
+            self.listen = self.master;
+            return;
+        }
+        self.listen.begin(self.master_block, frames, sample_rate);
+    }
+
+    pub(crate) fn apply_listen(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left
+            .len()
+            .min(right.len())
+            .min(self.listen.block_frames as usize);
+        for frame in 0..frames {
+            let (sample_l, sample_r) = self.listen.tick_one(left[frame], right[frame]);
+            left[frame] = sample_l;
+            right[frame] = sample_r;
+        }
     }
 
     pub(crate) fn tick(&mut self, slot: usize, left: f32, right: f32) -> (f32, f32) {
@@ -1085,7 +1110,7 @@ fn claim(channel: &CompChannel, state: u32, read_idx: &mut u32, dst: &mut CompBl
 // SAFETY: A second producer or a second consumer would be a data race, and the handles do not allow one from safe code.
 unsafe impl Sync for CompChannel {}
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct StripCompRt {
     current: [f32; PACK],
     target: [f32; PACK],

@@ -23,6 +23,10 @@ use crate::route::{RouteKey, SourceKind, parse_strip_request};
 const SCENE_NAME: &str = "scene.toml";
 const SCENES_DIR: &str = "scenes";
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug)]
 pub enum SceneFileError {
     Missing,
@@ -503,6 +507,8 @@ struct StripDocument {
     duck_exclude: bool,
     #[serde(default)]
     mix_minus_exclude: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    listen_exclude: bool,
     nr_enabled: bool,
     nr_mix: f32,
 }
@@ -887,6 +893,7 @@ impl StripDocument {
             compressor: CompDocument::from_settings(strip.comp),
             duck_exclude: strip.duck_exclude,
             mix_minus_exclude: strip.mix_minus_exclude,
+            listen_exclude: strip.listen_exclude,
             nr_enabled: strip.nr_enabled,
             nr_mix: strip.nr_mix,
         }
@@ -913,6 +920,7 @@ impl StripDocument {
         strip.comp = self.compressor.into_settings();
         strip.duck_exclude = self.duck_exclude;
         strip.mix_minus_exclude = self.mix_minus_exclude;
+        strip.listen_exclude = self.listen_exclude;
         strip.nr_enabled = self.nr_enabled;
         strip.set_nr_mix(self.nr_mix);
         Ok(strip)
@@ -1104,6 +1112,27 @@ mod tests {
         assert!(old.strips.iter().all(|strip| !strip.mix_minus_exclude));
     }
 
+    #[test]
+    fn listen_exclude_round_trips_and_false_is_omitted() {
+        let mut scene = sample_scene();
+        scene.strips[1].listen_exclude = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("listen_exclude = true"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.strips[1].listen_exclude);
+        assert!(!loaded.strips[0].listen_exclude);
+        let bare = text
+            .lines()
+            .filter(|line| !line.contains("listen_exclude"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = scene_from_toml(&bare).unwrap();
+        assert!(old.strips.iter().all(|strip| !strip.listen_exclude));
+        scene.strips[1].listen_exclude = false;
+        let quiet = scene_to_toml(&scene).unwrap();
+        assert!(!quiet.contains("listen_exclude"));
+    }
+
     fn noise_reduction_keys_round_trip_and_stay_off_when_omitted() {
         let mut scene = Scene::empty("voice");
         let mut mic = Strip::new(
@@ -1211,6 +1240,8 @@ monitor_headphones = true
         assert!(!scene.strips[0].route_to_omamix);
         let saved = scene_to_toml(&scene).unwrap();
         assert!(!saved.contains("monitor_headphones"));
+        assert!(!saved.contains("listen_exclude"));
+        assert!(!scene.strips[0].listen_exclude);
         assert!(!saved.contains("cue_trim_db"));
         for output in scene.owned_outputs() {
             for (_, value) in crate::graph::owned_output_properties(&output) {

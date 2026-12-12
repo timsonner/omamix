@@ -220,6 +220,7 @@ pub struct StripEdit {
     pub auto_route: bool,
     pub duck_exclude: bool,
     pub mix_minus_exclude: bool,
+    pub listen_exclude: bool,
     pub remove: bool,
     pub nr: NrEdit,
     pub eq: EqEdit,
@@ -353,6 +354,7 @@ pub fn strip_panel(
         auto_route: face.auto_route,
         duck_exclude: strip.duck_exclude,
         mix_minus_exclude: strip.mix_minus_exclude,
+        listen_exclude: strip.listen_exclude,
         remove: false,
         nr: NrEdit {
             enabled: strip.nr_enabled,
@@ -459,6 +461,10 @@ pub fn strip_panel(
                 hint(
                     ui.checkbox(&mut edit.mix_minus_exclude, label(Control::MixMinusExclude)),
                     Control::MixMinusExclude,
+                );
+                hint(
+                    ui.checkbox(&mut edit.listen_exclude, label(Control::ListenExclude)),
+                    Control::ListenExclude,
                 );
             });
             let effects = egui::CollapsingHeader::new(label(Control::Effects))
@@ -652,6 +658,17 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 ui.checkbox(&mut edit.monitor_mix, label(Control::Listen)),
                 Control::Listen,
             );
+            if edit.monitor_mix {
+                let names: Vec<&str> = view
+                    .strips
+                    .iter()
+                    .filter(|strip| strip.listen_exclude)
+                    .map(|strip| strip.name.as_str())
+                    .collect();
+                if !names.is_empty() {
+                    ui.label(format!("Not in Listen: {}", names.join(", ")));
+                }
+            }
             ui.horizontal(|ui| {
                 hint(ui.label(label(Control::ListenOn)), Control::ListenOn);
                 hint(
@@ -2476,6 +2493,7 @@ mod tests {
         );
         let app_text = paint_strip(&app, None, true);
         assert!(app_text.contains("Leave out of Mix Minus"));
+        assert!(app_text.contains("Leave out of Listen"));
         assert!(app_text.contains("Don't duck"));
         let device = omamix_core::Strip::new(
             2,
@@ -2485,6 +2503,13 @@ mod tests {
             },
         );
         assert!(paint_strip(&device, None, true).contains("Leave out of Mix Minus"));
+        assert!(paint_strip(&device, None, true).contains("Leave out of Listen"));
+        let mut excluded = app.clone();
+        excluded.listen_exclude = true;
+        let status = paint_master(true, "", &[], &[excluded], &[], None);
+        assert!(status.contains("Not in Listen: call"));
+        let hidden = paint_master(false, "", &[], std::slice::from_ref(&app), &[], None);
+        assert!(!hidden.contains("Not in Listen"));
         let off = paint_master(true, "", &[], &[], &[], None);
         assert!(off.contains("Mix Minus for calls"));
         assert!(!off.contains("Calls"));
@@ -3364,6 +3389,7 @@ mod tests {
         Control::AutoRoute,
         Control::DuckExclude,
         Control::MixMinusExclude,
+        Control::ListenExclude,
         Control::Effects,
         Control::NoiseReduction,
         Control::NrAmount,
@@ -3397,6 +3423,7 @@ mod tests {
         Control::RemoveStrip,
         Control::DuckExclude,
         Control::MixMinusExclude,
+        Control::ListenExclude,
         Control::Effects,
     ];
 
@@ -3863,6 +3890,7 @@ mod tests {
         );
         strip.duck_exclude = true;
         strip.mix_minus_exclude = true;
+        strip.listen_exclude = true;
         let ctx = egui::Context::default();
         let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
             let edit = strip_panel(
@@ -3885,8 +3913,10 @@ mod tests {
             );
             assert!(edit.duck_exclude);
             assert!(edit.mix_minus_exclude);
+            assert!(edit.listen_exclude);
             strip.duck_exclude = edit.duck_exclude;
             strip.mix_minus_exclude = edit.mix_minus_exclude;
+            strip.listen_exclude = edit.listen_exclude;
         });
         let _ = finish(output);
         let mut scene = omamix_core::Scene::empty("kept");
@@ -3900,9 +3930,11 @@ mod tests {
         let loaded = omamix_core::scene_file::load_scene_file(&path).unwrap();
         assert!(loaded.strips[0].duck_exclude);
         assert!(loaded.strips[0].mix_minus_exclude);
+        assert!(loaded.strips[0].listen_exclude);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("duck_exclude = true"));
         assert!(text.contains("mix_minus_exclude = true"));
+        assert!(text.contains("listen_exclude = true"));
     }
 
     #[test]
@@ -3981,6 +4013,7 @@ sidechain = "default"
         assert!(strip.route_to_omamix);
         assert!(strip.duck_exclude);
         assert!(strip.mix_minus_exclude);
+        assert!(!strip.listen_exclude);
         assert!(strip.eq_enabled);
         assert!(strip.nr_enabled);
         near(strip.nr_mix, 0.4);

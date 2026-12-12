@@ -53,6 +53,7 @@ pub struct Strip {
     pub comp: CompSettings,
     pub duck_exclude: bool,
     pub mix_minus_exclude: bool,
+    pub listen_exclude: bool,
     pub nr_enabled: bool,
     pub nr_mix: f32,
 }
@@ -75,6 +76,7 @@ impl Strip {
             comp: CompSettings::bypass(48_000),
             duck_exclude: false,
             mix_minus_exclude: false,
+            listen_exclude: false,
             nr_enabled: false,
             nr_mix: 1.0,
         }

@@ -669,6 +669,13 @@ impl LimitRuntime {
         }
     }
 
+    pub(crate) fn copy_running_from(&mut self, src: &LimitRuntime) {
+        self.master.copy_running_from(&src.master);
+        self.applied = src.applied;
+        self.latest = src.latest;
+        self.forced = src.forced;
+    }
+
     pub(crate) fn render_bus(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left
             .len()
@@ -1092,6 +1099,54 @@ impl MasterLimitRt {
             out_hist_live: false,
             catchup_left: 0,
         }
+    }
+
+    fn copy_running_from(&mut self, src: &MasterLimitRt) {
+        self.current = src.current;
+        self.target = src.target;
+        self.origin = src.origin;
+        self.ramp_goal = src.ramp_goal;
+        self.own = src.own;
+        self.out_delay = src.out_delay;
+        self.block_frames = src.block_frames;
+        self.ramp_pos = src.ramp_pos;
+        self.ramping = src.ramping;
+        self.releasing = src.releasing;
+        self.bypass = src.bypass;
+        self.gain = src.gain;
+        self.goal = src.goal;
+        self.step = src.step;
+        self.span = src.span;
+        self.last_applied = src.last_applied;
+        self.hist_l.z = src.hist_l.z;
+        self.hist_l.zi = src.hist_l.zi;
+        self.hist_r.z = src.hist_r.z;
+        self.hist_r.zi = src.hist_r.zi;
+        self.det_packed = src.det_packed;
+        if self.left.len() == src.left.len() {
+            self.left.copy_from_slice(&src.left);
+        }
+        if self.right.len() == src.right.len() {
+            self.right.copy_from_slice(&src.right);
+        }
+        self.mins.copy_from(&src.mins);
+        self.clock = src.clock;
+        self.write_pos = src.write_pos;
+        self.filled = src.filled;
+        self.startup_left = src.startup_left;
+        self.xfade_on = src.xfade_on;
+        self.xfade_from = src.xfade_from;
+        self.xfade_to = src.xfade_to;
+        self.xfade_pos = src.xfade_pos;
+        self.out_hist_l.z = src.out_hist_l.z;
+        self.out_hist_l.zi = src.out_hist_l.zi;
+        self.out_hist_r.z = src.out_hist_r.z;
+        self.out_hist_r.zi = src.out_hist_r.zi;
+        self.recent_l = src.recent_l;
+        self.recent_r = src.recent_r;
+        self.recent_i = src.recent_i;
+        self.out_hist_live = src.out_hist_live;
+        self.catchup_left = src.catchup_left;
     }
 
     fn runs_clipper(&self) -> bool {
@@ -1839,6 +1894,28 @@ struct MinDeque {
 }
 
 impl MinDeque {
+    fn copy_from(&mut self, src: &MinDeque) {
+        if self.idx.len() != src.idx.len()
+            || self.val.len() != src.val.len()
+            || self.hist.len() != src.hist.len()
+        {
+            return;
+        }
+        self.idx.copy_from_slice(&src.idx);
+        self.val.copy_from_slice(&src.val);
+        self.hist.copy_from_slice(&src.hist);
+        self.head = src.head;
+        self.len = src.len;
+        self.pushed = src.pushed;
+        self.built = src.built;
+        #[cfg(any(test, debug_assertions))]
+        {
+            self.has_last = src.has_last;
+            self.last_idx = src.last_idx;
+            self.order_fault = src.order_fault;
+        }
+    }
+
     fn new(cap: usize) -> Self {
         let cap = cap.max(1).next_power_of_two();
         Self {

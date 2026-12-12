@@ -616,6 +616,9 @@ fn channel_settings(sample_rate: u32, channel: &EqChannel) -> EqSettings {
 pub struct EqRuntime {
     strips: [StripEqRt; STRIP_SLOT_COUNT],
     master: StripEqRt,
+    listen: StripEqRt,
+    master_fresh: bool,
+    master_loaded: EqCoeffBlock,
 }
 
 impl EqRuntime {
@@ -623,6 +626,9 @@ impl EqRuntime {
         Self {
             strips: std::array::from_fn(|_| StripEqRt::new()),
             master: StripEqRt::new(),
+            listen: StripEqRt::new(),
+            master_fresh: false,
+            master_loaded: EqCoeffBlock::bypass(48_000),
         }
     }
 
@@ -641,7 +647,22 @@ impl EqRuntime {
         }
         let mut loaded = EqCoeffBlock::bypass(sample_rate);
         let fresh = reader.poll_master(&mut loaded);
+        self.master_fresh = fresh;
+        self.master_loaded = loaded;
         self.master.begin(fresh, loaded, frames, sample_rate);
+    }
+
+    pub(crate) fn arm_listen(&mut self, first: bool, frames: usize, sample_rate: u32) {
+        if first {
+            self.listen = self.master.clone();
+            return;
+        }
+        self.listen
+            .begin(self.master_fresh, self.master_loaded, frames, sample_rate);
+    }
+
+    pub(crate) fn apply_listen(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.listen.process_begun(left, right);
     }
 
     pub(crate) fn tick(&mut self, slot: usize, frame: usize, left: f32, right: f32) -> (f32, f32) {
@@ -871,7 +892,7 @@ fn claim(channel: &EqChannel, state: u32, read_idx: &mut u32, dst: &mut EqCoeffB
 // The gain atomics are synchronized on their own.
 unsafe impl Sync for EqChannel {}
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StripEqRt {
     current: [f64; PACK],
     target: [f64; PACK],

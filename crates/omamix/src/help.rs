@@ -64,6 +64,7 @@ pub enum Control {
     AutoRoute,
     DuckExclude,
     MixMinusExclude,
+    ListenExclude,
     Effects,
     NoiseReduction,
     NrAmount,
@@ -165,6 +166,7 @@ impl Control {
         Control::AutoRoute,
         Control::DuckExclude,
         Control::MixMinusExclude,
+        Control::ListenExclude,
         Control::Effects,
         Control::NoiseReduction,
         Control::NrAmount,
@@ -265,6 +267,7 @@ pub fn label(control: Control) -> &'static str {
         Control::AutoRoute => "Always route this app",
         Control::DuckExclude => "Don't duck",
         Control::MixMinusExclude => "Leave out of Mix Minus",
+        Control::ListenExclude => "Leave out of Listen",
         Control::Effects => "Effects",
         Control::NoiseReduction => "Noise reduction",
         Control::NrAmount => "Amount",
@@ -385,6 +388,9 @@ pub fn tooltip(control: Control) -> &'static str {
         }
         Control::MixMinusExclude => {
             "Callers will not hear this strip while Mix Minus for calls is on. Tick it on the call app."
+        }
+        Control::ListenExclude => {
+            "This strip stays in Mix Mic and recordings. Soloing an excluded strip silences Listen."
         }
         Control::Effects => "Noise reduction, EQ and compressor for this strip only.",
         Control::NoiseReduction => {

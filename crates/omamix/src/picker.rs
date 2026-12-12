@@ -404,6 +404,17 @@ impl Picker {
         true
     }
 
+    pub fn set_listen_exclude(&mut self, id: u64, exclude: bool, now: Instant) -> bool {
+        self.edit_strip(id, now, |strip| {
+            if strip.listen_exclude == exclude {
+                false
+            } else {
+                strip.listen_exclude = exclude;
+                true
+            }
+        })
+    }
+
     pub fn set_mix_minus_exclude(&mut self, id: u64, exclude: bool, now: Instant) -> bool {
         self.edit_strip(id, now, |strip| {
             if strip.mix_minus_exclude == exclude {
@@ -1647,6 +1658,7 @@ mod tests {
                 node_name: "missing-node".to_string(),
             },
         ));
+        scene.strips[0].listen_exclude = true;
         let source_before = scene.strips[0].source.clone();
         let mut picker = Picker::from_scene(scene);
         picker.retargeted = true;
@@ -1659,6 +1671,7 @@ mod tests {
         assert_eq!(picker.scene().strips[0].source, source_before);
         assert!(picker.scene().master.comp.enabled());
         assert!(picker.scene().master.show_lufs);
+        assert!(picker.scene().strips[0].listen_exclude);
     }
 
     #[test]
