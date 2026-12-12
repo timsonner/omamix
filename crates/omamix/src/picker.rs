@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use omamix_core::auto_route::{AutoRouteMemory, AutoRouteRule};
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
@@ -61,6 +62,7 @@ pub struct Picker {
     selected: PickerChoice,
     dirty_at: Option<Instant>,
     retargeted: bool,
+    auto_memory: AutoRouteMemory,
 }
 
 impl Picker {
@@ -73,6 +75,7 @@ impl Picker {
             selected: PickerChoice::Default,
             dirty_at: None,
             retargeted: false,
+            auto_memory: AutoRouteMemory::default(),
         }
     }
 
@@ -211,6 +214,79 @@ impl Picker {
                 true
             }
         })
+    }
+
+    pub fn apply_auto_routes(&mut self, now: Instant) -> bool {
+        let created =
+            omamix_core::auto_route::apply(&mut self.scene, &self.catalog, &mut self.auto_memory);
+        if created.is_empty() {
+            return false;
+        }
+        self.touch(now);
+        true
+    }
+
+    pub fn auto_route_on(&self, id: u64) -> bool {
+        let Some(strip) = self.scene.strips.iter().find(|strip| strip.id.0 == id) else {
+            return false;
+        };
+        let SourceKind::Application(key) = &strip.source else {
+            return false;
+        };
+        self.scene
+            .auto_route
+            .iter()
+            .any(|rule| rule.enabled && rule.is_exact_for(&key.application_name, &key.binary))
+    }
+
+    pub fn set_auto_route(&mut self, id: u64, on: bool, now: Instant) -> bool {
+        let Some((application_name, binary)) = self.scene.strips.iter().find_map(|strip| {
+            if strip.id.0 != id {
+                return None;
+            }
+            match &strip.source {
+                SourceKind::Application(key) => {
+                    Some((key.application_name.clone(), key.binary.clone()))
+                }
+                _ => None,
+            }
+        }) else {
+            return false;
+        };
+        if on {
+            if self
+                .scene
+                .auto_route
+                .iter()
+                .any(|rule| rule.enabled && rule.is_exact_for(&application_name, &binary))
+            {
+                return false;
+            }
+            if let Some(rule) = self
+                .scene
+                .auto_route
+                .iter_mut()
+                .find(|rule| rule.is_exact_for(&application_name, &binary))
+            {
+                rule.enabled = true;
+                self.touch(now);
+                return true;
+            }
+            self.scene
+                .auto_route
+                .push(AutoRouteRule::for_app(application_name, binary));
+            self.touch(now);
+            return true;
+        }
+        let before = self.scene.auto_route.len();
+        self.scene
+            .auto_route
+            .retain(|rule| !rule.is_exact_for(&application_name, &binary));
+        if self.scene.auto_route.len() == before {
+            return false;
+        }
+        self.touch(now);
+        true
     }
 
     pub fn set_show_lufs(&mut self, on: bool, now: Instant) -> bool {
@@ -828,6 +904,7 @@ impl Picker {
 
     pub fn replace_scene(&mut self, scene: Scene, now: Instant) {
         self.scene = scene;
+        self.auto_memory.clear();
         self.retargeted = false;
         self.selected = PickerChoice::Default;
         self.touch(now);
@@ -1582,5 +1659,144 @@ mod tests {
         assert_eq!(picker.scene().strips[0].source, source_before);
         assert!(picker.scene().master.comp.enabled());
         assert!(picker.scene().master.show_lufs);
+    }
+
+    #[test]
+    fn apply_auto_routes_creates_a_strip_once() {
+        let mut scene = Scene::empty("window");
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player"));
+        let mut picker = Picker::from_scene(scene);
+        let now = Instant::now();
+        assert!(!picker.apply_auto_routes(now));
+        assert!(!picker.is_dirty());
+        assert!(picker.scene().strips.is_empty());
+        picker.refresh(vec![app("player", "player")], None);
+        assert!(picker.apply_auto_routes(now));
+        assert!(picker.is_dirty());
+        assert_eq!(picker.scene().strips.len(), 1);
+        assert!(matches!(
+            picker.scene().strips[0].source,
+            SourceKind::Application(_)
+        ));
+        picker.mark_saved();
+        assert!(!picker.apply_auto_routes(now));
+        assert!(!picker.is_dirty());
+    }
+
+    #[test]
+    fn set_auto_route_adds_reenables_and_removes_only_exact_rules() {
+        use omamix_core::route::RouteKey;
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        ));
+        scene
+            .strips
+            .push(Strip::new(2, "default", SourceKind::DefaultSource));
+        let mut picker = Picker::from_scene(scene);
+        let now = Instant::now();
+        assert!(!picker.set_auto_route(2, true, now));
+        assert!(picker.scene().auto_route.is_empty());
+        assert!(picker.set_auto_route(1, true, now));
+        assert_eq!(picker.scene().auto_route.len(), 1);
+        assert!(picker.auto_route_on(1));
+        assert!(!picker.set_auto_route(1, true, now));
+        assert_eq!(picker.scene().auto_route.len(), 1);
+        picker.scene.auto_route[0].enabled = false;
+        assert!(!picker.auto_route_on(1));
+        assert!(picker.set_auto_route(1, true, now));
+        assert_eq!(picker.scene().auto_route.len(), 1);
+        assert!(picker.scene().auto_route[0].enabled);
+        let mut broad = AutoRouteRule::for_app("player", "player-bin");
+        broad.application_name.clear();
+        picker.scene.auto_route.insert(0, broad);
+        assert!(picker.set_auto_route(1, false, now));
+        assert_eq!(picker.scene().auto_route.len(), 1);
+        assert!(picker.scene().auto_route[0].application_name.is_empty());
+        assert_eq!(picker.scene().auto_route[0].binary, "player-bin");
+        assert!(!picker.set_auto_route(1, false, now));
+    }
+
+    #[test]
+    fn replace_scene_clears_auto_route_memory() {
+        let mut scene = Scene::empty("t");
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player"));
+        let mut picker = Picker::from_scene(scene);
+        let now = Instant::now();
+        picker.refresh(vec![app("player", "player")], None);
+        assert!(picker.apply_auto_routes(now));
+        let id = picker.scene().strips[0].id.0;
+        assert!(picker.remove(id, now));
+        assert!(!picker.apply_auto_routes(now));
+        assert!(picker.scene().strips.is_empty());
+        let mut again = Scene::empty("t");
+        again
+            .auto_route
+            .push(AutoRouteRule::for_app("player", "player"));
+        picker.replace_scene(again, now);
+        assert!(picker.apply_auto_routes(now));
+        assert_eq!(picker.scene().strips.len(), 1);
+    }
+
+    #[test]
+    fn auto_route_on_is_only_an_enabled_exact_rule() {
+        use omamix_core::route::RouteKey;
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        ));
+        scene
+            .strips
+            .push(Strip::new(2, "mic", SourceKind::DefaultSource));
+        let mut broad = AutoRouteRule::for_app("player", "player-bin");
+        broad.application_name.clear();
+        scene.auto_route.push(broad);
+        let picker = Picker::from_scene(scene);
+        assert!(!picker.auto_route_on(1));
+        assert!(!picker.auto_route_on(2));
+
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        ));
+        let mut disabled = AutoRouteRule::for_app("Player", "Player-Bin");
+        disabled.enabled = false;
+        scene.auto_route.push(disabled);
+        let picker = Picker::from_scene(scene);
+        assert!(!picker.auto_route_on(1));
+
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        ));
+        let mut named = AutoRouteRule::for_app("player", "player-bin");
+        named.node_name = "out".into();
+        scene.auto_route.push(named);
+        let picker = Picker::from_scene(scene);
+        assert!(!picker.auto_route_on(1));
+
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "player",
+            SourceKind::Application(RouteKey::new("player", "player-bin")),
+        ));
+        scene
+            .auto_route
+            .push(AutoRouteRule::for_app("Player", "Player-Bin"));
+        let picker = Picker::from_scene(scene);
+        assert!(picker.auto_route_on(1));
     }
 }

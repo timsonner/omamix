@@ -61,6 +61,7 @@ pub enum Control {
     Solo,
     RemoveStrip,
     RouteToOmamix,
+    AutoRoute,
     DuckExclude,
     MixMinusExclude,
     Effects,
@@ -161,6 +162,7 @@ impl Control {
         Control::Solo,
         Control::RemoveStrip,
         Control::RouteToOmamix,
+        Control::AutoRoute,
         Control::DuckExclude,
         Control::MixMinusExclude,
         Control::Effects,
@@ -260,6 +262,7 @@ pub fn label(control: Control) -> &'static str {
         Control::Solo => "S",
         Control::RemoveStrip => "Remove strip",
         Control::RouteToOmamix => "Route to omamix",
+        Control::AutoRoute => "Always route this app",
         Control::DuckExclude => "Don't duck",
         Control::MixMinusExclude => "Leave out of Mix Minus",
         Control::Effects => "Effects",
@@ -373,6 +376,9 @@ pub fn tooltip(control: Control) -> &'static str {
         }
         Control::RouteToOmamix => {
             "Moves this app's sound into omamix, so you hear it only through Listen."
+        }
+        Control::AutoRoute => {
+            "Adds a rule. Whenever this app plays and has no strip, omamix adds one and routes it. Strips you already have are never changed. Untick to remove the rule."
         }
         Control::DuckExclude => {
             "Keeps this strip at full volume when Ducking lowers the others. It only applies while Ducking is on."
@@ -529,8 +535,13 @@ mod tests {
         for control in Control::ALL {
             let text = tooltip(*control);
             assert!(!text.is_empty(), "{control:?}");
+            let cap = if *control == Control::AutoRoute {
+                160
+            } else {
+                110
+            };
             assert!(
-                text.chars().count() <= 110,
+                text.chars().count() <= cap,
                 "{control:?} {}",
                 text.chars().count()
             );

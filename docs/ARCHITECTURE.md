@@ -73,6 +73,10 @@ The optional "all other desktop audio" strip attaches each remaining playback st
 
 Capture devices are stored by `node.name`, which is stable across reboots for ALSA nodes. The name is whatever that machine enumerates. The app does not assume a particular device.
 
+### Auto-route rules
+
+The scene stores `auto_route` rules. The mixer window runs them on each catalog refresh, in the standalone window and in `--attach`. A rule matches an app node by `application.process.binary`, `application.name`, and `node.name`. Empty fields are not tested. A rule with no field matches nothing. The first enabled rule in list order wins. When the app is playing and no application strip already uses that `application.name` and binary, the window adds one strip, keyed by the names the catalog reported, and sets `route_to_omamix` from the rule. The existing route path then moves the stream. This code does not call PipeWire, and it does not write a session default or a hardware volume. It does not edit a strip that is already in the scene. If the user removes a strip the rule just added while the app is still playing, the rule waits until that app is gone before it will add the strip again. At `STRIP_SLOT_COUNT` strips it waits. Loading a preset or confirming first-run setup replaces the scene and clears that memory. A headless service with no window does not run the rules. `omactl auto-route list` prints them and does not write them, because the attached window owns the scene and would overwrite a socket edit on its next push.
+
 ### DSP
 
 v1 effects, in order: noise reduction, high-pass, 10-band graphic EQ, compressor, limiter. The master adds EQ, compressor, and a limiter that defaults on at −1 dBTP. Input trim (±24 dB) and the fader sit outside that list.

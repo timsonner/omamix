@@ -740,6 +740,9 @@ impl WindowHost {
                         .to_string();
                 self.audio.submit_scene(self.picker.scene());
             }
+            if self.picker.apply_auto_routes(Instant::now()) {
+                self.audio.submit_scene(self.picker.scene());
+            }
         }
         let ids: Vec<u64> = self
             .picker
@@ -2034,6 +2037,7 @@ impl eframe::App for WindowHost {
                                         show_duck_tooltip: index == 0
                                             && std::env::var("OMAMIX_TOOLTIP_SHOT").ok().as_deref()
                                                 == Some("1"),
+                                        auto_route: self.picker.auto_route_on(id),
                                     },
                                 )
                             };
@@ -2053,6 +2057,9 @@ impl eframe::App for WindowHost {
                                 changed = true;
                             }
                             if self.picker.set_route(id, edit.route_to_omamix, now) {
+                                changed = true;
+                            }
+                            if self.picker.set_auto_route(id, edit.auto_route, now) {
                                 changed = true;
                             }
                             if self.picker.set_duck_exclude(id, edit.duck_exclude, now) {

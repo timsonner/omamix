@@ -31,6 +31,8 @@ Tim records screen videos and streams (YouTube, X, Rumble browser studio) with h
 
 The Master panel Record button writes the post-limiter mix to a 32-bit float stereo WAV file (format tag 3) at the live sample rate. The folder is `$XDG_MUSIC_DIR/omamix` when that variable is set, non-empty, and absolute, otherwise `$HOME/Recordings/omamix`. The name is `omamix-YYYYMMDD-HHMMSS.wav` in UTC. Nothing is created until Record is pressed. The scene does not store recording state. A recording started in the service keeps going if the window closes. Stopping it, or shutting the service down, finishes the file.
 
+Auto-route rules sit with item 7. A scene can name an app by `application.process.binary`, `application.name`, and/or `node.name`. Comparison is the whole string, ignoring case. When that app is playing and the scene has no application strip for it, the window adds the strip and, unless the rule says otherwise, routes it into omamix. A strip that is already there is not changed. The rules are `[[auto_route]]` tables on that scene, so a preset without them has none. An older scene file loads with no rules. A headless service with no window open does not apply them.
+
 ## Later (v2+)
 
 - Ducking (music dips when voice is present).
