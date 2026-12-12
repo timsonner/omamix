@@ -192,13 +192,14 @@ can measure it. It does not retarget the default source or another device.
 default.configured.audio.source when that name is absent.
 device: is a capture node.name. app: is application.name and
 application.process.binary.
-A start attaches the current default capture device to a strip when
-the scene has none. That strip follows a later change of the default
-source. A device: strip is linked as well. One capture port is copied
-to both sides. FL and FR are used when both exist. Otherwise the first
-two ports in port id order are used, and further channels are not summed.
-Mix Mic is never linked into the engine.
-OMAMIX_DISABLE_AUTO_ATTACH=1 skips the automatic strip.
+A headless start attaches the current default capture device to a strip
+when the scene has none. The window does not add that strip on startup
+or when you load a preset. That strip follows a later change of the
+default source. A device: strip is linked as well. One capture port is
+copied to both sides. FL and FR are used when both exist. Otherwise the
+first two ports in port id order are used, and further channels are not
+summed. Mix Mic is never linked into the engine.
+OMAMIX_DISABLE_AUTO_ATTACH=1 skips the headless automatic strip.
 A missing default or a missing device name on the command line exits 2.
 --save-scene writes the scene that this command will run.
 The file is $XDG_CONFIG_HOME/omamix/scene.toml, or
@@ -579,13 +580,21 @@ fn run_gui() -> eframe::Result {
 
 #[cfg(feature = "gui")]
 fn load_window_scene() -> (Scene, Option<PathBuf>) {
-    let (mut scene, path) = load_window_scene_file();
-    attach_default_if_enabled(&mut scene);
-    (scene, path)
+    load_window_scene_file()
 }
 
 fn load_window_scene_file() -> (Scene, Option<PathBuf>) {
-    let path = match omamix_core::default_scene_path() {
+    load_window_scene_file_at(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn load_window_scene_file_at(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> (Scene, Option<PathBuf>) {
+    let path = match omamix_core::scene_config_path(xdg_config_home, home) {
         Ok(path) => path,
         Err(err) => {
             eprintln!("omamix: warning: {err}");
@@ -769,6 +778,33 @@ mod cli_tests {
         assert!(!fallback);
         assert_eq!(scene.strips.len(), 1);
         assert!(matches!(scene.strips[0].source, SourceKind::DefaultSource));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn gui_startup_with_only_mic_does_not_add_default_strip() {
+        let dir =
+            omamix_core::test_temp_dir("cli-gui_startup_with_only_mic_does_not_add_default_strip");
+        let _ = std::fs::remove_dir_all(&dir);
+        omamix_core::ensure_dir(&dir.join("omamix")).unwrap();
+        let path = dir.join("omamix").join("scene.toml");
+        let mut stored = Scene::empty("stored");
+        stored.strips.push(omamix_core::Strip::new(
+            3,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        omamix_core::save_scene_file(&path, &stored).unwrap();
+        let (scene, loaded_path) = load_window_scene_file_at(Some(dir.as_os_str()), None);
+        assert_eq!(loaded_path.as_deref(), Some(path.as_path()));
+        assert_eq!(scene.strips.len(), 1);
+        assert!(matches!(
+            scene.strips[0].source,
+            SourceKind::CaptureDevice { ref node_name } if node_name == "node-a"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

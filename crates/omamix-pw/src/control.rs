@@ -3611,11 +3611,7 @@ mod preset_protocol_tests {
         let mut client = ControlClient::connect(&path).unwrap();
         assert_eq!(
             client.presets().unwrap(),
-            vec![
-                "Day night".to_string(),
-                "Late night".to_string(),
-                "Stream".to_string()
-            ]
+            vec!["Day".to_string(), "Odd".to_string(), "Stream".to_string()]
         );
         client.load_preset("Stream").unwrap();
         assert_eq!(client.hello().unwrap(), stream);

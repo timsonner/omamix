@@ -190,11 +190,7 @@ pub fn list_scene_presets_in(dir: &Path) -> Result<Vec<String>, SceneFileError> 
         if stem.is_empty() {
             continue;
         }
-        let label = match load_scene_file(&path) {
-            Ok(scene) if !scene.name.is_empty() => scene.name,
-            _ => stem.to_string(),
-        };
-        names.push(label);
+        names.push(stem.to_string());
     }
     names.sort();
     names.dedup();
@@ -1495,6 +1491,25 @@ fader_db = -3.0
         assert!(err.is_missing());
         let after = fs::read_to_string(&live).unwrap();
         assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_list_uses_filename_stem_when_inner_name_differs() {
+        let dir =
+            crate::test_temp_dir("scene-preset_list_uses_filename_stem_when_inner_name_differs");
+        let _ = fs::remove_dir_all(&dir);
+        let scenes = dir.join("omamix").join("scenes");
+        fs::create_dir_all(&scenes).unwrap();
+        let mut scene = sample_scene();
+        scene.name = "inner label".into();
+        let path = scenes.join("file-stem.toml");
+        save_scene_file(&path, &scene).unwrap();
+        let names = list_scene_presets_in(&scenes).unwrap();
+        assert_eq!(names, vec!["file-stem".to_string()]);
+        let loaded = load_scene_preset_in(&scenes, "file-stem").unwrap();
+        assert_eq!(loaded.name, "inner label");
+        assert_eq!(loaded.strips, scene.strips);
         let _ = fs::remove_dir_all(&dir);
     }
 
