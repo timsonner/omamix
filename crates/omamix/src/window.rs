@@ -526,13 +526,19 @@ impl WindowHost {
     }
 
     fn refresh_preset_names(&mut self) {
-        self.preset_names = match omamix_core::list_scene_presets() {
-            Ok(names) => with_built_ins(names),
+        match omamix_core::list_scene_presets() {
+            Ok(user) => {
+                let scenes_dir = omamix_core::scenes_config_dir()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "?".to_string());
+                self.preset_note = preset_refresh_note(user.len(), &scenes_dir);
+                self.preset_names = with_built_ins(user);
+            }
             Err(err) => {
                 self.preset_note = format!("preset list failed: {err}");
-                with_built_ins(Vec::new())
+                self.preset_names = with_built_ins(Vec::new());
             }
-        };
+        }
         if self.preset_pick >= self.preset_names.len() {
             self.preset_pick = self.preset_names.len().saturating_sub(1);
         }
@@ -568,9 +574,12 @@ impl WindowHost {
             self.preset_note = "no preset selected".to_string();
             return;
         };
-        match omamix_core::load_scene_preset(&name) {
-            Ok(mut scene) => {
-                attach_default_if_enabled(&mut scene);
+        match gui_preset_scene(
+            &name,
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        ) {
+            Ok(scene) => {
                 self.picker.replace_scene(scene, now);
                 self.pusher_after_replace();
                 self.preset_note = format!("loaded preset {name}");
@@ -702,10 +711,21 @@ pub fn run_attached(
     eframe::run_native("omamix", native_options, Box::new(|_cc| Ok(Box::new(host))))
 }
 
-fn attach_default_if_enabled(scene: &mut Scene) {
-    if std::env::var("OMAMIX_DISABLE_AUTO_ATTACH").ok().as_deref() != Some("1") {
-        scene.ensure_default_capture_strip();
+fn preset_refresh_note(user_count: usize, scenes_dir: &str) -> String {
+    if user_count == 0 {
+        format!("no presets in {scenes_dir}")
+    } else {
+        let built_ins = LoudnessStart::ALL.len();
+        format!("found {user_count} preset(s), {built_ins} built-in loudness start(s)")
     }
+}
+
+fn gui_preset_scene(
+    name: &str,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<Scene, omamix_core::SceneFileError> {
+    omamix_core::load_scene_preset_at(name, xdg_config_home, home)
 }
 
 impl WindowHost {
@@ -2146,7 +2166,37 @@ fn write_ppm(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::R
 
 #[cfg(test)]
 mod tests {
-    use super::{load_epoch_moved, seen_load_after};
+    use omamix_core::route::SourceKind;
+
+    use super::{gui_preset_scene, load_epoch_moved, preset_refresh_note, seen_load_after};
+
+    #[test]
+    fn preset_refresh_note_lists_scenes_dir_when_empty() {
+        let dir = "/tmp/omamix-example/scenes";
+        assert_eq!(preset_refresh_note(0, dir), format!("no presets in {dir}"));
+    }
+
+    #[test]
+    fn gui_preset_load_does_not_add_default_strip() {
+        let dir = omamix_core::test_temp_dir("window-gui_preset_load_does_not_add_default_strip");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut stored = omamix_core::graph::Scene::empty("preset");
+        stored.strips.push(omamix_core::Strip::new(
+            3,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "node-a".into(),
+            },
+        ));
+        omamix_core::save_scene_preset_at("desk", &stored, Some(dir.as_os_str()), None).unwrap();
+        let scene = gui_preset_scene("desk", Some(dir.as_os_str()), None).unwrap();
+        assert_eq!(scene.strips.len(), 1);
+        assert!(matches!(
+            scene.strips[0].source,
+            SourceKind::CaptureDevice { ref node_name } if node_name == "node-a"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn load_epoch_helper_adopts_only_a_moved_epoch() {
