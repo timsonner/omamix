@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 mod micctl;
+mod presetctl;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,7 +13,12 @@ fn main() -> ExitCode {
         }
     };
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    match micctl::run(&borrowed, &socket) {
+    let result = if presetctl::handles(borrowed.first().copied()) {
+        presetctl::run(&borrowed, &socket)
+    } else {
+        micctl::run(&borrowed, &socket)
+    };
+    match result {
         Ok(text) => {
             if !text.is_empty() {
                 print!("{text}");
@@ -28,7 +34,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::micctl;
+    use super::{micctl, presetctl};
     use omamix_core::graph::Scene;
     use omamix_core::route::SourceKind;
     use omamix_pw::{ControlClient, ControlServer, ControlState};
@@ -38,6 +44,7 @@ mod tests {
         path: std::path::PathBuf,
         state: Arc<ControlState>,
         server: ControlServer,
+        queue: omamix_pw::rt::CommandQueue,
     }
 
     impl Socket {
@@ -46,20 +53,22 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("omamix.sock");
-            let state = ControlState::new(scene, omamix_pw::rt::CommandQueue::new().sender());
+            let queue = omamix_pw::rt::CommandQueue::new();
+            let state = ControlState::new(scene, queue.sender());
             let server = ControlServer::bind(&path, Arc::clone(&state)).unwrap();
             Self {
                 path,
                 state,
                 server,
+                queue,
             }
         }
     }
 
     fn close(socket: Socket) {
         let dir = socket.path.parent().map(std::path::Path::to_path_buf);
-        let _held = socket.server;
-        drop(_held);
+        drop(socket.queue);
+        drop(socket.server);
         drop(socket.state);
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);
@@ -183,6 +192,77 @@ mod tests {
         let err = micctl::run(&["toggle-mute"], &path).unwrap_err();
         assert!(err.contains("no engine is listening"), "{err}");
         assert!(err.contains("No Mix Mic was published"), "{err}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn preset_file(dir: &std::path::Path, name: &str, scene: Scene) {
+        let mut stored = scene;
+        stored.name = name.to_string();
+        omamix_core::save_scene_file(&dir.join(format!("{name}.toml")), &stored).unwrap();
+    }
+
+    #[test]
+    fn load_preset_then_preset_and_presets_follow_the_service() {
+        let socket = Socket::open("omactl-preset-load", voice_scene());
+        let dir = omamix_core::test_temp_dir("omactl-preset-files");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        preset_file(&dir, "Late night", voice_scene());
+        let mut stream = Scene::empty("Stream");
+        stream.strips.push(omamix_core::Strip::new(
+            4,
+            "voice",
+            SourceKind::DefaultSource,
+        ));
+        preset_file(&dir, "Stream", stream);
+        socket
+            .state
+            .set_preset_source(Some(omamix_pw::PresetSource {
+                dir: dir.clone(),
+                auto_attach_default: false,
+            }));
+        assert_eq!(
+            presetctl::run(&["load-preset", "Stream"], &socket.path).unwrap(),
+            ""
+        );
+        assert_eq!(socket.state.scene().name, "Stream");
+        let mut client = ControlClient::connect(&socket.path).unwrap();
+        assert_eq!(client.hello().unwrap().name, "Stream");
+        drop(client);
+        assert_eq!(
+            presetctl::run(&["preset"], &socket.path).unwrap(),
+            "Stream\n"
+        );
+        let listed = presetctl::run(&["presets"], &socket.path).unwrap();
+        assert_eq!(listed, "Late night\nStream\n");
+        let err = presetctl::run(&["load-preset", "nope"], &socket.path).unwrap_err();
+        assert!(err.contains("no preset named nope"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert_eq!(socket.state.scene().name, "Stream");
+        presetctl::run(&["load-preset", "Stream"], &socket.path).unwrap();
+        micctl::run(&["toggle-mute"], &socket.path).unwrap();
+        assert!(socket.state.scene().strips[0].mute);
+        assert_eq!(socket.state.scene().name, "Stream");
+        close(socket);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_commands_fail_when_no_engine_is_listening() {
+        let dir = omamix_core::test_temp_dir("omactl-preset-missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omamix.sock");
+        let load = presetctl::run(&["load-preset", "Stream"], &path).unwrap_err();
+        assert!(load.contains("no engine is listening"), "{load}");
+        assert!(load.contains("Nothing was changed"), "{load}");
+        assert!(!load.contains("Mix Mic"), "{load}");
+        assert!(!path.exists());
+        let list = presetctl::run(&["presets"], &path).unwrap_err();
+        assert!(list.contains("no engine is listening"), "{list}");
+        assert!(list.contains("Nothing was changed"), "{list}");
+        assert!(!list.contains("Mix Mic"), "{list}");
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

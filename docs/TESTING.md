@@ -48,6 +48,19 @@ Mic mute is the strip mute flag. The window header has a Mic control next to the
 bind = SUPER, M, exec, omactl toggle-mute
 ```
 
+Preset load from omactl is the socket request `load-preset`, the `presets` list, and the `preset` name. Unit tests cover `load_scene_preset_in`, the protocol round trip, a stale client write refusal, a client command racing a load (nothing from that client queues after the load), a closed command queue rolling the load back, the 2 second publish hold, error text that changes nothing, levels replies with and without `loaded=`, CLI parsing, a missing socket, and an old service reply. P1 UNVERIFIED: `omactl presets` and `omactl load-preset NAME` against a running `--headless --mix-mic` service. Mix Mic keeps publishing and the strips match the preset. The pre-existing limiter factory-skip gap may leave the live limiter on the old ceiling after that load, so P1 should look at the limiter ceiling. P2 UNVERIFIED: with `omamix --attach` open, the window switches within a second and a fader drag during the switch does not bring the old scene back. P3 UNVERIFIED: the sample Hyprland bind fires the load. P4 UNVERIFIED: the sample Waybar module shows the new name. Those samples are not installed:
+
+```
+bind = SUPER SHIFT, 1, exec, omactl load-preset Stream
+```
+
+```json
+"custom/omamix-scene": {
+  "exec": "omactl preset",
+  "interval": 5
+}
+```
+
 `scripts/attach-proof.sh` is the private-daemon check for `omamix --attach`. Execute it. Do not source it. It starts one headless Mix Mic with `--tone`, connects a second process to `$XDG_RUNTIME_DIR/omamix.sock`, replaces the scene with a master fader of -6 dB, and requires one `omamix.mix-mic` node whose mix level drops by about 6 dB (accepted range 4.5 to 7.5). A drop of 0 dB or 12 dB fails that check. Closing the client leaves the node up. `omamix --attach` with no listener exits non-zero and adds no Mix Mic node. The same `--attach` flag is an unknown argument on a build from before this socket. The script is not part of CI. `scripts/prove.sh` is the procedure. Execute it. Do not source it. It builds `target/debug/omamix` with `--features pipewire` in the real environment, then runs that binary. It does not call `cargo run`. The binary is `omamix --headless --mix-mic --tone --duration 180`. `--duration 180` keeps Mix Mic up for the later blocks. `--tone` writes a 440 Hz sine on the mix engine. That sine is not a hardware level and not a default gain.
 
 The private socket path on every daemon and client command is the literal `${XDG_RUNTIME_DIR}/omamix-private-0`. The script unsets `PIPEWIRE_REMOTE`, `PIPEWIRE_RUNTIME_DIR`, and `PULSE_RUNTIME_PATH`. It does not load ALSA and it does not open the session that owns the speakers. It does not use tmux.
