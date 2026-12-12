@@ -173,6 +173,16 @@ Run these on a machine with a PipeWire session while an application is routed to
 
 `scripts/listen-quality-proof.sh` is the headless check for mismatched quanta. It is not part of the pipewire CI job. UNVERIFIED.
 
+## Loudness start manual checks
+
+Run these on a machine with a PipeWire session. Do not put a sound card name in the scene. Record the SHA. Every result here is UNVERIFIED until run and recorded.
+
+- [ ] **LS1 Master only.** Note every strip level, the master fader, Listen level, and master EQ. Load Stream start -14 LUFS. Only the master compressor, limiter, and the LUFS switch changed. The preset combo still lists your saved presets first.
+- [ ] **LS2 Speech target.** With Voice start -16 LUFS, read two minutes of normal speech into Mix Mic and set strip Level until `I` settles near -16. Record Mix Mic and compare with `ffmpeg -i <file> -af ebur128=peak=true -f null -`. Integrated within about 1 LU of the on-screen `I`, true peak at or under -1 dBTP.
+- [ ] **LS3 Stream target.** Repeat LS2 with Stream start -14 LUFS, music plus voice, aiming `I` near -14. True peak at or under -1 dBTP.
+- [ ] **LS4 Custom limiter.** Set the master limiter ceiling to -3 dBTP, then load a loudness start. Check whether the live limiter moves to -1 dBTP (see the known gap in the slice plan). Record the result.
+- [ ] **LS5 Defaults.** Before and after LS1 through LS4, the session default sink and source and hardware volumes are unchanged.
+
 ## Recording the mix
 
 Record Mix Mic only. If desktop audio capture is on in a recorder, pick a device that is not the Listen output. A recorder that captures both Mix Mic and the Listen output holds the mix twice, late by the Listen ring, and the sum sounds phasey. omamix shows a warning and does not relink, mute, or retarget the recorder.

@@ -2,9 +2,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use omamix_core::comp::CompUpdate;
 use omamix_core::desktop_route::RouteState;
+use omamix_core::graph::MasterBus;
 use omamix_core::graph::Scene;
+use omamix_core::limit::LimitUpdate;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
+use omamix_core::loudness_preset::{LoudnessApplyError, LoudnessStart, with_built_ins};
 use omamix_core::record::{RecordState, RecordStatus};
 use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
@@ -523,10 +527,10 @@ impl WindowHost {
 
     fn refresh_preset_names(&mut self) {
         self.preset_names = match omamix_core::list_scene_presets() {
-            Ok(names) => names,
+            Ok(names) => with_built_ins(names),
             Err(err) => {
                 self.preset_note = format!("preset list failed: {err}");
-                return;
+                with_built_ins(Vec::new())
             }
         };
         if self.preset_pick >= self.preset_names.len() {
@@ -554,6 +558,12 @@ impl WindowHost {
     }
 
     fn load_preset(&mut self, now: Instant) {
+        if let Some(start) =
+            LoudnessStart::from_list_index(self.preset_names.len(), self.preset_pick)
+        {
+            self.apply_loudness_start(start, now);
+            return;
+        }
         let Some(name) = self.preset_names.get(self.preset_pick).cloned() else {
             self.preset_note = "no preset selected".to_string();
             return;
@@ -569,6 +579,73 @@ impl WindowHost {
                 self.preset_note = format!("preset load failed: {err}");
             }
         }
+    }
+
+    fn apply_loudness_start(&mut self, start: LoudnessStart, now: Instant) {
+        let label = start.label();
+        match self.picker.apply_loudness_start(start, now) {
+            Err(LoudnessApplyError::ChainAtCapacity) => {
+                self.preset_note =
+                    "loudness start skipped: master chain is full; free a block first".to_string();
+            }
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("omamix: warning: master chain {warning}");
+                }
+                let master = self.picker.scene().master.clone();
+                self.submit_loudness_master(&master);
+                self.preset_note = format!(
+                    "applied {label}: master compressor, limiter, and LUFS only. Watch LUFS I and set levels by ear."
+                );
+            }
+        }
+    }
+
+    fn submit_loudness_master(&self, master: &MasterBus) {
+        let comp = master.comp;
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::Enabled(
+                comp.enabled(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::ThresholdDb(
+                comp.threshold_db(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::Ratio(
+                comp.ratio(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::AttackMs(
+                comp.attack_ms(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::ReleaseMs(
+                comp.release_ms(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::KneeDb(
+                comp.knee_db(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterComp(CompUpdate::MakeupDb(
+                comp.makeup_db(),
+            )));
+        let limit = master.limit;
+        self.audio
+            .submit(EngineCommand::SetMasterLimit(LimitUpdate::Enabled(
+                limit.enabled(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterLimit(LimitUpdate::CeilingDb(
+                limit.ceiling_db(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterLimit(LimitUpdate::LookaheadMs(
+                limit.lookahead_ms(),
+            )));
+        self.audio
+            .submit(EngineCommand::SetMasterChain(Box::new(master.chain)));
     }
 
     fn pusher_after_replace(&mut self) {

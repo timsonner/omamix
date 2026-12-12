@@ -5,6 +5,7 @@ use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
 use omamix_core::eq::{EqSettings, EqUpdate};
 use omamix_core::graph::{Scene, Strip};
 use omamix_core::limit::LimitUpdate;
+use omamix_core::loudness_preset::{LoudnessApplyError, LoudnessStart};
 use omamix_core::nr::scene_delay_samples;
 use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{CatalogNode, ListedKind, ListedNode, ListedSink, SourceKind};
@@ -832,6 +833,16 @@ impl Picker {
         self.touch(now);
     }
 
+    pub fn apply_loudness_start(
+        &mut self,
+        start: LoudnessStart,
+        now: Instant,
+    ) -> Result<Vec<String>, LoudnessApplyError> {
+        let warnings = start.apply(&mut self.scene.master)?;
+        self.touch(now);
+        Ok(warnings)
+    }
+
     fn source_for(&self, choice: PickerChoice) -> Option<SourceKind> {
         match choice {
             PickerChoice::Default => Some(SourceKind::DefaultSource),
@@ -1547,5 +1558,29 @@ mod tests {
         assert!(!picker.set_route(2, true, now));
         assert!(!picker.scene().strips[1].route_to_omamix);
         assert_eq!(picker.scene().master.monitor_sink, sink);
+    }
+
+    #[test]
+    fn loudness_start_keeps_retarget_latch_and_absent_device_strip() {
+        let mut scene = Scene::empty("t");
+        scene.strips.push(Strip::new(
+            1,
+            "mic",
+            SourceKind::CaptureDevice {
+                node_name: "missing-node".to_string(),
+            },
+        ));
+        let source_before = scene.strips[0].source.clone();
+        let mut picker = Picker::from_scene(scene);
+        picker.retargeted = true;
+        let now = Instant::now();
+        let warnings = picker
+            .apply_loudness_start(LoudnessStart::Stream, now)
+            .unwrap();
+        assert!(warnings.is_empty());
+        assert!(picker.retargeted);
+        assert_eq!(picker.scene().strips[0].source, source_before);
+        assert!(picker.scene().master.comp.enabled());
+        assert!(picker.scene().master.show_lufs);
     }
 }
