@@ -25,6 +25,7 @@ use omamix_core::nr::NrBank;
 use omamix_core::params::{
     STRIP_SLOT_COUNT, StripBlockInput, StripMeterBank, StripMixer, StripParamBank,
 };
+use omamix_core::record::{RecordReader, RecordTap, open_tap};
 use omamix_core::scope::{
     SCOPE_FRAMES, ScopeBank, ScopeConsumer, ScopeProducer, ScopeReadBank, ScopeWatch, split,
 };
@@ -275,6 +276,20 @@ impl RtScopes {
 // and does not touch either cell.
 unsafe impl Sync for RtScopes {}
 
+struct RtRecord {
+    tap: UnsafeCell<RecordTap>,
+}
+
+impl RtRecord {
+    fn push(&self, left: &[f32], right: &[f32]) {
+        // SAFETY: the data loop is the only caller of this cell. The consumer is not stored here.
+        unsafe { (*self.tap.get()).push(left, right) }
+    }
+}
+
+// SAFETY: `tap` is mutated only on the data loop, through one `&mut RecordTap` per callback. The consumer is not stored here, and a producer is not shared.
+unsafe impl Sync for RtRecord {}
+
 /// EQ publications for the data loop. The producer is [`EqWriter`], which
 /// is not stored here and is not `Sync`.
 struct RtEq {
@@ -367,8 +382,8 @@ pub struct ProcessShared {
     chain: RtChain,
     duck: DuckControl,
     /// Sample rate from the last `process`, so the loop thread can rebuild.
-    /// Zero until the first callback.
-    pub observed_rate: AtomicU32,
+    /// Zero until the first callback. The recorder reads the same atomic.
+    pub observed_rate: Arc<AtomicU32>,
     /// Smoother state. Only the data loop (`process` and `clear_tap_slot`) touches it.
     mixer: RtMixer,
     /// Master block peak and RMS, after the master fader.
@@ -377,6 +392,8 @@ pub struct ProcessShared {
     pub strip_meters: StripMeterBank,
     /// Post-fader strip rings and the master ring. The writer drops when full.
     scopes: RtScopes,
+    /// Post-limiter master tap. Idle `push` returns before the ring.
+    record: RtRecord,
     pub listen: ListenRing,
     pub null_cycles: [AtomicU64; MAX_TAP_PORTS],
     pub short_cycles: [AtomicU64; MAX_TAP_PORTS],
@@ -517,11 +534,19 @@ impl ProcessShared {
     }
 
     /// Readers stay in the shared state. The writers are the loop thread's.
-    fn pair() -> (Self, EqWriter, CompWriter, LimitWriter, ChainWriter) {
+    fn pair() -> (
+        Self,
+        EqWriter,
+        CompWriter,
+        LimitWriter,
+        ChainWriter,
+        RecordReader,
+    ) {
         let (eq_writer, eq_reader) = open();
         let (comp_writer, comp_reader) = open_comp();
         let (limit_writer, limit_reader) = open_limit();
         let (chain_writer, chain_reader) = open_chain();
+        let (record_tap, record_reader) = open_tap();
         let own = chain_writer.reported_with_limiter(&limit_writer);
         (
             Self {
@@ -541,11 +566,14 @@ impl ProcessShared {
                     reader: UnsafeCell::new(chain_reader),
                 },
                 duck: DuckControl::new(),
-                observed_rate: AtomicU32::new(0),
+                observed_rate: Arc::new(AtomicU32::new(0)),
                 mixer: RtMixer::new(48_000),
                 meter: AtomicMeter::new(),
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
+                record: RtRecord {
+                    tap: UnsafeCell::new(record_tap),
+                },
                 listen: ListenRing::new(),
                 null_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
                 short_cycles: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -578,6 +606,7 @@ impl ProcessShared {
             comp_writer,
             limit_writer,
             chain_writer,
+            record_reader,
         )
     }
 
@@ -728,6 +757,7 @@ pub struct MixFilter {
     cap_lookahead_bits: u32,
     cap_enabled: bool,
     cap_stable: u8,
+    record_reader: Option<RecordReader>,
 }
 
 impl MixFilter {
@@ -738,7 +768,7 @@ impl MixFilter {
     ) -> Result<Self, pw::Error> {
         omamix_core::nr::warm_model();
         let name = CString::new("omamix mix engine").expect("name");
-        let (shared, eq, comp, limit, chain) = ProcessShared::pair();
+        let (shared, eq, comp, limit, chain, record_reader) = ProcessShared::pair();
         let shared = Arc::new(shared);
         shared.tone.store(tone, Ordering::Release);
         let raw = unsafe { pw_filter_new(core.as_raw_ptr(), name.as_ptr(), props.into_raw()) };
@@ -776,6 +806,7 @@ impl MixFilter {
             comp,
             limit,
             chain,
+            record_reader: Some(record_reader),
             destroyed: false,
             live: false,
             nr_installed: [false; MAX_TAP_PORTS],
@@ -833,6 +864,10 @@ impl MixFilter {
 
     pub fn shared(&self) -> Arc<ProcessShared> {
         Arc::clone(&self.shared)
+    }
+
+    pub(crate) fn take_record_reader(&mut self) -> Option<RecordReader> {
+        self.record_reader.take()
     }
 
     pub(crate) fn live_cap(&self) -> u32 {
@@ -1592,7 +1627,7 @@ impl MixFilter {
     /// `destroyed` is already set.
     #[cfg(test)]
     pub(crate) fn without_filter() -> Self {
-        let (shared, eq, comp, limit, chain) = ProcessShared::pair();
+        let (shared, eq, comp, limit, chain, record_reader) = ProcessShared::pair();
         shared
             .live_cap
             .store(STRIP_SLOT_COUNT as u32, Ordering::Release);
@@ -1619,6 +1654,7 @@ impl MixFilter {
             comp,
             limit,
             chain,
+            record_reader: Some(record_reader),
             destroyed: true,
             live: false,
             nr_installed: [false; MAX_TAP_PORTS],
@@ -2046,6 +2082,7 @@ pub(crate) fn mix_resolved_strips(
     }
 
     shared.scopes.push_master(out_l, out_r);
+    shared.record.push(out_l, out_r);
     let (peak, rms) = omamix_core::meter::block_peak_rms(out_l, out_r);
     shared.meter.store(peak, rms);
 }
@@ -2459,7 +2496,7 @@ mod tests {
 
     #[test]
     fn default_strip_mix_still_delays_when_the_publication_rate_differs() {
-        let (shared, _eq, _comp, limit, _chain) = ProcessShared::pair();
+        let (shared, _eq, _comp, limit, _chain, _record) = ProcessShared::pair();
         assert!(!shared.tone.load(Ordering::Acquire));
         assert_eq!(shared.params.master_linear(), 1.0);
         assert!(limit.master_settings().enabled());
@@ -2478,7 +2515,7 @@ mod tests {
 
     #[test]
     fn default_strip_mix_delays_when_the_rate_matches_the_master_limiter() {
-        let (shared, _eq, _comp, limit, _chain) = ProcessShared::pair();
+        let (shared, _eq, _comp, limit, _chain, _record) = ProcessShared::pair();
         let delay = limit.master_latency_samples() as usize;
         assert_eq!(
             delay,
@@ -2499,7 +2536,7 @@ mod tests {
 
     #[test]
     fn master_lookahead_returns_the_quiet_block_after_the_delay() {
-        let (shared, _eq, _comp, limit, _chain) = ProcessShared::pair();
+        let (shared, _eq, _comp, limit, _chain, _record) = ProcessShared::pair();
         let delay = limit.master_latency_samples() as usize;
         let quiet_l = [0.1f32, -0.2, 0.05, 0.15, -0.15, -0.0, 0.08, -0.003];
         let quiet_r = [-0.1f32, 0.2, -0.05, 0.12, 0.05, -0.08, 0.0, 0.003];
@@ -2535,7 +2572,7 @@ mod tests {
     #[test]
     fn claiming_a_tap_slot_resets_inherited_strip_params() {
         use omamix_core::params::StripParamUpdate;
-        let (shared, mut eq, mut comp, _limit, _chain) = ProcessShared::pair();
+        let (shared, mut eq, mut comp, _limit, _chain, _record) = ProcessShared::pair();
         assert!(shared.strips.apply(3, StripParamUpdate::Mute(true)));
         assert!(shared.strips.apply(3, StripParamUpdate::Solo(true)));
         assert!(shared.strips.apply(3, StripParamUpdate::Enabled(false)));
@@ -2622,7 +2659,7 @@ mod tests {
 
     #[test]
     fn retired_tap_counters_leave_the_published_total() {
-        let (shared, mut eq, mut comp, _limit, _chain) = ProcessShared::pair();
+        let (shared, mut eq, mut comp, _limit, _chain, _record) = ProcessShared::pair();
         shared.null_cycles[2].store(7, Ordering::Relaxed);
         shared.short_cycles[2].store(6, Ordering::Relaxed);
         shared.nonfinite[2].store(5, Ordering::Relaxed);

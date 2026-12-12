@@ -136,6 +136,7 @@ pub struct Levels {
     pub quantum_changes: u64,
     pub peer_rates: Vec<(u64, u32)>,
     pub double_capture: Vec<String>,
+    pub record: omamix_core::record::RecordStatus,
 }
 
 impl Levels {
@@ -181,6 +182,7 @@ impl Levels {
             quantum_changes: 0,
             peer_rates: Vec::new(),
             double_capture: Vec::new(),
+            record: omamix_core::record::RecordStatus::idle(),
         }
     }
 }
@@ -228,6 +230,7 @@ impl Clone for Levels {
             quantum_changes: self.quantum_changes,
             peer_rates: self.peer_rates.clone(),
             double_capture: self.double_capture.clone(),
+            record: self.record.clone(),
         }
     }
 }
@@ -1094,6 +1097,7 @@ fn encode_command(command: &EngineCommand) -> Result<String, ControlError> {
         EngineCommand::Shutdown => "shutdown".to_string(),
         EngineCommand::SetMasterFaderDb(db) => format!("master-fader\n{}", hex_f32(*db)),
         EngineCommand::SetMonitorMix(on) => format!("monitor\n{}", flag(*on)),
+        EngineCommand::SetRecord(on) => format!("record\n{}", flag(*on)),
         EngineCommand::SetStripParam { slot, update } => {
             format!("strip-param\n{slot}\n{}", encode_strip_param(update))
         }
@@ -1173,6 +1177,7 @@ fn decode_command(body: &str) -> Result<EngineCommand, ControlError> {
             rest,
         )?)?)),
         "monitor" => Ok(EngineCommand::SetMonitorMix(parse_flag(first_line(rest)?)?)),
+        "record" => Ok(EngineCommand::SetRecord(parse_flag(first_line(rest)?)?)),
         "strip-param" => {
             let mut lines = LineReader::new(rest);
             let slot = parse_slot(lines.next()?)?;
@@ -1516,6 +1521,20 @@ fn encode_levels(levels: &Levels) -> String {
             app.replace(['\n', '\r', '\t'], " ")
         ));
     }
+    if levels.record != omamix_core::record::RecordStatus::idle() {
+        lines.push(format!("record={}", levels.record.state.token()));
+        lines.push(format!("record_frames={}", levels.record.frames));
+        lines.push(format!("record_dropped={}", levels.record.dropped));
+        lines.push(format!("record_rate={}", levels.record.rate));
+        lines.push(format!(
+            "record_path={}",
+            omamix_core::record::single_line(&levels.record.path)
+        ));
+        lines.push(format!(
+            "record_message={}",
+            omamix_core::record::single_line(&levels.record.message)
+        ));
+    }
     lines.join("\n")
 }
 
@@ -1741,6 +1760,18 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             && !rest.is_empty()
         {
             levels.double_capture.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("record_frames=") {
+            levels.record.frames = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("record_dropped=") {
+            levels.record.dropped = parse_u64(rest)?;
+        } else if let Some(rest) = line.strip_prefix("record_rate=") {
+            levels.record.rate = parse_u32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("record_path=") {
+            levels.record.path = omamix_core::record::single_line(rest);
+        } else if let Some(rest) = line.strip_prefix("record_message=") {
+            levels.record.message = omamix_core::record::single_line(rest);
+        } else if let Some(rest) = line.strip_prefix("record=") {
+            levels.record.state = omamix_core::record::RecordState::parse(rest);
         }
     }
     Ok(levels)
@@ -2685,6 +2716,64 @@ mod levels_protocol_tests {
         assert!(!legacy_levels_body(&body));
         let decoded = decode_levels(&body).unwrap();
         assert_eq!(decoded.xruns, 2);
+    }
+
+    #[test]
+    fn record_command_round_trip() {
+        let on = encode_command(&EngineCommand::SetRecord(true)).unwrap();
+        let off = encode_command(&EngineCommand::SetRecord(false)).unwrap();
+        assert_eq!(on, "record\n1");
+        assert_eq!(off, "record\n0");
+        assert_eq!(decode_command(&on).unwrap(), EngineCommand::SetRecord(true));
+        assert_eq!(
+            decode_command(&off).unwrap(),
+            EngineCommand::SetRecord(false)
+        );
+    }
+
+    #[test]
+    fn levels_record_round_trip() {
+        let mut levels = Levels::silent();
+        levels.record = omamix_core::record::RecordStatus {
+            state: omamix_core::record::RecordState::Recording,
+            frames: 48_000,
+            rate: 48_000,
+            dropped: 3,
+            path: "omamix-19700101-000000.wav".to_string(),
+            message: "kept".to_string(),
+        };
+        let decoded = decode_levels(&encode_levels(&levels)).unwrap();
+        assert_eq!(decoded.record, levels.record);
+        levels.record.path = "a\u{1}b".to_string();
+        levels.record.message = "c\nd".to_string();
+        let encoded = encode_levels(&levels);
+        assert!(!encoded.contains('\u{1}'));
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(decoded.record.path, "a?b");
+        assert_eq!(decoded.record.message, "c?d");
+        let raw = "record_path=a\u{1}b\nrecord=recording\n";
+        let decoded = decode_levels(raw).unwrap();
+        assert_eq!(decoded.record.path, "a?b");
+        assert_eq!(
+            decoded.record.state,
+            omamix_core::record::RecordState::Recording
+        );
+    }
+
+    #[test]
+    fn levels_without_record_line_is_idle() {
+        let mut levels = Levels::silent();
+        levels.record.state = omamix_core::record::RecordState::Recording;
+        levels.record.frames = 9;
+        levels.xruns = 4;
+        let body = encode_levels(&levels)
+            .lines()
+            .filter(|line| !line.starts_with("record"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let decoded = decode_levels(&body).unwrap();
+        assert_eq!(decoded.record, omamix_core::record::RecordStatus::idle());
+        assert_eq!(decoded.xruns, 4);
     }
 
     #[test]

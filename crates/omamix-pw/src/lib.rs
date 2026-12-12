@@ -7,6 +7,7 @@
 pub mod contract;
 pub mod control;
 mod display;
+mod recorder;
 pub mod rt;
 
 #[cfg(feature = "pipewire")]
@@ -76,7 +77,9 @@ impl NullEngine {
         while let Some(command) = self.queue.try_recv() {
             match command {
                 EngineCommand::Shutdown => self.shut_down = true,
-                EngineCommand::SetMasterFaderDb(_) | EngineCommand::SetMonitorMix(_) => {}
+                EngineCommand::SetMasterFaderDb(_)
+                | EngineCommand::SetMonitorMix(_)
+                | EngineCommand::SetRecord(_) => {}
                 EngineCommand::SetStripParam { slot, update } => {
                     self.strips.apply(slot, update);
                 }

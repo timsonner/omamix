@@ -5,6 +5,7 @@ use eframe::egui;
 use omamix_core::desktop_route::RouteState;
 use omamix_core::graph::Scene;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
+use omamix_core::record::{RecordState, RecordStatus};
 use omamix_core::scope::SCOPE_FRAMES;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
 
@@ -59,6 +60,7 @@ pub struct WindowHost {
     setup_open: bool,
     setup: omamix_core::setup::SetupState,
     setup_fixture_once: bool,
+    record: RecordStatus,
 }
 
 enum Audio {
@@ -69,6 +71,14 @@ enum Audio {
         engine: Box<NullEngine>,
         detail: String,
     },
+}
+
+fn record_seconds(status: &RecordStatus) -> u64 {
+    if status.rate == 0 {
+        0
+    } else {
+        status.frames / u64::from(status.rate)
+    }
 }
 
 fn screenshot_routes() -> Vec<(u64, RouteState)> {
@@ -427,6 +437,7 @@ struct LevelSnap {
     mix_mic_listeners: u32,
     publish_mix_minus: bool,
     mix_minus_exclude: Vec<(u64, bool)>,
+    record: RecordStatus,
     mix_minus_known: bool,
 }
 
@@ -504,6 +515,7 @@ impl WindowHost {
             setup_open,
             setup: omamix_core::setup::SetupState::new(),
             setup_fixture_once: false,
+            record: RecordStatus::idle(),
         }
     }
 
@@ -687,6 +699,7 @@ impl WindowHost {
         self.strip_muted = levels.strip_muted;
         self.strip_routes = levels.strip_routes;
         self.mix_mic_listeners = levels.mix_mic_listeners;
+        self.record = levels.record.clone();
         self.apply_listen_fixture();
         self.apply_cue_fixture();
         self.apply_setup_fixture();
@@ -1384,6 +1397,7 @@ impl Audio {
                     publish_mix_minus: false,
                     mix_minus_exclude: Vec::new(),
                     mix_minus_known: false,
+                    record: snap.record,
                 }
             }
             Audio::Remote(session) => {
@@ -1431,6 +1445,7 @@ impl Audio {
                     publish_mix_minus: snap.publish_mix_minus,
                     mix_minus_exclude: snap.mix_minus_exclude,
                     mix_minus_known: snap.mix_minus_known,
+                    record: snap.record,
                 }
             }
             Audio::Idle { .. } => {
@@ -1468,6 +1483,7 @@ impl Audio {
                     publish_mix_minus: false,
                     mix_minus_exclude: Vec::new(),
                     mix_minus_known: false,
+                    record: RecordStatus::idle(),
                 }
             }
         }
@@ -1635,6 +1651,13 @@ impl eframe::App for WindowHost {
             catalog: self.picker.catalog(),
             default_source: self.picker.default_source(),
             publish_mix_minus: self.picker.scene().master.publish_mix_minus,
+            record: ui::RecordView {
+                state: self.record.state,
+                seconds: record_seconds(&self.record),
+                path: &self.record.path,
+                dropped: self.record.dropped,
+                message: &self.record.message,
+            },
             loudness: match &self.remote_reading {
                 Some(reading) => LoudnessReading {
                     momentary_lufs: reading.momentary_lufs,
@@ -1688,6 +1711,13 @@ impl eframe::App for WindowHost {
             .set_publish_mix_minus(master_edit.inner.publish_mix_minus, now)
         {
             changed = true;
+        }
+        if master_edit.inner.record_toggle {
+            let recording = matches!(
+                self.record.state,
+                RecordState::Recording | RecordState::Finishing
+            );
+            self.audio.submit(EngineCommand::SetRecord(!recording));
         }
         if master_edit.inner.monitor_sink != self.picker.scene().master.monitor_sink
             && self

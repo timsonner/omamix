@@ -97,6 +97,7 @@ enum LoopMsg {
     Shutdown,
     SetMasterFaderDb(f32),
     SetMonitorMix(bool),
+    SetRecord(bool),
     SetStripParam { slot: u16, update: StripParamUpdate },
     SetStripEq { slot: u16, update: EqUpdate },
     SetMasterEq(EqUpdate),
@@ -112,6 +113,7 @@ fn engine_command_msg(command: EngineCommand) -> Option<LoopMsg> {
         EngineCommand::Shutdown => LoopMsg::Shutdown,
         EngineCommand::SetMasterFaderDb(db) => LoopMsg::SetMasterFaderDb(db),
         EngineCommand::SetMonitorMix(on) => LoopMsg::SetMonitorMix(on),
+        EngineCommand::SetRecord(on) => LoopMsg::SetRecord(on),
         EngineCommand::SetStripParam { slot, update } => LoopMsg::SetStripParam { slot, update },
         EngineCommand::SetStripEq { slot, update } => LoopMsg::SetStripEq { slot, update },
         EngineCommand::SetMasterEq(update) => LoopMsg::SetMasterEq(update),
@@ -170,6 +172,7 @@ pub struct WindowSnapshot {
     pub quantum_changes: u64,
     pub peer_rates: Vec<(u64, u32)>,
     pub double_capture: Vec<String>,
+    pub record: omamix_core::record::RecordStatus,
 }
 
 struct WindowView {
@@ -202,6 +205,7 @@ struct WindowView {
     quantum_changes: AtomicU64,
     peer_rates: Mutex<Vec<(u64, u32)>>,
     double_capture: Mutex<Vec<String>>,
+    record: Mutex<omamix_core::record::RecordStatus>,
     audio: Mutex<Option<Arc<ProcessShared>>>,
 }
 
@@ -237,6 +241,7 @@ impl WindowView {
             quantum_changes: AtomicU64::new(0),
             peer_rates: Mutex::new(Vec::new()),
             double_capture: Mutex::new(Vec::new()),
+            record: Mutex::new(omamix_core::record::RecordStatus::idle()),
             audio: Mutex::new(None),
         }
     }
@@ -288,6 +293,7 @@ impl WindowView {
             .store(snap.quantum_changes, Ordering::Relaxed);
         *lock_mutex(&self.peer_rates) = snap.peer_rates;
         *lock_mutex(&self.double_capture) = snap.double_capture;
+        *lock_mutex(&self.record) = snap.record;
     }
 }
 
@@ -364,6 +370,7 @@ impl WindowEngine {
             quantum_changes: self.view.quantum_changes.load(Ordering::Relaxed),
             peer_rates: lock_mutex(&self.view.peer_rates).clone(),
             double_capture: lock_mutex(&self.view.double_capture).clone(),
+            record: lock_mutex(&self.view.record).clone(),
         }
     }
 
@@ -872,6 +879,7 @@ fn pw_thread(
         pending: Mutex::new(Vec::new()),
         view,
         control,
+        recorder: RefCell::new(crate::recorder::Recorder::pending()),
         inner: RefCell::new(LoopInner {
             instance,
             scene: options.scene,
@@ -1009,6 +1017,7 @@ fn pw_thread(
     );
 
     mainloop.run();
+    shared_loop.recorder.borrow_mut().shutdown();
     log_callback_stats(&shared_loop, &filter, true);
 
     drop(timer);
@@ -1109,6 +1118,27 @@ fn apply_loop_msg(
         LoopMsg::SetMonitorMix(on) => {
             monitor_on.store(*on, Ordering::Relaxed);
             shared.inner.borrow_mut().scene.master.monitor_mix = *on;
+            false
+        }
+        LoopMsg::SetRecord(on) => {
+            let mut recorder = shared.recorder.borrow_mut();
+            if *on {
+                let rate = filter
+                    .borrow()
+                    .as_ref()
+                    .map(|engine| Arc::clone(&engine.shared().observed_rate));
+                let Some(rate) = rate else {
+                    recorder.refuse("audio is not running");
+                    return false;
+                };
+                let Some(dir) = omamix_core::record::record_dir() else {
+                    recorder.refuse("no recording folder; set HOME");
+                    return false;
+                };
+                recorder.start(rate, &dir);
+            } else {
+                recorder.stop();
+            }
             false
         }
         LoopMsg::SetStripParam { slot, update } => {
@@ -1334,6 +1364,7 @@ struct LoopShared {
     view: Option<Arc<WindowView>>,
     control: Option<Arc<ControlState>>,
     inner: RefCell<LoopInner>,
+    recorder: RefCell<crate::recorder::Recorder>,
 }
 
 enum Pending {
@@ -1602,6 +1633,7 @@ fn tick(
     monitor_keep: &Rc<RefCell<CueKeep>>,
     monitor_on: &Arc<AtomicBool>,
 ) -> bool {
+    shared.recorder.borrow_mut().poll();
     let quit = drain_commands(shared, filter, monitor_on);
     sync_eq_rate(filter);
     sync_comp_rate(filter);
@@ -1794,6 +1826,11 @@ fn double_capture_of(inner: &LoopInner) -> Vec<String> {
 }
 
 fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
+    let record = {
+        let mut recorder = shared.recorder.borrow_mut();
+        recorder.poll();
+        recorder.status()
+    };
     if shared.view.is_none() && shared.control.is_none() {
         return;
     }
@@ -1959,6 +1996,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 quantum_changes: facts.quantum_changes,
                 peer_rates: facts.peer_rates.clone(),
                 double_capture: facts.double_capture.clone(),
+                record: record.clone(),
             },
         );
         control.discard_if_idle();
@@ -1996,6 +2034,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         quantum_changes: facts.quantum_changes,
         peer_rates: facts.peer_rates,
         double_capture: facts.double_capture,
+        record,
     });
 }
 
@@ -4198,8 +4237,12 @@ fn ensure_published(shared: &Rc<LoopShared>, filter: &Rc<RefCell<Option<MixFilte
     }
     apply_saved_master(&mut engine, &master);
     let _ = engine.events_version();
+    let record_reader = engine.take_record_reader();
     let filter_id = engine.node_id();
     *filter.borrow_mut() = Some(engine);
+    if let Some(reader) = record_reader {
+        shared.recorder.borrow_mut().install(reader);
+    }
     if let Some(id) = filter_id {
         shared.inner.borrow_mut().filter_node = Some(id);
     }
@@ -5136,6 +5179,7 @@ mod source_prop_tests {
             pending: Mutex::new(Vec::new()),
             view: None,
             control: None,
+            recorder: RefCell::new(crate::recorder::Recorder::pending()),
             inner: RefCell::new(LoopInner {
                 instance: "test".into(),
                 scene,

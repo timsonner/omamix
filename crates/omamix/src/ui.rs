@@ -254,6 +254,29 @@ pub struct MasterEdit {
     pub show_scope: bool,
     pub reset_integrated: bool,
     pub publish_mix_minus: bool,
+    pub record_toggle: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct RecordView<'a> {
+    pub state: omamix_core::record::RecordState,
+    pub seconds: u64,
+    pub path: &'a str,
+    pub dropped: u64,
+    pub message: &'a str,
+}
+
+#[cfg(test)]
+impl RecordView<'static> {
+    pub const fn idle() -> Self {
+        Self {
+            state: omamix_core::record::RecordState::Idle,
+            seconds: 0,
+            path: "",
+            dropped: 0,
+            message: "",
+        }
+    }
 }
 
 pub struct MasterView<'a> {
@@ -290,6 +313,7 @@ pub struct MasterView<'a> {
     pub catalog: &'a [ListedNode],
     pub default_source: Option<&'a str>,
     pub publish_mix_minus: bool,
+    pub record: RecordView<'a>,
 }
 
 pub struct StripFace<'a> {
@@ -530,6 +554,40 @@ fn paint_muted_badge(ui: &egui::Ui, rect: egui::Rect) {
     );
 }
 
+fn record_row(ui: &mut egui::Ui, view: RecordView<'_>, toggle: &mut bool) {
+    use omamix_core::record::RecordState;
+    ui.horizontal(|ui| match view.state {
+        RecordState::Recording => {
+            if hint(ui.button("Stop"), Control::Record).clicked() {
+                *toggle = true;
+            }
+            let minutes = view.seconds / 60;
+            let seconds = view.seconds % 60;
+            ui.label(format!("{minutes:02}:{seconds:02}  {}", view.path));
+        }
+        RecordState::Finishing => {
+            ui.label("Saving...");
+        }
+        RecordState::Failed => {
+            if hint(ui.button(label(Control::Record)), Control::Record).clicked() {
+                *toggle = true;
+            }
+            ui.colored_label(ui.visuals().warn_fg_color, view.message);
+        }
+        RecordState::Idle => {
+            if hint(ui.button(label(Control::Record)), Control::Record).clicked() {
+                *toggle = true;
+            }
+            if !view.message.is_empty() {
+                ui.label(view.message);
+            }
+        }
+    });
+    if view.dropped > 0 {
+        ui.label(format!("dropped {} frames", view.dropped));
+    }
+}
+
 pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
     let mut edit = MasterEdit {
         fader_db: view.fader_db,
@@ -554,6 +612,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         show_scope: view.show_scope,
         reset_integrated: false,
         publish_mix_minus: view.publish_mix_minus,
+        record_toggle: false,
     };
     ui.group(|ui| {
         let width = ui.available_width();
@@ -581,6 +640,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                     Control::MixMinus,
                 );
             }
+            record_row(ui, view.record, &mut edit.record_toggle);
             hint(
                 ui.checkbox(&mut edit.monitor_mix, label(Control::Listen)),
                 Control::Listen,
@@ -2472,6 +2532,7 @@ mod tests {
                     catalog: &[],
                     default_source: None,
                     publish_mix_minus: true,
+                    record: RecordView::idle(),
                 },
             );
         });
@@ -2614,6 +2675,111 @@ mod tests {
         )
     }
 
+    fn paint_record(record: RecordView<'_>) -> String {
+        let meters = StripMeters::silent();
+        let chain = omamix_core::effect::MasterChain::default();
+        let duck = omamix_core::duck::Ducking::default();
+        let scope = Waveform::new();
+        let eq = omamix_core::eq::EqSettings::flat(48_000);
+        let comp = omamix_core::comp::CompSettings::bypass(48_000);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            master_panel(
+                ui,
+                MasterView {
+                    fader_db: 0.0,
+                    meters: &meters,
+                    eq_enabled: false,
+                    eq,
+                    comp,
+                    chain: &chain,
+                    comp_reduction_db: 0.0,
+                    limit_reduction_db: 0.0,
+                    limit_ceiling_db: -1.0,
+                    limit_lookahead_ms: 5.0,
+                    listen_rate_fault: false,
+                    listen_trim_db: 0.0,
+                    null_cycles: 0,
+                    short_cycles: 0,
+                    nonfinite: 0,
+                    quantum_changes: 0,
+                    quantum: 0,
+                    double_capture: &[],
+                    latency_ms: 0.0,
+                    sample_rate: 48_000,
+                    monitor_mix: false,
+                    monitor_sink: "",
+                    sinks: &[],
+                    ducking: &duck,
+                    sidechains: &[],
+                    show_lufs: false,
+                    show_scope: false,
+                    loudness: omamix_core::loudness::LoudnessReading::silence(),
+                    scope: &scope,
+                    strips: &[],
+                    catalog: &[],
+                    default_source: None,
+                    publish_mix_minus: false,
+                    record,
+                },
+            );
+        });
+        let text = painted(&output);
+        output.textures_delta.clear();
+        text
+    }
+
+    #[test]
+    fn record_row_states() {
+        use omamix_core::record::RecordState;
+        let idle = paint_record(RecordView::idle());
+        assert!(idle.contains("Record"));
+        assert!(!idle.contains("Stop"));
+        assert!(!idle.contains("Saving"));
+        let path = "omamix-19700101-000000.wav";
+        let recording = paint_record(RecordView {
+            state: RecordState::Recording,
+            seconds: 7,
+            path,
+            dropped: 0,
+            message: "",
+        });
+        assert!(recording.contains("Stop"));
+        assert!(recording.contains("00:07"));
+        assert!(recording.contains(path));
+        let finishing = paint_record(RecordView {
+            state: RecordState::Finishing,
+            seconds: 7,
+            path,
+            dropped: 0,
+            message: "",
+        });
+        assert!(finishing.contains("Saving..."));
+        let failed = paint_record(RecordView {
+            state: RecordState::Failed,
+            seconds: 0,
+            path: "",
+            dropped: 0,
+            message: "no audio yet",
+        });
+        assert!(failed.contains("no audio yet"));
+        let dropped = paint_record(RecordView {
+            state: RecordState::Recording,
+            seconds: 1,
+            path,
+            dropped: 3,
+            message: "",
+        });
+        assert!(dropped.contains("dropped 3 frames"));
+    }
+
     fn paint_master(
         listen: bool,
         sink: &str,
@@ -2673,6 +2839,7 @@ mod tests {
                     catalog,
                     default_source,
                     publish_mix_minus: false,
+                    record: RecordView::idle(),
                 },
             );
         });
@@ -3231,6 +3398,7 @@ mod tests {
         Control::ListenOn,
         Control::ListenVolume,
         Control::MixMinus,
+        Control::Record,
         Control::Ducking,
         Control::DuckTrigger,
         Control::DuckThreshold,
@@ -3444,6 +3612,7 @@ mod tests {
                     catalog: &[],
                     default_source: None,
                     publish_mix_minus: true,
+                    record: RecordView::idle(),
                 },
             );
         });
