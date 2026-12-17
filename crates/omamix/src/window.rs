@@ -9,8 +9,10 @@ use omamix_core::graph::Scene;
 use omamix_core::limit::LimitUpdate;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
 use omamix_core::loudness_preset::{LoudnessApplyError, LoudnessStart, with_built_ins};
+use omamix_core::params::STRIP_SLOT_COUNT;
 use omamix_core::record::{RecordState, RecordStatus};
 use omamix_core::scope::SCOPE_FRAMES;
+use omamix_core::spectrum::Spectrum;
 use omamix_pw::{AudioEngine, EngineCommand, NullEngine};
 
 use crate::picker::{self, EditResult, EffectCommand, Picker, PickerChoice, SCENE_SAVE_DEBOUNCE};
@@ -52,6 +54,7 @@ pub struct WindowHost {
     loudness: LoudnessReader,
     remote_reading: Option<LoudnessReading>,
     master_wave: Waveform,
+    spectrum: Spectrum,
     strip_waves: Vec<(u64, Waveform)>,
     shot_path: Option<String>,
     shot_frames: u32,
@@ -508,6 +511,7 @@ impl WindowHost {
             loudness: LoudnessReader::new(),
             remote_reading: None,
             master_wave: Waveform::new(),
+            spectrum: Spectrum::new(),
             strip_waves: Vec::new(),
             shot_path: std::env::var("OMAMIX_SCREENSHOT")
                 .ok()
@@ -734,6 +738,7 @@ impl WindowHost {
     fn sync_levels(&mut self, dt: f32) {
         let show_lufs = self.picker.scene().master.show_lufs;
         let show_scope = self.picker.scene().master.show_scope;
+        let show_spectrum = self.picker.scene().master.show_spectrum;
         let strip_ids: Vec<u64> = self
             .picker
             .scene()
@@ -741,10 +746,18 @@ impl WindowHost {
             .iter()
             .map(|strip| strip.id.0)
             .collect();
-        self.audio.set_display(show_lufs, show_scope, strip_ids);
+        self.audio.set_display(
+            show_lufs,
+            show_scope || show_spectrum,
+            if show_scope {
+                strip_ids.clone()
+            } else {
+                Vec::new()
+            },
+        );
         self.remote_epoch = self.audio.scene_epoch();
         let mut pull = ScopePull {
-            take_master: show_lufs || show_scope,
+            take_master: show_lufs || show_scope || show_spectrum,
             take_strips: show_scope,
             master_l: Vec::with_capacity(SCOPE_FRAMES),
             master_r: Vec::with_capacity(SCOPE_FRAMES),
@@ -765,6 +778,7 @@ impl WindowHost {
             if self.picker.apply_auto_routes(Instant::now()) {
                 self.audio.submit_scene(self.picker.scene());
             }
+            self.picker.observe_offers(true);
         }
         let ids: Vec<u64> = self
             .picker
@@ -817,7 +831,8 @@ impl WindowHost {
             display.peak.update(peak, rms, dt);
             display.rms_db = rms;
         }
-        self.apply_pull(show_lufs, show_scope, pull);
+        self.apply_pull(show_lufs, show_scope, show_spectrum, pull);
+        self.spectrum.update(self.sample_rate, dt.max(0.0));
         self.seed_screenshot_tone();
     }
 
@@ -899,16 +914,23 @@ impl WindowHost {
         self.setup_open = false;
     }
 
-    fn apply_pull(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
+    fn apply_pull(
+        &mut self,
+        show_lufs: bool,
+        show_scope: bool,
+        show_spectrum: bool,
+        pull: ScopePull,
+    ) {
         if pull.from_service {
-            self.apply_service(show_lufs, show_scope, pull);
+            self.apply_service(show_lufs, show_scope, show_spectrum, pull);
             return;
         }
         self.remote_reading = None;
-        if !show_lufs && !show_scope {
+        if !show_lufs && !show_scope && !show_spectrum {
             self.loudness.reset();
             self.master_wave.clear();
             self.strip_waves.clear();
+            self.spectrum.clear();
             return;
         }
         if show_lufs {
@@ -944,9 +966,22 @@ impl WindowHost {
             self.master_wave.clear();
             self.strip_waves.clear();
         }
+        if show_spectrum {
+            if !pull.master_l.is_empty() {
+                self.spectrum.push(&pull.master_l, &pull.master_r);
+            }
+        } else {
+            self.spectrum.clear();
+        }
     }
 
-    fn apply_service(&mut self, show_lufs: bool, show_scope: bool, pull: ScopePull) {
+    fn apply_service(
+        &mut self,
+        show_lufs: bool,
+        show_scope: bool,
+        show_spectrum: bool,
+        pull: ScopePull,
+    ) {
         if show_lufs {
             self.remote_reading = Some(pull.reading);
         } else {
@@ -980,6 +1015,14 @@ impl WindowHost {
         } else {
             self.master_wave.clear();
             self.strip_waves.clear();
+        }
+        if show_spectrum {
+            if !pull.master_l.is_empty() {
+                self.spectrum.clear();
+                self.spectrum.push(&pull.master_l, &pull.master_r);
+            }
+        } else {
+            self.spectrum.clear();
         }
     }
 
@@ -1799,6 +1842,8 @@ impl eframe::App for WindowHost {
             sidechains: &sidechains,
             show_lufs: self.picker.scene().master.show_lufs,
             show_scope: self.picker.scene().master.show_scope,
+            show_spectrum: self.picker.scene().master.show_spectrum,
+            spectrum: self.spectrum.bands(),
             strips: &self.picker.scene().strips,
             catalog: self.picker.catalog(),
             default_source: self.picker.default_source(),
@@ -1913,6 +1958,12 @@ impl eframe::App for WindowHost {
         {
             changed = true;
         }
+        if self
+            .picker
+            .set_show_spectrum(master_edit.inner.show_spectrum, now)
+        {
+            changed = true;
+        }
         self.note_eq(
             None,
             &master_edit.inner.eq,
@@ -2023,6 +2074,24 @@ impl eframe::App for WindowHost {
                     }
                     if bar.add_strip && self.picker.add(self.picker.selected(), now) {
                         changed = true;
+                    }
+                    let at_cap = self.picker.scene().strips.len() >= STRIP_SLOT_COUNT;
+                    if let Some(action) = ui::app_offer_banner(ui, self.picker.offers(), at_cap) {
+                        match action {
+                            ui::AppOfferAction::Add(key) => {
+                                if self.picker.add_offer(key, false, now) {
+                                    changed = true;
+                                }
+                            }
+                            ui::AppOfferAction::AddRoute(key) => {
+                                if self.picker.add_offer(key, true, now) {
+                                    changed = true;
+                                }
+                            }
+                            ui::AppOfferAction::Dismiss(key) => {
+                                self.picker.dismiss_offer(key);
+                            }
+                        }
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
