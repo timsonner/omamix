@@ -354,9 +354,7 @@ impl Picker {
             return false;
         };
         let _ = self.offers.take(&key);
-        if route
-            && let Some(id) = self.scene.strips.last().map(|strip| strip.id.0)
-        {
+        if route && let Some(id) = self.scene.strips.last().map(|strip| strip.id.0) {
             let _ = self.set_route(id, true, now);
         }
         true
