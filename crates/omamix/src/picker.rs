@@ -982,7 +982,6 @@ impl Picker {
         self.offers.baseline = baseline;
         self.offers.dismissed = dismissed;
         self.offers.pending.clear();
-        self.observe_offers(true);
         self.retargeted = false;
         self.selected = PickerChoice::Default;
         self.touch(now);
@@ -1914,6 +1913,29 @@ mod tests {
             SourceKind::Application(key) if key.binary == "new-bin"
         ));
         assert!(strip.route_to_omamix);
+    }
+
+    #[test]
+    fn replace_scene_before_catalog_ready_does_not_flood_offers() {
+        let mut picker = Picker::from_scene(Scene::empty("t"));
+        let now = Instant::now();
+        picker.replace_scene(Scene::empty("loaded"), now);
+        picker.refresh(
+            vec![app("Player", "player-bin"), app("Browser", "browser-bin")],
+            None,
+        );
+        picker.observe_offers(true);
+        assert!(picker.offers().is_empty());
+        picker.refresh(
+            vec![
+                app("Player", "player-bin"),
+                app("Browser", "browser-bin"),
+                app("New", "new-bin"),
+            ],
+            None,
+        );
+        picker.observe_offers(true);
+        assert_eq!(picker.offers().len(), 1);
     }
 
     #[test]

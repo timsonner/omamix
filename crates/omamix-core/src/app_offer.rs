@@ -153,6 +153,18 @@ mod tests {
     }
 
     #[test]
+    fn catalog_not_ready_does_not_lock_baseline() {
+        let scene = Scene::empty("d");
+        let mut offers = AppOffers::default();
+        assert!(!offers.observe(&scene, &[], &AutoRouteMemory::default(), false));
+        assert!(!offers.baseline);
+        let live = [app("Player", "player-bin"), app("Browser", "browser-bin")];
+        assert!(offers.observe(&scene, &live, &AutoRouteMemory::default(), true));
+        assert!(offers.baseline);
+        assert!(offers.pending.is_empty());
+    }
+
+    #[test]
     fn startup_baseline_emits_no_offers() {
         let scene = Scene::empty("d");
         let live = [app("Player", "player-bin")];

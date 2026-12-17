@@ -13,7 +13,7 @@ pub struct Spectrum {
     re: [f32; SPECTRUM_FFT],
     im: [f32; SPECTRUM_FFT],
     bands: [f32; BAND_COUNT],
-    coherent_gain: f32,
+    magnitude_norm: f32,
 }
 
 impl Default for Spectrum {
@@ -31,7 +31,7 @@ impl Spectrum {
             *slot = w;
             sum += f64::from(w);
         }
-        let coherent_gain = (sum / SPECTRUM_FFT as f64) as f32;
+        let magnitude_norm = (0.5 * sum).max(1.0e-12) as f32;
         Self {
             history: [0.0; SPECTRUM_FFT],
             filled: 0,
@@ -40,7 +40,7 @@ impl Spectrum {
             re: [0.0; SPECTRUM_FFT],
             im: [0.0; SPECTRUM_FFT],
             bands: [MIN_DB; BAND_COUNT],
-            coherent_gain: coherent_gain.max(1.0e-12),
+            magnitude_norm,
         }
     }
 
@@ -73,6 +73,7 @@ impl Spectrum {
             self.im[index] = 0.0;
         }
         fft_in_place(&mut self.re, &mut self.im);
+        let norm = self.magnitude_norm;
         let bin_hz = sample_rate as f32 / SPECTRUM_FFT as f32;
         let mut target = [MIN_DB; BAND_COUNT];
         for band in 0..BAND_COUNT {
@@ -83,28 +84,23 @@ impl Spectrum {
             }
             let low_bin = (low / bin_hz).floor() as usize;
             let high_bin = ((high / bin_hz).ceil() as usize).min(SPECTRUM_FFT / 2);
+            let nyquist_bin = SPECTRUM_FFT / 2;
             if high_bin <= low_bin {
-                let bin = low_bin.min(SPECTRUM_FFT / 2);
-                target[band] = magnitude_db(self.re[bin], self.im[bin], self.coherent_gain);
+                let bin = low_bin.min(nyquist_bin);
+                target[band] = band_db(self.re[bin], self.im[bin], norm, bin, nyquist_bin);
                 continue;
             }
             let mut sum = 0.0f64;
             let mut count = 0u32;
             for bin in low_bin..high_bin {
-                let re = self.re[bin];
-                let im = self.im[bin];
-                let power = f64::from(re * re + im * im);
-                sum += power;
+                let amp = scaled_amplitude(self.re[bin], self.im[bin], norm, bin, nyquist_bin);
+                sum += f64::from(amp * amp);
                 count += 1;
             }
             if count == 0 {
                 continue;
             }
-            let mean = sum / f64::from(count);
-            let norm = mean / f64::from(self.coherent_gain * self.coherent_gain);
-            let amp = norm.sqrt().max(1.0e-20);
-            let db = 20.0 * amp.log10();
-            target[band] = db.clamp(f64::from(MIN_DB), 0.0) as f32;
+            target[band] = amplitude_db((sum / f64::from(count)).sqrt());
         }
         for (band, value) in self.bands.iter_mut().zip(target) {
             if value > *band {
@@ -148,12 +144,28 @@ impl Spectrum {
     }
 }
 
-fn magnitude_db(re: f32, im: f32, coherent_gain: f32) -> f32 {
-    let power = re * re + im * im;
-    let norm = (power as f64 / f64::from(coherent_gain * coherent_gain)).max(1.0e-40);
-    let amp = norm.sqrt().max(1.0e-20);
+fn scaled_amplitude(re: f32, im: f32, magnitude_norm: f32, bin: usize, nyquist_bin: usize) -> f32 {
+    let mut amp = (re * re + im * im).sqrt() / magnitude_norm.max(1.0e-12);
+    if bin > 0 && bin < nyquist_bin {
+        amp *= 2.0;
+    }
+    amp
+}
+
+fn amplitude_db(amp: f64) -> f32 {
+    let amp = amp.max(1.0e-20);
     let db = 20.0 * amp.log10();
-    db.clamp(MIN_DB as f64, 0.0) as f32
+    db.clamp(f64::from(MIN_DB), 0.0) as f32
+}
+
+fn band_db(re: f32, im: f32, magnitude_norm: f32, bin: usize, nyquist_bin: usize) -> f32 {
+    amplitude_db(f64::from(scaled_amplitude(
+        re,
+        im,
+        magnitude_norm,
+        bin,
+        nyquist_bin,
+    )))
 }
 
 fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
@@ -217,21 +229,37 @@ mod tests {
         spec.push(&left, &right);
     }
 
+    fn peak_db_near_freq(spec: &Spectrum, rate: u32, hz: f32) -> f32 {
+        let edges = Spectrum::band_edges_hz(rate);
+        let mut peak = MIN_DB;
+        for (index, &db) in spec.bands().iter().enumerate() {
+            if edges[index] <= hz && hz < edges[index + 1] {
+                peak = peak.max(db);
+            }
+        }
+        peak
+    }
+
     #[test]
     fn sine_peak_near_0_dbfs() {
         let rate = 48_000u32;
         let mut spec = Spectrum::new();
         push_sine(&mut spec, rate, 1000.0, 1.0, SPECTRUM_FFT * 3);
         spec.update(rate, 0.1);
-        let edges = Spectrum::band_edges_hz(rate);
-        let mut peak = MIN_DB;
-        for (index, &db) in spec.bands().iter().enumerate() {
-            if edges[index] <= 1000.0 && 1000.0 < edges[index + 1] {
-                peak = peak.max(db);
-            }
-        }
+        let peak = peak_db_near_freq(&spec, rate, 1000.0);
         assert!(peak > -3.0, "peak {peak}");
-        assert!(peak <= 0.0, "peak {peak}");
+        assert!(peak < 0.5, "peak {peak}");
+    }
+
+    #[test]
+    fn sine_peak_near_minus_20_dbfs() {
+        let rate = 48_000u32;
+        let mut spec = Spectrum::new();
+        push_sine(&mut spec, rate, 1000.0, 0.1, SPECTRUM_FFT * 3);
+        spec.update(rate, 0.1);
+        let peak = peak_db_near_freq(&spec, rate, 1000.0);
+        assert!(peak > -23.0, "peak {peak}");
+        assert!(peak < -17.0, "peak {peak}");
     }
 
     #[test]
