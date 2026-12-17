@@ -4,6 +4,7 @@ use crate::help::{
 };
 use eframe::egui;
 use omamix_core::Strip;
+use omamix_core::app_offer::{AppKey, AppOffer};
 use omamix_core::comp::{
     COMP_ATTACK_MAX_MS, COMP_ATTACK_MIN_MS, COMP_MAKEUP_MAX_DB, COMP_MAKEUP_MIN_DB, COMP_RATIO_MAX,
     COMP_RATIO_MIN, COMP_RELEASE_MAX_MS, COMP_RELEASE_MIN_MS, COMP_THRESHOLD_MAX_DB,
@@ -254,6 +255,7 @@ pub struct MasterEdit {
     pub duck: DuckEdit,
     pub show_lufs: bool,
     pub show_scope: bool,
+    pub show_spectrum: bool,
     pub reset_integrated: bool,
     pub publish_mix_minus: bool,
     pub record_toggle: bool,
@@ -309,8 +311,10 @@ pub struct MasterView<'a> {
     pub sidechains: &'a [DuckChoice],
     pub show_lufs: bool,
     pub show_scope: bool,
+    pub show_spectrum: bool,
     pub loudness: LoudnessReading,
     pub scope: &'a Waveform,
+    pub spectrum: &'a [f32],
     pub strips: &'a [Strip],
     pub catalog: &'a [ListedNode],
     pub default_source: Option<&'a str>,
@@ -623,6 +627,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         duck: duck_edit(view.ducking),
         show_lufs: view.show_lufs,
         show_scope: view.show_scope,
+        show_spectrum: view.show_spectrum,
         reset_integrated: false,
         publish_mix_minus: view.publish_mix_minus,
         record_toggle: false,
@@ -641,6 +646,10 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 hint(
                     ui.checkbox(&mut edit.show_scope, label(Control::Scope)),
                     Control::Scope,
+                );
+                hint(
+                    ui.checkbox(&mut edit.show_spectrum, label(Control::Spectrum)),
+                    Control::Spectrum,
                 );
                 hint(
                     ui.checkbox(&mut edit.publish_mix_minus, label(Control::MixMinus)),
@@ -752,6 +761,14 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 hint(ui.label("scope"), Control::MasterWave);
                 let width = ui.available_width();
                 hint(scope_plot(ui, view.scope, width, 48.0), Control::MasterWave);
+            }
+            if view.show_spectrum {
+                hint(ui.label("spectrum"), Control::MasterSpectrum);
+                let width = ui.available_width();
+                hint(
+                    spectrum_plot(ui, view.spectrum, width, 48.0),
+                    Control::MasterSpectrum,
+                );
             }
             let eq_section = egui::CollapsingHeader::new(label(Control::MasterEq))
                 .id_salt("master-eq")
@@ -1191,6 +1208,106 @@ fn lufs_readout(ui: &mut egui::Ui, reading: LoudnessReading) -> bool {
         }
     });
     reset
+}
+
+pub enum AppOfferAction {
+    Add(AppKey),
+    AddRoute(AppKey),
+    Dismiss(AppKey),
+}
+
+const APP_OFFER_VISIBLE: usize = 3;
+
+pub fn app_offer_banner(
+    ui: &mut egui::Ui,
+    offers: &[AppOffer],
+    at_cap: bool,
+) -> Option<AppOfferAction> {
+    if offers.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    ui.group(|ui| {
+        let visible = offers.len().min(APP_OFFER_VISIBLE);
+        for offer in offers.iter().take(visible) {
+            ui.horizontal(|ui| {
+                hint(
+                    ui.label(format!(
+                        "New audio app: {} ({})",
+                        offer.application_name, offer.binary
+                    )),
+                    Control::AppOffer,
+                );
+                let key = offer.key.clone();
+                let add = ui.add_enabled(!at_cap, egui::Button::new(label(Control::AppOfferAdd)));
+                if at_cap {
+                    add.clone().on_disabled_hover_text("strip limit reached");
+                } else {
+                    hint(add.clone(), Control::AppOfferAdd);
+                }
+                if add.clicked() {
+                    action = Some(AppOfferAction::Add(key.clone()));
+                }
+                let add_route =
+                    ui.add_enabled(!at_cap, egui::Button::new(label(Control::AppOfferAddRoute)));
+                if at_cap {
+                    add_route
+                        .clone()
+                        .on_disabled_hover_text("strip limit reached");
+                } else {
+                    hint(add_route.clone(), Control::AppOfferAddRoute);
+                }
+                if add_route.clicked() {
+                    action = Some(AppOfferAction::AddRoute(key.clone()));
+                }
+                if hint(
+                    ui.button(label(Control::AppOfferDismiss)),
+                    Control::AppOfferDismiss,
+                )
+                .clicked()
+                {
+                    action = Some(AppOfferAction::Dismiss(key));
+                }
+            });
+        }
+        if offers.len() > APP_OFFER_VISIBLE {
+            ui.label(format!("+{} more", offers.len() - APP_OFFER_VISIBLE));
+        }
+    });
+    action
+}
+
+fn spectrum_plot(ui: &mut egui::Ui, bands: &[f32], width: f32, height: f32) -> egui::Response {
+    let width = width.max(80.0).min(ui.available_width().max(80.0));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(3),
+        egui::Color32::from_rgb(24, 24, 28),
+    );
+    let inner = rect.shrink(3.0);
+    if bands.is_empty() || inner.width() < 2.0 {
+        return response;
+    }
+    let count = bands.len();
+    let bar_w = (inner.width() / count as f32).max(1.0);
+    const MIN_DB: f32 = -90.0;
+    for (index, &db) in bands.iter().enumerate() {
+        let norm = ((db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0);
+        let bar_h = norm * inner.height();
+        let x = inner.left() + index as f32 * bar_w;
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(x, inner.bottom() - bar_h),
+            egui::vec2(bar_w * 0.85, bar_h),
+        );
+        painter.rect_filled(
+            bar_rect,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgb(80, 160, 220),
+        );
+    }
+    response
 }
 
 fn scope_plot(ui: &mut egui::Ui, wave: &Waveform, width: f32, height: f32) -> egui::Response {
@@ -2559,6 +2676,8 @@ mod tests {
                     sidechains: &[],
                     show_lufs: false,
                     show_scope: false,
+                    show_spectrum: false,
+                    spectrum: &[],
                     loudness: omamix_core::loudness::LoudnessReading::silence(),
                     scope: &scope,
                     strips: &[],
@@ -2754,6 +2873,8 @@ mod tests {
                     sidechains: &[],
                     show_lufs: false,
                     show_scope: false,
+                    show_spectrum: false,
+                    spectrum: &[],
                     loudness: omamix_core::loudness::LoudnessReading::silence(),
                     scope: &scope,
                     strips: &[],
@@ -2866,6 +2987,8 @@ mod tests {
                     sidechains: &[],
                     show_lufs: false,
                     show_scope: false,
+                    show_spectrum: false,
+                    spectrum: &[],
                     loudness: omamix_core::loudness::LoudnessReading::silence(),
                     scope: &scope,
                     strips,
@@ -3356,6 +3479,13 @@ mod tests {
         assert!((left - right).abs() < 0.001, "{left} vs {right}");
     }
 
+    const APP_OFFER_CONTROLS: &[Control] = &[
+        Control::AppOffer,
+        Control::AppOfferAdd,
+        Control::AppOfferAddRoute,
+        Control::AppOfferDismiss,
+    ];
+
     const HEADER_CONTROLS: &[Control] = &[
         Control::HeaderMic,
         Control::PresetName,
@@ -3430,6 +3560,7 @@ mod tests {
     const MASTER_CONTROLS: &[Control] = &[
         Control::Lufs,
         Control::Scope,
+        Control::Spectrum,
         Control::Listen,
         Control::ListenOn,
         Control::ListenVolume,
@@ -3461,6 +3592,7 @@ mod tests {
         Control::MasterGainReduction,
         Control::Latency,
         Control::MasterWave,
+        Control::MasterSpectrum,
         Control::LimiterHeading,
         Control::ChainHeading,
         Control::ListenPick,
@@ -3492,6 +3624,19 @@ mod tests {
         Control::SetupConfirm,
         Control::SetupSkip,
     ];
+
+    fn paint_app_offer_banner() {
+        let ctx = egui::Context::default();
+        let offer = AppOffer {
+            key: ("player".into(), "player-bin".into()),
+            application_name: "Player".into(),
+            binary: "player-bin".into(),
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app_offer_banner(ui, std::slice::from_ref(&offer), false);
+        });
+        output.textures_delta.clear();
+    }
 
     fn paint_header_bar() -> String {
         let mut name = String::from("desk");
@@ -3644,8 +3789,10 @@ mod tests {
                     sidechains: &choices,
                     show_lufs: true,
                     show_scope: true,
+                    show_spectrum: true,
                     loudness: omamix_core::loudness::LoudnessReading::silence(),
                     scope: &scope,
+                    spectrum: &[0.0, -20.0, -40.0],
                     strips: &[],
                     catalog: &[],
                     default_source: None,
@@ -3748,6 +3895,7 @@ mod tests {
         let mut union = BTreeSet::new();
         for control in HEADER_CONTROLS
             .iter()
+            .chain(APP_OFFER_CONTROLS)
             .chain(APP_CONTROLS)
             .chain(DEVICE_CONTROLS)
             .chain(MASTER_CONTROLS)
@@ -3771,6 +3919,10 @@ mod tests {
         assert!(header.contains("Source"));
         assert!(!header.contains("Drag a fader"));
         assert_controls(&crate::help::take_registered(), HEADER_CONTROLS);
+
+        crate::help::clear_registered();
+        paint_app_offer_banner();
+        assert_controls(&crate::help::take_registered(), APP_OFFER_CONTROLS);
 
         crate::help::clear_registered();
         let app = paint_app_strip(true);

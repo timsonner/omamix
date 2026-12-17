@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use omamix_core::app_offer::{AppKey, AppOffer, AppOffers};
 use omamix_core::auto_route::{AutoRouteMemory, AutoRouteRule};
 use omamix_core::comp::CompUpdate;
 use omamix_core::effect::{EffectBlock, EffectKind, MasterChain};
@@ -8,6 +9,7 @@ use omamix_core::graph::{Scene, Strip};
 use omamix_core::limit::LimitUpdate;
 use omamix_core::loudness_preset::{LoudnessApplyError, LoudnessStart};
 use omamix_core::nr::scene_delay_samples;
+use omamix_core::params::STRIP_SLOT_COUNT;
 use omamix_core::params::StripParamUpdate;
 use omamix_core::route::{CatalogNode, ListedKind, ListedNode, ListedSink, SourceKind};
 
@@ -63,6 +65,7 @@ pub struct Picker {
     dirty_at: Option<Instant>,
     retargeted: bool,
     auto_memory: AutoRouteMemory,
+    offers: AppOffers,
 }
 
 impl Picker {
@@ -76,6 +79,7 @@ impl Picker {
             dirty_at: None,
             retargeted: false,
             auto_memory: AutoRouteMemory::default(),
+            offers: AppOffers::default(),
         }
     }
 
@@ -136,12 +140,22 @@ impl Picker {
         {
             return false;
         }
-        let name = match &source {
-            SourceKind::DefaultSource => "default".to_string(),
-            SourceKind::CaptureDevice { node_name } => node_name.clone(),
-            SourceKind::Application(key) => key.application_name.clone(),
-            SourceKind::OtherDesktopAudio => "other".to_string(),
-        };
+        let name = strip_name_for_source(&source);
+        self.add_source(source, name, now).is_some()
+    }
+
+    fn add_source(&mut self, source: SourceKind, name: String, now: Instant) -> Option<u64> {
+        if self
+            .scene
+            .strips
+            .iter()
+            .any(|strip| conflicts(&strip.source, &source, self.default_source.as_deref()))
+        {
+            return None;
+        }
+        if self.scene.strips.len() >= STRIP_SLOT_COUNT {
+            return None;
+        }
         let id = self
             .scene
             .strips
@@ -152,7 +166,7 @@ impl Picker {
             .saturating_add(1);
         self.scene.strips.push(Strip::new(id, name, source));
         self.touch(now);
-        true
+        Some(id)
     }
 
     pub fn remove(&mut self, id: u64, now: Instant) -> bool {
@@ -305,6 +319,53 @@ impl Picker {
         self.scene.master.show_scope = on;
         self.touch(now);
         true
+    }
+
+    pub fn set_show_spectrum(&mut self, on: bool, now: Instant) -> bool {
+        if self.scene.master.show_spectrum == on {
+            return false;
+        }
+        self.scene.master.show_spectrum = on;
+        self.touch(now);
+        true
+    }
+
+    pub fn observe_offers(&mut self, catalog_ready: bool) {
+        self.offers
+            .observe(&self.scene, &self.catalog, &self.auto_memory, catalog_ready);
+    }
+
+    pub fn add_offer(&mut self, key: AppKey, route: bool, now: Instant) -> bool {
+        let Some(offer) = self
+            .offers
+            .pending
+            .iter()
+            .find(|offer| offer.key == key)
+            .cloned()
+        else {
+            return false;
+        };
+        let source = SourceKind::Application(omamix_core::route::RouteKey::new(
+            offer.application_name,
+            offer.binary,
+        ));
+        let name = strip_name_for_source(&source);
+        let Some(_) = self.add_source(source, name, now) else {
+            return false;
+        };
+        let _ = self.offers.take(&key);
+        if route && let Some(id) = self.scene.strips.last().map(|strip| strip.id.0) {
+            let _ = self.set_route(id, true, now);
+        }
+        true
+    }
+
+    pub fn dismiss_offer(&mut self, key: AppKey) {
+        self.offers.dismiss(key);
+    }
+
+    pub fn offers(&self) -> &[AppOffer] {
+        &self.offers.pending
     }
 
     pub fn set_monitor_mix(&mut self, on: bool, now: Instant) -> bool {
@@ -914,8 +975,13 @@ impl Picker {
     }
 
     pub fn replace_scene(&mut self, scene: Scene, now: Instant) {
+        let baseline = self.offers.baseline;
+        let dismissed = self.offers.dismissed.clone();
         self.scene = scene;
         self.auto_memory.clear();
+        self.offers.baseline = baseline;
+        self.offers.dismissed = dismissed;
+        self.offers.pending.clear();
         self.retargeted = false;
         self.selected = PickerChoice::Default;
         self.touch(now);
@@ -999,6 +1065,15 @@ impl Picker {
 
     fn touch(&mut self, now: Instant) {
         self.dirty_at = Some(now);
+    }
+}
+
+fn strip_name_for_source(source: &SourceKind) -> String {
+    match source {
+        SourceKind::DefaultSource => "default".to_string(),
+        SourceKind::CaptureDevice { node_name } => node_name.clone(),
+        SourceKind::Application(key) => key.application_name.clone(),
+        SourceKind::OtherDesktopAudio => "other".to_string(),
     }
 }
 
@@ -1811,5 +1886,75 @@ mod tests {
             .push(AutoRouteRule::for_app("Player", "Player-Bin"));
         let picker = Picker::from_scene(scene);
         assert!(picker.auto_route_on(1));
+    }
+
+    #[test]
+    fn add_offer_respects_strip_cap_and_route_flag() {
+        let mut picker = Picker::from_scene(Scene::empty("t"));
+        let now = Instant::now();
+        for index in 0..STRIP_SLOT_COUNT {
+            picker.scene.strips.push(Strip::new(
+                (index + 1) as u64,
+                "fill",
+                SourceKind::DefaultSource,
+            ));
+        }
+        picker.observe_offers(true);
+        picker.refresh(vec![app("New", "new-bin")], None);
+        picker.observe_offers(true);
+        let key = picker.offers()[0].key.clone();
+        assert!(!picker.offers().is_empty());
+        assert!(!picker.add_offer(key.clone(), false, now));
+        picker.scene.strips.pop();
+        assert!(picker.add_offer(key, true, now));
+        let strip = picker.scene().strips.last().unwrap();
+        assert!(matches!(
+            &strip.source,
+            SourceKind::Application(key) if key.binary == "new-bin"
+        ));
+        assert!(strip.route_to_omamix);
+    }
+
+    #[test]
+    fn replace_scene_before_catalog_ready_does_not_flood_offers() {
+        let mut picker = Picker::from_scene(Scene::empty("t"));
+        let now = Instant::now();
+        picker.replace_scene(Scene::empty("loaded"), now);
+        picker.refresh(
+            vec![app("Player", "player-bin"), app("Browser", "browser-bin")],
+            None,
+        );
+        picker.observe_offers(true);
+        assert!(picker.offers().is_empty());
+        picker.refresh(
+            vec![
+                app("Player", "player-bin"),
+                app("Browser", "browser-bin"),
+                app("New", "new-bin"),
+            ],
+            None,
+        );
+        picker.observe_offers(true);
+        assert_eq!(picker.offers().len(), 1);
+    }
+
+    #[test]
+    fn replace_scene_clears_pending_offer_for_loaded_app() {
+        use omamix_core::route::RouteKey;
+
+        let mut picker = Picker::from_scene(Scene::empty("t"));
+        let now = Instant::now();
+        picker.observe_offers(true);
+        picker.refresh(vec![app("Player", "player-bin")], None);
+        picker.observe_offers(true);
+        assert_eq!(picker.offers().len(), 1);
+        let mut loaded = Scene::empty("t");
+        loaded.strips.push(Strip::new(
+            1,
+            "Player",
+            SourceKind::Application(RouteKey::new("Player", "player-bin")),
+        ));
+        picker.replace_scene(loaded, now);
+        assert!(picker.offers().is_empty());
     }
 }

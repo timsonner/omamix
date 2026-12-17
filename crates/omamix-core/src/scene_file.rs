@@ -439,6 +439,8 @@ struct MasterDocument {
     monitor_sink: String,
     show_lufs: bool,
     show_scope: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    show_spectrum: bool,
     #[serde(default)]
     eq: EqDocument,
     #[serde(default)]
@@ -465,6 +467,7 @@ impl Default for MasterDocument {
             monitor_sink: String::new(),
             show_lufs: false,
             show_scope: false,
+            show_spectrum: false,
             eq: EqDocument::default(),
             compressor: CompDocument::default(),
             limiter: LimitDocument::default(),
@@ -753,6 +756,7 @@ impl MasterDocument {
             monitor_sink: master.monitor_sink.clone(),
             show_lufs: master.show_lufs,
             show_scope: master.show_scope,
+            show_spectrum: master.show_spectrum,
             eq: EqDocument::from_settings(master.eq),
             compressor: CompDocument::from_settings(master.comp),
             limiter: LimitDocument::from_settings(master.limit),
@@ -773,6 +777,7 @@ impl MasterDocument {
         master.monitor_sink = self.monitor_sink;
         master.show_lufs = self.show_lufs;
         master.show_scope = self.show_scope;
+        master.show_spectrum = self.show_spectrum;
         master.publish_mix_minus = self.publish_mix_minus;
         master.eq = self.eq.into_settings();
         master.comp = self.compressor.into_settings();
@@ -1352,6 +1357,28 @@ fader_db = -3.0
         assert!(loaded.master.show_lufs);
         assert!(loaded.master.show_scope);
         assert_eq!(loaded.master.fader_db(), -3.0);
+    }
+
+    #[test]
+    fn show_spectrum_round_trips_and_omits_when_false() {
+        let mut scene = Scene::empty("desk");
+        assert!(!scene.master.show_spectrum);
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(!text.contains("show_spectrum"));
+        scene.master.show_spectrum = true;
+        let text = scene_to_toml(&scene).unwrap();
+        assert!(text.contains("show_spectrum = true"));
+        let loaded = scene_from_toml(&text).unwrap();
+        assert!(loaded.master.show_spectrum);
+        let bare = "\
+version = 1
+name = \"old\"
+
+[master]
+fader_db = -3.0
+";
+        let scene = scene_from_toml(bare).unwrap();
+        assert!(!scene.master.show_spectrum);
     }
 
     #[test]

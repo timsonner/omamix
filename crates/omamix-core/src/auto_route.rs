@@ -174,7 +174,21 @@ fn winning_rule(scene: &Scene, app: &LiveApp<'_>) -> Option<(bool, String)> {
         .map(|rule| (rule.route_to_omamix, rule.strip_name.clone()))
 }
 
-fn identity_key(application_name: &str, binary: &str) -> (String, String) {
+pub fn rule_matches_app(
+    scene: &Scene,
+    live: &[ListedNode],
+    application_name: &str,
+    binary: &str,
+) -> bool {
+    let key = identity_key(application_name, binary);
+    let apps = live_apps(live);
+    let Some(app) = apps.iter().find(|app| app.key == key) else {
+        return false;
+    };
+    winning_rule(scene, app).is_some()
+}
+
+pub(crate) fn identity_key(application_name: &str, binary: &str) -> (String, String) {
     (application_name.to_lowercase(), binary.to_lowercase())
 }
 
@@ -191,7 +205,7 @@ fn normalize_memory(memory: &mut AutoRouteMemory) {
         .collect();
 }
 
-fn scene_has_app(scene: &Scene, application_name: &str, binary: &str) -> bool {
+pub(crate) fn scene_has_app(scene: &Scene, application_name: &str, binary: &str) -> bool {
     let want = identity_key(application_name, binary);
     scene.strips.iter().any(|strip| match &strip.source {
         SourceKind::Application(key) => {

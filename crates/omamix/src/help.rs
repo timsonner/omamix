@@ -82,6 +82,11 @@ pub enum Control {
     CompMakeup,
     Lufs,
     Scope,
+    Spectrum,
+    AppOffer,
+    AppOfferAdd,
+    AppOfferAddRoute,
+    AppOfferDismiss,
     Listen,
     ListenOn,
     ListenVolume,
@@ -132,6 +137,7 @@ pub enum Control {
     RouteSilent,
     StripWave,
     MasterWave,
+    MasterSpectrum,
     LimiterHeading,
     ChainHeading,
     NobodyListening,
@@ -184,6 +190,11 @@ impl Control {
         Control::CompMakeup,
         Control::Lufs,
         Control::Scope,
+        Control::Spectrum,
+        Control::AppOffer,
+        Control::AppOfferAdd,
+        Control::AppOfferAddRoute,
+        Control::AppOfferDismiss,
         Control::Listen,
         Control::ListenOn,
         Control::ListenVolume,
@@ -234,6 +245,7 @@ impl Control {
         Control::RouteSilent,
         Control::StripWave,
         Control::MasterWave,
+        Control::MasterSpectrum,
         Control::LimiterHeading,
         Control::ChainHeading,
         Control::NobodyListening,
@@ -283,6 +295,11 @@ pub fn label(control: Control) -> &'static str {
         Control::CompMakeup => "Makeup gain",
         Control::Lufs => "LUFS",
         Control::Scope => "Scope",
+        Control::Spectrum => "Spectrum",
+        Control::AppOffer => "New app offer",
+        Control::AppOfferAdd => "Add strip",
+        Control::AppOfferAddRoute => "Add & route",
+        Control::AppOfferDismiss => "Dismiss",
         Control::Listen => "Listen",
         Control::ListenOn => "Listen on",
         Control::ListenVolume => "Listen volume",
@@ -331,6 +348,7 @@ pub fn label(control: Control) -> &'static str {
         | Control::RouteSilent
         | Control::StripWave
         | Control::MasterWave
+        | Control::MasterSpectrum
         | Control::LimiterHeading
         | Control::ChainHeading
         | Control::NobodyListening
@@ -419,6 +437,11 @@ pub fn tooltip(control: Control) -> &'static str {
             "Shows loudness in LUFS, the unit streaming sites use. Around -14 to -16 suits streams."
         }
         Control::Scope => "Shows the live waveform, a scope, on the master and on each strip.",
+        Control::Spectrum => "Shows a live FFT spectrum of the master output below the scope.",
+        Control::AppOffer => "A new app started playing. You can add it as a strip from here.",
+        Control::AppOfferAdd => "Adds this app as a new strip without routing it to omamix.",
+        Control::AppOfferAddRoute => "Adds this app as a strip and turns on Route to omamix.",
+        Control::AppOfferDismiss => "Hides this offer until you restart omamix or the app leaves.",
         Control::Listen => "Plays the mix to your headphones so you hear what Mix Mic sends.",
         Control::ListenOn => "Which headphones or speakers Listen plays to.",
         Control::ListenVolume => {
@@ -497,6 +520,7 @@ pub fn tooltip(control: Control) -> &'static str {
         }
         Control::StripWave => "Live waveform of this strip.",
         Control::MasterWave => "Live waveform of the whole mix.",
+        Control::MasterSpectrum => "Live FFT of the whole mix, one bar per frequency band.",
         Control::LimiterHeading => "The last master effect. It holds peaks to the ceiling.",
         Control::ChainHeading => {
             "Ordered master effects. Bypass skips one without losing its settings."

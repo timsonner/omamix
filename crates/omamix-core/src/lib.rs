@@ -3,6 +3,7 @@
 //! Levels, routing keys, and the DSP chain live here so `cargo test` can run
 //! with no PipeWire daemon and no libpipewire.
 
+pub mod app_offer;
 pub mod auto_route;
 pub mod capture_warn;
 pub mod comp;
@@ -29,6 +30,7 @@ pub mod route;
 pub mod scene_file;
 pub mod scope;
 pub mod setup;
+pub mod spectrum;
 
 #[cfg(test)]
 mod scene_check;
