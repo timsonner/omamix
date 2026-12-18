@@ -55,16 +55,17 @@ sudo apt install clang libclang-dev pkg-config libpipewire-0.3-dev
 
 ## Build, test, and run
 
-From the repo root. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --workspace`, fmt, clippy, `bash scripts/check-agnostic.sh`, and on pull requests a whitespace diff check against the base branch. Locally you can mirror that and open the window:
+From the repo root. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --workspace`, fmt, clippy, `bash scripts/check-agnostic.sh`, and on pull requests a whitespace diff check against the base branch. Locally you can mirror that and open the window on PipeWire:
 
 ```sh
 cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check-agnostic.sh
-cargo build -p omamix
-cargo run -p omamix
+cargo run -p omamix --features pipewire
 ```
+
+Omitting `--features pipewire` (`cargo run -p omamix`) runs the null engine for UI and dev work and does not publish Mix Mic.
 
 The `gui` feature is the default, so a normal build still links the window. A server build turns it off and links no eframe, egui, winit, or Wayland crates.
 
@@ -177,7 +178,7 @@ omamix [--list]
 
 `--save-scene` writes that command's scene before the audio client starts. The file is `$XDG_CONFIG_HOME/omamix/scene.toml`. When `XDG_CONFIG_HOME` is unset or empty, the file is `$HOME/.config/omamix/scene.toml`. `--scene PATH` uses that path for both the write and the load. User presets you save from the window are files under `$XDG_CONFIG_HOME/omamix/scenes/NAME.toml`, or `$HOME/.config/omamix/scenes/NAME.toml` when `XDG_CONFIG_HOME` is unset (typically `~/.config/omamix/scenes/`). The preset list shows each file's `NAME` (the filename without `.toml`), which is what Load preset opens. Names with spaces are allowed. Names containing `/`, `\`, or `..` are rejected. Nothing is written there until you save a preset from the window. `--scene-name NAME` loads that preset at a headless start instead of the live `scene.toml`. A missing preset prints an error and exits before the audio client starts. It does not remove or change `scene.toml`. `omactl load-preset NAME` switches a running service to a saved preset (see the omactl section). A headless start with no `--strips` and no `--scene-name` loads the live file when it is present. Strips are stored by role (`default`, `device:NODE_NAME`, `app:NAME:BINARY`, `other`), plus fader, trim, mute, and the EQ, compressor, limiter, and master-chain settings the scene already holds. PipeWire node ids are not stored. The write is a temp file in the same directory followed by a rename. The format is TOML via `serde` and `toml`, which are already in the workspace lockfile. An unreadable or invalid file prints a warning and the process starts from the CLI scene, which is empty when `--strips` was omitted. A saved `device:` name that is not a capture node on this machine becomes the default source and prints a warning.
 
-The preset list also ends with two built-in loudness starts: Stream start -14 LUFS for YouTube, Twitch, and Kick, and Voice start -16 LUFS for podcasts and voice. Load preset on one changes only the master compressor (threshold -18 dB, ratio 3:1, knee 6 dB, attack 10 ms, release 150 ms, makeup +4 dB or +2 dB), turns the master limiter on at -1 dBTP with 5 ms lookahead, and turns LUFS on. Strips, faders, trims, EQ, and routing stay as they are. These are starting points. Integrated loudness depends on your input level and on how dynamic your speech or music is, so watch the `I` reading and set strip levels and the master fader by ear. The values are not checked against a broadcast meter. Built-ins are not files and do not appear in `--scene`.
+The preset list also ends with two built-in loudness starts: Stream start -14 LUFS for YouTube, Twitch, and Kick, and Voice start -16 LUFS for podcasts and voice. Load preset on one changes only the master compressor (threshold -18 dB, ratio 3:1, knee 6 dB, attack 10 ms, release 150 ms, makeup +4 dB or +2 dB), turns the master limiter on at -1 dBTP with 5 ms lookahead, and turns LUFS on. A ceiling already stricter than -1 dBTP stays. Strips, faders, trims, EQ, and routing stay as they are. These are starting points. Integrated loudness depends on your input level and on how dynamic your speech or music is, so watch the `I` reading and set strip levels and the master fader by ear. The values are not checked against a broadcast meter. Built-ins are not files and do not appear in `--scene`.
 
 ```sh
 cargo run -p omamix --features pipewire -- --list
@@ -217,7 +218,7 @@ docs/                 spec, architecture, testing, audio baseline
 scripts/prove.sh      private PipeWire procedure
 scripts/rate-matrix.sh  Mix Mic at 44100, 48000, and 96000 and quanta 32, 64, 256, and 1024
 scripts/true-peak-proof.sh  limiter ceiling check
-scripts/listen-quality-proof.sh  UNVERIFIED headless Listen check, not in CI
+scripts/listen-quality-proof.sh  headless Listen check; skips unless OMAMIX_LISTEN_PROOF=1, not in CI
 scripts/check-agnostic.sh   CI guard against machine-specific names in code
 PKGBUILD              Arch package omamix-git
 ```
