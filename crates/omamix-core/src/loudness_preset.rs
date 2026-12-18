@@ -5,6 +5,9 @@
 //! -14 and -16 LUFS figures are commonly cited platform targets and may
 //! change. Shapes are not measured by ear or against a broadcast meter
 //! (UNVERIFIED).
+//!
+//! The limiter ceiling becomes the stricter of the ceiling already stored
+//! and this preset's -1 dBTP. A ceiling below -1 dBTP stays.
 
 use crate::effect::{EffectBlock, EffectKind, MASTER_CHAIN_CAP, MasterChain};
 use crate::graph::MasterBus;
@@ -92,6 +95,11 @@ impl LoudnessStart {
         }
 
         let spec = self.spec();
+        let mut current = master.limit.ceiling_db().min(master.limiter_ceiling_dbtp);
+        if let Some(settings) = master.chain.limiter_settings() {
+            current = current.min(settings.ceiling_db());
+        }
+        let ceiling = current.min(spec.ceiling_dbtp);
         master.comp.set_threshold_db(spec.threshold_db);
         master.comp.set_ratio(spec.ratio);
         master.comp.set_attack_ms(spec.attack_ms);
@@ -99,12 +107,12 @@ impl LoudnessStart {
         master.comp.set_knee_db(spec.knee_db);
         master.comp.set_makeup_db(spec.makeup_db);
         master.comp.set_enabled(true);
-        master.limit.set_ceiling_db(spec.ceiling_dbtp);
+        master.limit.set_ceiling_db(ceiling);
         master.limit.set_lookahead_ms(spec.lookahead_ms);
         master.limit.set_enabled(true);
         master.compressor_enabled = true;
         master.limiter_enabled = true;
-        master.limiter_ceiling_dbtp = spec.ceiling_dbtp;
+        master.limiter_ceiling_dbtp = master.limit.ceiling_db();
         master.show_lufs = true;
 
         let warnings = if has_comp && has_lim {
@@ -241,6 +249,49 @@ mod tests {
             assert!(master.limiter_enabled);
             assert_eq!(master.limiter_ceiling_dbtp, spec.ceiling_dbtp);
             assert!(master.show_lufs);
+        }
+    }
+
+    fn preset_ceiling(master: &MasterBus) -> f32 {
+        let stored = master.limit.ceiling_db();
+        assert_eq!(master.limiter_ceiling_dbtp, stored);
+        assert_eq!(
+            master.chain.limiter_settings().unwrap().ceiling_db(),
+            stored
+        );
+        stored
+    }
+
+    #[test]
+    fn apply_keeps_a_stricter_ceiling() {
+        for start in LoudnessStart::ALL {
+            let mut master = MasterBus::default();
+            master.limit.set_ceiling_db(-3.0);
+            master.limiter_ceiling_dbtp = -3.0;
+            master.sync_chain_params();
+            let spec = start.spec();
+            start.apply(&mut master).unwrap();
+            assert_eq!(preset_ceiling(&master), -3.0);
+            assert!(master.limit.enabled());
+            assert!(master.limiter_enabled);
+            assert_eq!(master.limit.lookahead_ms(), spec.lookahead_ms);
+            assert_eq!(master.comp.makeup_db(), spec.makeup_db);
+            assert!(master.show_lufs);
+            start.apply(&mut master).unwrap();
+            assert_eq!(preset_ceiling(&master), -3.0);
+        }
+    }
+
+    #[test]
+    fn apply_tightens_a_looser_ceiling() {
+        for start in LoudnessStart::ALL {
+            let mut master = MasterBus::default();
+            master.limit.set_ceiling_db(-0.5);
+            master.limiter_ceiling_dbtp = -0.5;
+            master.sync_chain_params();
+            start.apply(&mut master).unwrap();
+            assert_eq!(preset_ceiling(&master), start.spec().ceiling_dbtp);
+            assert_eq!(preset_ceiling(&master), -1.0);
         }
     }
 

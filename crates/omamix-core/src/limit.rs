@@ -2063,14 +2063,19 @@ const CLIP_ALIGNMENTS: [usize; 7] = [2, 3, 4, 5, 6, 7, 8];
 
 const CLIP_ROW_STRIDE: usize = CLIP_ALIGNMENTS.len() * INTERP_FACTOR;
 /// AVX2 lanes. The 28 clip rows split into seven groups of four.
+#[cfg(target_arch = "x86_64")]
 const CLIP_LANE: usize = 4;
 /// Groups stored in the tap-major matrix. One extra group is zeros so four
 /// groups can share a tap and stay in the same add order.
+#[cfg(target_arch = "x86_64")]
 const CLIP_MAJOR_GROUPS: usize = 8;
+#[cfg(target_arch = "x86_64")]
 const MAJOR_LEN: usize = INTERP_DELAY * CLIP_MAJOR_GROUPS * INTERP_DELAY * CLIP_LANE;
 
+#[cfg(target_arch = "x86_64")]
 const _: () = assert!(CLIP_ROW_STRIDE.is_multiple_of(CLIP_LANE));
 
+#[cfg(target_arch = "x86_64")]
 const fn major_index(zi: usize, group: usize, tap: usize, lane: usize) -> usize {
     ((zi * CLIP_MAJOR_GROUPS + group) * INTERP_DELAY + tap) * CLIP_LANE + lane
 }
@@ -2082,6 +2087,7 @@ struct ClipRow {
     n: u8,
     idx: [u8; INTERP_DELAY],
     w: [f64; INTERP_DELAY],
+    #[cfg(target_arch = "x86_64")]
     spread: [f64; INTERP_DELAY * 2],
 }
 
@@ -2137,6 +2143,7 @@ fn clip_rows(tables: &InterpTables, zi: usize, alignments: &[usize]) -> Vec<Clip
             let mut n = 0usize;
             let mut idx = [0u8; INTERP_DELAY];
             let mut w = [0.0f64; INTERP_DELAY];
+            #[cfg(target_arch = "x86_64")]
             let mut spread = [0.0f64; INTERP_DELAY * 2];
             for (slot, coeff) in weight.iter().copied().enumerate() {
                 if coeff == 0.0 {
@@ -2144,8 +2151,11 @@ fn clip_rows(tables: &InterpTables, zi: usize, alignments: &[usize]) -> Vec<Clip
                 }
                 idx[n] = slot as u8;
                 w[n] = coeff;
-                spread[n * 2] = coeff;
-                spread[n * 2 + 1] = coeff;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    spread[n * 2] = coeff;
+                    spread[n * 2 + 1] = coeff;
+                }
                 n += 1;
             }
             let inv_slope = if slope.abs() <= 1.0e-12 {
@@ -2159,6 +2169,7 @@ fn clip_rows(tables: &InterpTables, zi: usize, alignments: &[usize]) -> Vec<Clip
                 n: n as u8,
                 idx,
                 w,
+                #[cfg(target_arch = "x86_64")]
                 spread,
             });
         }
@@ -2180,6 +2191,7 @@ impl ClipPlan {
             n: 0,
             idx: [0; INTERP_DELAY],
             w: [0.0; INTERP_DELAY],
+            #[cfg(target_arch = "x86_64")]
             spread: [0.0; INTERP_DELAY * 2],
         };
         let mut rows = vec![blank; INTERP_DELAY * CLIP_ROW_STRIDE].into_boxed_slice();

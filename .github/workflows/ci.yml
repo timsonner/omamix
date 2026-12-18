@@ -27,10 +27,13 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt, clippy
+          targets: aarch64-unknown-linux-gnu
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: aarch64
+        run: cargo clippy -p omamix-core --target aarch64-unknown-linux-gnu --lib -- -D warnings
       - name: test
         run: cargo test --workspace
       - name: clean tree
@@ -49,6 +52,7 @@ jobs:
             ca-certificates \
             clang \
             curl \
+            ffmpeg \
             git \
             libclang-dev \
             libegl1-mesa-dev \
@@ -66,7 +70,8 @@ jobs:
             libxrandr-dev \
             pkg-config \
             pipewire \
-            python3
+            python3 \
+            xvfb
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
         with:
@@ -80,5 +85,19 @@ jobs:
         run: cargo test --workspace --features pipewire
       - name: smoke
         run: bash scripts/ci-smoke.sh
+      - name: cue
+        env:
+          OMAMIX_CUE_BIN: target/debug/omamix
+        run: bash scripts/cue-proof.sh
+      - name: attach
+        env:
+          OMAMIX_BIN: target/debug/omamix
+        run: xvfb-run -a bash scripts/attach-proof.sh
+      - name: rate-matrix
+        env:
+          OMAMIX_BIN: target/debug/omamix
+        run: bash scripts/rate-matrix.sh
+      - name: true-peak
+        run: bash scripts/true-peak-proof.sh
       - name: clean tree
         run: test -z "$(git status --porcelain)"

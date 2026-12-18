@@ -2162,12 +2162,19 @@ fn write_tone(
     mut listen: Option<(&mut [f32], &mut [f32])>,
 ) {
     let rate = negotiated_rate(num, denom);
+    let gain = shared.params.master_linear();
+    let gain = if gain.is_finite() && gain >= 0.0 {
+        gain
+    } else {
+        0.0
+    };
     let mut phase = f32::from_bits(shared.tone_phase.load(Ordering::Relaxed));
     if !phase.is_finite() || !(0.0..1.0).contains(&phase) {
         phase = 0.0;
     }
     for index in 0..n as usize {
         let (sample, next) = advance_tone(phase, rate);
+        let sample = sample * gain;
         out_l[index] += sample;
         out_r[index] += sample;
         if let Some((left, right)) = listen.as_mut() {
@@ -2949,6 +2956,42 @@ mod tests {
         assert!(scope_l.iter().any(|sample| sample.abs() > 0.1));
         let (peak, rms) = shared.meter.load();
         let tone_peak = omamix_core::linear_to_db(0.2);
+        assert!(
+            (peak - tone_peak).abs() <= 0.1,
+            "tone peak {peak} expected {tone_peak}"
+        );
+        assert!(
+            (rms - (tone_peak - 10.0 * 2.0f32.log10())).abs() <= 0.1,
+            "tone rms {rms}"
+        );
+    }
+
+    #[test]
+    fn tone_follows_the_master_fader() {
+        let shared = ProcessShared::new();
+        shared.tone.store(true, Ordering::Release);
+        shared.params.set_master_db(-6.0);
+        let frames = 2048;
+        let zeros = vec![0.0f32; frames];
+        let inputs = [Some(StripBlockInput {
+            left: zeros.as_slice(),
+            right: zeros.as_slice(),
+        })];
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        mix_resolved_strips(
+            &shared,
+            &inputs,
+            &mut left,
+            &mut right,
+            frames as u32,
+            48_000,
+            1,
+        );
+        let (strip_peak, _) = shared.strip_meters.load(0);
+        assert!(strip_peak.is_infinite() && strip_peak.is_sign_negative());
+        let (peak, rms) = shared.meter.load();
+        let tone_peak = omamix_core::linear_to_db(0.2 * omamix_core::db_to_linear(-6.0));
         assert!(
             (peak - tone_peak).abs() <= 0.1,
             "tone peak {peak} expected {tone_peak}"

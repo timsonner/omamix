@@ -92,7 +92,7 @@ Commands: `amixer -c 0 scontents` and `amixer -c 0 contents`. Read only.
 | numid | control | value |
 | --- | --- | --- |
 | 3 | PCM Playback Switch | on |
-| 4 | PCM Playback Volume | 76,76 of 0–76, **0.00 dB** (range −76.00 dB … 0.00 dB) |
+| 4 | PCM Playback Volume | 76,76 of 0-76, **0.00 dB** (range −76.00 dB … 0.00 dB) |
 | 2 | Capture Channel Map | read-only, values 3,4 (FL, FR) |
 | 1 | Playback Channel Map | read-only, values 3,4 (FL, FR) |
 

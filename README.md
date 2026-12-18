@@ -13,7 +13,7 @@ omamix targets any Linux workstation with PipeWire and working sound drivers. It
 - The high-pass and the 10-band graphic EQ default to flat (every band at 0 dB, high-pass off). The bands are peaking sections, not shelves.
 - The compressor on each strip and on the master defaults to bypass. Its generic settings are threshold -18 dB, ratio 4:1, attack 10 ms, release 100 ms, hard knee, makeup 0 dB. Gain reduction is published per strip and for the master.
 - Noise reduction on each strip defaults to off (`nr_enabled` false, `nr_mix` 1.0). A scene file that omits those keys stays off. The stage is the pure-Rust RNNoise port (`nnnoiseless`), with that crate's built-in weights. No system library and no model file are required. It runs before the high-pass. An enabled strip adds 960 samples at 48 kHz (20 ms; other rates use the ceiling of that ratio) and Mix Mic reports that delay on top of the limiter. While any strip has noise reduction active, every other strip is delayed by the same 960 samples at 48 kHz (other rates use the ceiling of that ratio), engaging and releasing over 15 ms, so strips stay time aligned on Mix Mic and Mix Minus. With no noise reduction active, nothing is delayed. Playback strips have the same switch and start off.
-- The master fader is applied before the master limiter. Raising the master above 0 dB compresses into the -1 dBTP ceiling instead of clipping. Mix Mic and Mix Minus both follow that order. Mix Minus keeps its own limiter. The optional test tone stays after the limiter.
+- The master fader is applied before the master limiter. Raising the master above 0 dB compresses into the -1 dBTP ceiling instead of clipping. Mix Mic and Mix Minus both follow that order. Mix Minus keeps its own limiter. The optional test tone stays after the limiter and is scaled by the master fader, so the published mix level follows that fader.
 - Listen has a separate level, `listen_trim_db`, default 0 dB, range -24 to +12 dB. It changes only the monitor. Mix Mic and Mix Minus are unchanged. The scene key is optional.
 - Listen is how you hear the mix. A strip can be left out of Listen. That strip stays in Mix Mic and in recordings. There is still one monitor stream, not a per-strip headphone send. An old scene that still has `monitor_headphones` loads, and that flag does nothing and is not written back. A scene that omits `listen_exclude` loads it as false, and false is not written back. Record the mix from Mix Mic only. If a recorder also captures the Listen output, the mix is in the file twice and sounds phasey. omamix warns and does not change the recorder's links.
 - Record writes the post-limiter master to a 32-bit float stereo WAV file. The Master panel has a Record button. The file goes in `$XDG_MUSIC_DIR/omamix` when that variable is an absolute path, otherwise `$HOME/Recordings/omamix`. The name is `omamix-YYYYMMDD-HHMMSS.wav` in UTC. Recording is not stored in the scene, and opening the app does not start it.
@@ -55,16 +55,17 @@ sudo apt install clang libclang-dev pkg-config libpipewire-0.3-dev
 
 ## Build, test, and run
 
-From the repo root. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --workspace`, fmt, clippy, `bash scripts/check-agnostic.sh`, and on pull requests a whitespace diff check against the base branch. Locally you can mirror that and open the window:
+From the repo root. [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --workspace`, fmt, clippy, `bash scripts/check-agnostic.sh`, and on pull requests a whitespace diff check against the base branch. Locally you can mirror that and open the window on PipeWire:
 
 ```sh
 cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check-agnostic.sh
-cargo build -p omamix
-cargo run -p omamix
+cargo run -p omamix --features pipewire
 ```
+
+Omitting `--features pipewire` (`cargo run -p omamix`) runs the null engine for UI and dev work and does not publish Mix Mic.
 
 The `gui` feature is the default, so a normal build still links the window. A server build turns it off and links no eframe, egui, winit, or Wayland crates.
 
@@ -177,7 +178,7 @@ omamix [--list]
 
 `--save-scene` writes that command's scene before the audio client starts. The file is `$XDG_CONFIG_HOME/omamix/scene.toml`. When `XDG_CONFIG_HOME` is unset or empty, the file is `$HOME/.config/omamix/scene.toml`. `--scene PATH` uses that path for both the write and the load. User presets you save from the window are files under `$XDG_CONFIG_HOME/omamix/scenes/NAME.toml`, or `$HOME/.config/omamix/scenes/NAME.toml` when `XDG_CONFIG_HOME` is unset (typically `~/.config/omamix/scenes/`). The preset list shows each file's `NAME` (the filename without `.toml`), which is what Load preset opens. Names with spaces are allowed. Names containing `/`, `\`, or `..` are rejected. Nothing is written there until you save a preset from the window. `--scene-name NAME` loads that preset at a headless start instead of the live `scene.toml`. A missing preset prints an error and exits before the audio client starts. It does not remove or change `scene.toml`. `omactl load-preset NAME` switches a running service to a saved preset (see the omactl section). A headless start with no `--strips` and no `--scene-name` loads the live file when it is present. Strips are stored by role (`default`, `device:NODE_NAME`, `app:NAME:BINARY`, `other`), plus fader, trim, mute, and the EQ, compressor, limiter, and master-chain settings the scene already holds. PipeWire node ids are not stored. The write is a temp file in the same directory followed by a rename. The format is TOML via `serde` and `toml`, which are already in the workspace lockfile. An unreadable or invalid file prints a warning and the process starts from the CLI scene, which is empty when `--strips` was omitted. A saved `device:` name that is not a capture node on this machine becomes the default source and prints a warning.
 
-The preset list also ends with two built-in loudness starts: Stream start -14 LUFS for YouTube, Twitch, and Kick, and Voice start -16 LUFS for podcasts and voice. Load preset on one changes only the master compressor (threshold -18 dB, ratio 3:1, knee 6 dB, attack 10 ms, release 150 ms, makeup +4 dB or +2 dB), turns the master limiter on at -1 dBTP with 5 ms lookahead, and turns LUFS on. Strips, faders, trims, EQ, and routing stay as they are. These are starting points. Integrated loudness depends on your input level and on how dynamic your speech or music is, so watch the `I` reading and set strip levels and the master fader by ear. The values are not checked against a broadcast meter. Built-ins are not files and do not appear in `--scene`.
+The preset list also ends with two built-in loudness starts: Stream start -14 LUFS for YouTube, Twitch, and Kick, and Voice start -16 LUFS for podcasts and voice. Load preset on one changes only the master compressor (threshold -18 dB, ratio 3:1, knee 6 dB, attack 10 ms, release 150 ms, makeup +4 dB or +2 dB), turns the master limiter on at -1 dBTP with 5 ms lookahead, and turns LUFS on. A ceiling already stricter than -1 dBTP stays. Strips, faders, trims, EQ, and routing stay as they are. These are starting points. Integrated loudness depends on your input level and on how dynamic your speech or music is, so watch the `I` reading and set strip levels and the master fader by ear. The values are not checked against a broadcast meter. Built-ins are not files and do not appear in `--scene`.
 
 ```sh
 cargo run -p omamix --features pipewire -- --list
@@ -217,7 +218,7 @@ docs/                 spec, architecture, testing, audio baseline
 scripts/prove.sh      private PipeWire procedure
 scripts/rate-matrix.sh  Mix Mic at 44100, 48000, and 96000 and quanta 32, 64, 256, and 1024
 scripts/true-peak-proof.sh  limiter ceiling check
-scripts/listen-quality-proof.sh  UNVERIFIED headless Listen check, not in CI
+scripts/listen-quality-proof.sh  headless Listen check; skips unless OMAMIX_LISTEN_PROOF=1, not in CI
 scripts/check-agnostic.sh   CI guard against machine-specific names in code
 PKGBUILD              Arch package omamix-git
 ```

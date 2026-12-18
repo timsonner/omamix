@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# UNVERIFIED. The pipewire CI job runs scripts/ci-smoke.sh only.
-# This file is not invoked there, and it was not run for this change.
+# Headless Listen check on a private PipeWire daemon.
+# Not part of the pipewire CI job.
+# Set OMAMIX_LISTEN_PROOF=1 to run it. Otherwise the script prints SKIP and exits 0.
 set -euo pipefail
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "scripts/listen-quality-proof.sh needs bash" >&2
@@ -10,9 +11,8 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   echo "run scripts/listen-quality-proof.sh; do not source it" >&2
   return 1
 fi
-echo "UNVERIFIED: listen-quality-proof is not part of the pipewire CI job" >&2
 if [ "${OMAMIX_LISTEN_PROOF:-}" != "1" ]; then
-  echo "UNVERIFIED: set OMAMIX_LISTEN_PROOF=1 to attempt the private-daemon check" >&2
+  echo "listen-quality-proof: SKIP set OMAMIX_LISTEN_PROOF=1 to run the private-daemon check" >&2
   exit 0
 fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
