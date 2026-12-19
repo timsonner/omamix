@@ -105,9 +105,9 @@ pub struct Levels {
     pub failure: Option<String>,
     pub master_peak: f32,
     pub master_rms: f32,
-    pub master_clip: u32,
+    pub master_clip: u64,
     pub strips: Vec<(u64, f32, f32)>,
-    pub strip_clips: Vec<(u64, u32)>,
+    pub strip_clips: Vec<(u64, u64)>,
     pub strip_gr: Vec<(u64, f32)>,
     pub master_gr: f32,
     pub master_limit_gr: f32,
@@ -1923,7 +1923,7 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
         } else if let Some(rest) = line.strip_prefix("master_rms=") {
             levels.master_rms = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_clip=") {
-            levels.master_clip = parse_u32(rest)?;
+            levels.master_clip = parse_u64(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_gr=") {
             levels.master_gr = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_limit_gr=") {
@@ -1955,7 +1955,7 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
         } else if let Some(rest) = line.strip_prefix("clip\t") {
             let mut parts = rest.split('\t');
             let id = parse_u64(parts.next().unwrap_or(""))?;
-            let count = parse_u32(parts.next().unwrap_or(""))?;
+            let count = parse_u64(parts.next().unwrap_or(""))?;
             levels.strip_clips.push((id, count));
         } else if let Some(rest) = line.strip_prefix("gr\t") {
             let mut parts = rest.split('\t');

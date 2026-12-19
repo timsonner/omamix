@@ -17,7 +17,7 @@
 //! The engine still publishes −∞ for silence. A later bar draws empty below
 //! that floor. Nothing here clamps to it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::db::{self, BelowMin};
 
@@ -52,21 +52,25 @@ pub fn block_clips(peak_db: f32) -> bool {
 /// Clip blocks counted on the audio thread. The UI reads the count.
 #[derive(Debug)]
 pub struct ClipCounter {
-    count: AtomicU32,
+    count: AtomicU64,
 }
 
 impl ClipCounter {
     pub const fn new() -> Self {
         Self {
-            count: AtomicU32::new(0),
+            count: AtomicU64::new(0),
         }
     }
 
     pub fn bump(&self) {
-        self.count.fetch_add(1, Ordering::Release);
+        let _ = self
+            .count
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(1))
+            });
     }
 
-    pub fn load(&self) -> u32 {
+    pub fn load(&self) -> u64 {
         self.count.load(Ordering::Acquire)
     }
 
@@ -84,7 +88,8 @@ impl Default for ClipCounter {
 /// GUI-side clip latch. A count increase lights it until [`Self::clear`].
 #[derive(Clone, Copy, Debug)]
 pub struct ClipLatch {
-    last_seen: u32,
+    last_seen: u64,
+    primed: bool,
     latched: bool,
     last_clip_secs: f32,
     latest_clips: bool,
@@ -94,6 +99,7 @@ impl ClipLatch {
     pub fn new() -> Self {
         Self {
             last_seen: 0,
+            primed: false,
             latched: false,
             last_clip_secs: f32::NEG_INFINITY,
             latest_clips: false,
@@ -102,18 +108,25 @@ impl ClipLatch {
 
     /// Record a published clip count and the latest block peak.
     ///
-    /// A count that went down means the slot was reset, so the latch only
-    /// resyncs. A count that went up latches. A latest peak that clips also
-    /// latches, so a click during a live clip lights again on the next poll.
-    pub fn observe(&mut self, count: u32, latest_peak_db: f32, now_secs: f32) {
+    /// The first observe only stores the count, so a re-attach does not
+    /// light a false clip. Later observes use a wrapping delta: a small
+    /// forward step, including a wrap through zero, latches. A large
+    /// backward jump means the slot was reset, so the latch only resyncs.
+    /// A latest peak that clips also latches, so a click during a live clip
+    /// lights again on the next poll.
+    pub fn observe(&mut self, count: u64, latest_peak_db: f32, now_secs: f32) {
         self.latest_clips = block_clips(latest_peak_db);
-        if count < self.last_seen {
+        if !self.primed {
             self.last_seen = count;
-        } else if count != self.last_seen {
+            self.primed = true;
+        } else {
+            let delta = count.wrapping_sub(self.last_seen);
             self.last_seen = count;
-            self.latched = true;
-            if now_secs.is_finite() {
-                self.last_clip_secs = now_secs;
+            if delta != 0 && delta <= u64::MAX / 2 {
+                self.latched = true;
+                if now_secs.is_finite() {
+                    self.last_clip_secs = now_secs;
+                }
             }
         }
         if self.latest_clips {
@@ -614,6 +627,38 @@ mod tests {
         latch.observe(1, -20.0, 2.2);
         assert!(!latch.is_lit());
         latch.observe(2, -0.05, 2.3);
+        assert!(latch.is_lit());
+    }
+
+    #[test]
+    fn clip_latch_treats_wrap_as_a_clip_and_reset_or_reattach_as_quiet() {
+        let counter = ClipCounter::new();
+        counter.count.store(u64::MAX, Ordering::Release);
+        counter.bump();
+        assert_eq!(counter.load(), u64::MAX);
+
+        let mut latch = ClipLatch::new();
+        latch.observe(7, -20.0, 0.0);
+        assert!(!latch.is_lit());
+
+        let mut wrap = ClipLatch::new();
+        wrap.observe(u64::MAX - 1, -20.0, 0.0);
+        assert!(!wrap.is_lit());
+        wrap.observe(u64::MAX, -20.0, 0.1);
+        assert!(wrap.is_lit());
+        wrap.clear();
+        wrap.observe(0, -20.0, 0.2);
+        assert!(wrap.is_lit());
+        wrap.clear();
+        wrap.observe(0, -20.0, 0.3);
+        assert!(!wrap.is_lit());
+
+        latch.observe(8, -20.0, 0.4);
+        assert!(latch.is_lit());
+        latch.clear();
+        latch.observe(0, -20.0, 0.5);
+        assert!(!latch.is_lit());
+        latch.observe(1, -20.0, 0.6);
         assert!(latch.is_lit());
     }
 }

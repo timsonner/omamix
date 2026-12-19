@@ -534,7 +534,7 @@ impl StripMeterBank {
             .unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY))
     }
 
-    pub fn clip_count(&self, slot: usize) -> u32 {
+    pub fn clip_count(&self, slot: usize) -> u64 {
         self.clips
             .get(slot)
             .map(crate::meter::ClipCounter::load)

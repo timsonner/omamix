@@ -422,9 +422,9 @@ struct ScopePull {
 struct LevelSnap {
     master_peak: f32,
     master_rms: f32,
-    master_clip: u32,
+    master_clip: u64,
     strips: Vec<(u64, f32, f32)>,
-    strip_clips: Vec<(u64, u32)>,
+    strip_clips: Vec<(u64, u64)>,
     strip_gr: Vec<(u64, f32)>,
     strip_slots: Vec<(u64, u16)>,
     strip_muted: Vec<(u64, bool)>,

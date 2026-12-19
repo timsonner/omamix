@@ -145,9 +145,9 @@ pub struct WindowSnapshot {
     pub failure: Option<String>,
     pub master_peak: f32,
     pub master_rms: f32,
-    pub master_clip: u32,
+    pub master_clip: u64,
     pub strips: Vec<(u64, f32, f32)>,
-    pub strip_clips: Vec<(u64, u32)>,
+    pub strip_clips: Vec<(u64, u64)>,
     /// Block-minimum gain reduction per strip id, in dB. 0 is no reduction.
     pub strip_gr: Vec<(u64, f32)>,
     /// Master compressor gain reduction, in dB.
@@ -186,9 +186,9 @@ struct WindowView {
     failure: Mutex<Option<String>>,
     master_peak: Mutex<f32>,
     master_rms: Mutex<f32>,
-    master_clip: Mutex<u32>,
+    master_clip: Mutex<u64>,
     strips: Mutex<Vec<(u64, f32, f32)>>,
-    strip_clips: Mutex<Vec<(u64, u32)>>,
+    strip_clips: Mutex<Vec<(u64, u64)>>,
     strip_gr: Mutex<Vec<(u64, f32)>>,
     master_gr: Mutex<f32>,
     master_limit_gr: Mutex<f32>,
@@ -1881,7 +1881,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     ) = if let Some(engine) = filter.borrow().as_ref() {
         let audio = engine.shared();
         let mut best: HashMap<u64, (f32, f32)> = HashMap::new();
-        let mut clips: HashMap<u64, u32> = HashMap::new();
+        let mut clips: HashMap<u64, u64> = HashMap::new();
         let mut reductions: HashMap<u64, f32> = HashMap::new();
         let mut slots: HashMap<u64, u16> = HashMap::new();
         for (peer, tap) in &inner.taps {
@@ -1902,7 +1902,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 entry.1 = rms;
             }
             let clip = clips.entry(strip.id.0).or_insert(0);
-            *clip = clip.wrapping_add(audio.strip_meters.clip_count(slot));
+            *clip = clip.saturating_add(audio.strip_meters.clip_count(slot));
             let reduction = engine.strip_reduction(slot);
             let gr = reductions.entry(strip.id.0).or_insert(0.0);
             if reduction < *gr {
