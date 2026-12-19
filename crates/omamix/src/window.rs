@@ -9,6 +9,7 @@ use omamix_core::graph::Scene;
 use omamix_core::limit::LimitUpdate;
 use omamix_core::loudness::{LoudnessReader, LoudnessReading};
 use omamix_core::loudness_preset::{LoudnessApplyError, LoudnessStart, with_built_ins};
+use omamix_core::meter::ClipLatch;
 use omamix_core::params::STRIP_SLOT_COUNT;
 use omamix_core::record::{RecordState, RecordStatus};
 use omamix_core::scope::SCOPE_FRAMES;
@@ -24,11 +25,13 @@ pub struct WindowHost {
     attached: bool,
     audio: Audio,
     strips: Vec<(u64, StripMeters)>,
+    strip_clips: Vec<(u64, ClipLatch)>,
     strip_gr: Vec<(u64, f32)>,
     strip_slots: Vec<(u64, u16)>,
     strip_muted: Vec<(u64, bool)>,
     strip_routes: Vec<(u64, RouteState)>,
     master: StripMeters,
+    master_clip: ClipLatch,
     master_gr: f32,
     master_limit_gr: f32,
     xruns: u64,
@@ -45,6 +48,7 @@ pub struct WindowHost {
     sample_rate: u32,
     quantum: u32,
     last_frame: Option<Instant>,
+    clock: Instant,
     save_note: String,
     retarget_note: String,
     preset_name: String,
@@ -418,7 +422,9 @@ struct ScopePull {
 struct LevelSnap {
     master_peak: f32,
     master_rms: f32,
+    master_clip: u32,
     strips: Vec<(u64, f32, f32)>,
+    strip_clips: Vec<(u64, u32)>,
     strip_gr: Vec<(u64, f32)>,
     strip_slots: Vec<(u64, u16)>,
     strip_muted: Vec<(u64, bool)>,
@@ -481,11 +487,13 @@ impl WindowHost {
             attached,
             audio,
             strips: Vec::new(),
+            strip_clips: Vec::new(),
             strip_gr: Vec::new(),
             strip_slots: Vec::new(),
             strip_muted: Vec::new(),
             strip_routes: Vec::new(),
             master: StripMeters::silent(),
+            master_clip: ClipLatch::new(),
             master_gr: 0.0,
             master_limit_gr: 0.0,
             xruns: 0,
@@ -502,6 +510,7 @@ impl WindowHost {
             sample_rate: 0,
             quantum: 0,
             last_frame: None,
+            clock: Instant::now(),
             save_note: String::new(),
             retarget_note: String::new(),
             preset_name: String::new(),
@@ -788,15 +797,28 @@ impl WindowHost {
             .map(|strip| strip.id.0)
             .collect();
         self.strips.retain(|(id, _)| ids.contains(id));
+        self.strip_clips.retain(|(id, _)| ids.contains(id));
         for id in &ids {
             if !self.strips.iter().any(|(have, _)| have == id) {
                 self.strips.push((*id, StripMeters::silent()));
             }
+            if !self.strip_clips.iter().any(|(have, _)| have == id) {
+                self.strip_clips.push((*id, ClipLatch::new()));
+            }
         }
+        let now_secs = self.clock.elapsed().as_secs_f32();
         self.master
             .peak
             .update(levels.master_peak, levels.master_rms, dt);
         self.master.rms_db = levels.master_rms;
+        self.master_clip
+            .observe(levels.master_clip, levels.master_peak, now_secs);
+        self.master.clip_lit = self.master_clip.is_lit();
+        self.master.clip_on = if self.master_clip.is_active(now_secs) {
+            self.master_clip.blink_on(now_secs)
+        } else {
+            self.master_clip.is_lit()
+        };
         self.master_gr = levels.master_gr;
         self.master_limit_gr = levels.master_limit_gr;
         self.xruns = levels.xruns;
@@ -830,6 +852,21 @@ impl WindowHost {
                 .unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
             display.peak.update(peak, rms, dt);
             display.rms_db = rms;
+            let count = levels
+                .strip_clips
+                .iter()
+                .find(|(clip_id, _)| clip_id == id)
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            if let Some((_, latch)) = self.strip_clips.iter_mut().find(|(have, _)| have == id) {
+                latch.observe(count, peak, now_secs);
+                display.clip_lit = latch.is_lit();
+                display.clip_on = if latch.is_active(now_secs) {
+                    latch.blink_on(now_secs)
+                } else {
+                    latch.is_lit()
+                };
+            }
         }
         self.apply_pull(show_lufs, show_scope, show_spectrum, pull);
         self.spectrum.update(self.sample_rate, dt.max(0.0));
@@ -1550,7 +1587,9 @@ impl Audio {
                 LevelSnap {
                     master_peak: snap.master_peak,
                     master_rms: snap.master_rms,
+                    master_clip: snap.master_clip,
                     strips: snap.strips,
+                    strip_clips: snap.strip_clips,
                     strip_gr: snap.strip_gr,
                     strip_slots: snap.strip_slots,
                     strip_muted: snap.strip_muted,
@@ -1600,7 +1639,9 @@ impl Audio {
                 LevelSnap {
                     master_peak: snap.master_peak,
                     master_rms: snap.master_rms,
+                    master_clip: snap.master_clip,
                     strips: snap.strips,
+                    strip_clips: snap.strip_clips,
                     strip_gr: snap.strip_gr,
                     strip_slots: snap.strip_slots,
                     strip_muted: snap.strip_muted,
@@ -1640,7 +1681,9 @@ impl Audio {
                 LevelSnap {
                     master_peak: f32::NEG_INFINITY,
                     master_rms: f32::NEG_INFINITY,
+                    master_clip: 0,
                     strips: Vec::new(),
+                    strip_clips: Vec::new(),
                     strip_gr: Vec::new(),
                     strip_slots: Vec::new(),
                     strip_muted: Vec::new(),
@@ -1909,6 +1952,11 @@ impl eframe::App for WindowHost {
         {
             changed = true;
         }
+        if master_edit.inner.clear_clip {
+            self.master_clip.clear();
+            self.master.clip_lit = false;
+            self.master.clip_on = false;
+        }
         if master_edit.inner.record_toggle {
             let recording = matches!(
                 self.record.state,
@@ -2142,6 +2190,18 @@ impl eframe::App for WindowHost {
                                     },
                                 )
                             };
+                            if edit.clear_clip
+                                && let Some((_, latch)) =
+                                    self.strip_clips.iter_mut().find(|(have, _)| *have == id)
+                            {
+                                latch.clear();
+                                if let Some((_, meters)) =
+                                    self.strips.iter_mut().find(|(have, _)| *have == id)
+                                {
+                                    meters.clip_lit = false;
+                                    meters.clip_on = false;
+                                }
+                            }
                             if edit.remove {
                                 remove_id = Some(id);
                             }
@@ -2210,7 +2270,14 @@ impl eframe::App for WindowHost {
             self.push_scene();
         }
         self.capture_shot(ui);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let now_secs = self.clock.elapsed().as_secs_f32();
+        let clip_active = self.master_clip.is_active(now_secs)
+            || self
+                .strip_clips
+                .iter()
+                .any(|(_, latch)| latch.is_active(now_secs));
+        let wait = if clip_active { 16 } else { 33 };
+        ui.ctx().request_repaint_after(Duration::from_millis(wait));
     }
 
     fn on_exit(&mut self) {

@@ -52,10 +52,11 @@
 //! +0.0. The value matches. The sign bit of a zero does not.
 //!
 //! Each block publishes that strip's peak and RMS through [`StripMeterBank`].
-//! The sum of squares is `f64`. The callback does not hold or decay those
-//! numbers. [`crate::meter::MeterDisplay`] does, on the UI side. The same
-//! post-fader frames go into [`crate::scope::ScopeBank`]. A full ring drops
-//! the frames that do not fit.
+//! A block whose peak is at or above [`crate::meter::CLIP_THRESHOLD_DBFS`]
+//! also bumps that slot's clip count. The sum of squares is `f64`. The
+//! callback does not hold or decay those numbers. [`crate::meter::MeterDisplay`]
+//! does, on the UI side. The same post-fader frames go into
+//! [`crate::scope::ScopeBank`]. A full ring drops the frames that do not fit.
 //!
 //! For a constant input of amplitude `A` and a settled pan, a gain step from
 //! `g0` to `g1` moves each output sample by at most
@@ -499,22 +500,30 @@ impl Default for StripParamBank {
 /// Per-strip block meters. The audio callback writes. The UI reads.
 ///
 /// Slot `n` matches the tap slot in [`StripParamBank`]. A fresh slot is
-/// silence (−∞ dB), not 0 dBFS.
+/// silence (−∞ dB), not 0 dBFS. Each slot also keeps a clip count that
+/// [`Self::store`] bumps when the block peak clips.
 #[derive(Debug)]
 pub struct StripMeterBank {
     slots: [BlockMeter; STRIP_SLOT_COUNT],
+    clips: [crate::meter::ClipCounter; STRIP_SLOT_COUNT],
 }
 
 impl StripMeterBank {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| BlockMeter::new()),
+            clips: std::array::from_fn(|_| crate::meter::ClipCounter::new()),
         }
     }
 
     pub fn store(&self, slot: usize, peak_db: f32, rms_db: f32) {
         if let Some(meter) = self.slots.get(slot) {
             meter.store(peak_db, rms_db);
+        }
+        if crate::meter::block_clips(peak_db)
+            && let Some(counter) = self.clips.get(slot)
+        {
+            counter.bump();
         }
     }
 
@@ -525,9 +534,19 @@ impl StripMeterBank {
             .unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY))
     }
 
+    pub fn clip_count(&self, slot: usize) -> u32 {
+        self.clips
+            .get(slot)
+            .map(crate::meter::ClipCounter::load)
+            .unwrap_or(0)
+    }
+
     pub fn reset_slot(&self, slot: usize) {
         if let Some(meter) = self.slots.get(slot) {
             meter.reset();
+        }
+        if let Some(counter) = self.clips.get(slot) {
+            counter.reset();
         }
     }
 }
@@ -2248,6 +2267,119 @@ mod tests {
         let mut other = vec![0.0f32; 8];
         assert!(reads.pop(0, &mut got, &mut other) >= 1);
         near(got[0], sine[0] * gain, 1.0e-5);
+    }
+
+    fn process_clip_block(
+        mixer: &mut StripMixer,
+        bank: &StripParamBank,
+        meters: &StripMeterBank,
+        inputs: &[Option<StripBlockInput<'_>>],
+        frames: usize,
+    ) {
+        let mut limit = LimitReader::bypassed();
+        let mut eq = EqReader::flat();
+        let mut comp = CompReader::bypassed();
+        let mut scopes = ScopeBank::with_capacity(frames);
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        mixer.process(
+            bank,
+            &mut eq,
+            &mut comp,
+            &mut limit,
+            meters,
+            &mut scopes,
+            inputs,
+            &mut left,
+            &mut right,
+            48_000,
+        );
+    }
+
+    #[test]
+    fn a_full_scale_strip_block_bumps_the_clip_count() {
+        let frames = 480;
+        let hot = vec![1.0f32; frames];
+        let quiet = vec![db::db_to_linear(-1.0); frames];
+        let bank = StripParamBank::new();
+        let meters = StripMeterBank::new();
+        let mut mixer = StripMixer::new(48_000);
+        mixer.align_to_targets(&bank, 1);
+        process_clip_block(
+            &mut mixer,
+            &bank,
+            &meters,
+            &[Some(StripBlockInput {
+                left: hot.as_slice(),
+                right: hot.as_slice(),
+            })],
+            frames,
+        );
+        assert_eq!(meters.clip_count(0), 1);
+        process_clip_block(
+            &mut mixer,
+            &bank,
+            &meters,
+            &[Some(StripBlockInput {
+                left: quiet.as_slice(),
+                right: quiet.as_slice(),
+            })],
+            frames,
+        );
+        assert_eq!(meters.clip_count(0), 1);
+        meters.reset_slot(0);
+        assert_eq!(meters.clip_count(0), 0);
+    }
+
+    #[test]
+    fn a_disabled_or_muted_strip_does_not_bump_the_clip_count() {
+        let frames = 480;
+        let hot = vec![1.0f32; frames];
+        let inputs = [Some(StripBlockInput {
+            left: hot.as_slice(),
+            right: hot.as_slice(),
+        })];
+        for update in [
+            StripParamUpdate::Enabled(false),
+            StripParamUpdate::Mute(true),
+        ] {
+            let bank = StripParamBank::new();
+            assert!(bank.apply(0, update));
+            let meters = StripMeterBank::new();
+            let mut mixer = StripMixer::new(48_000);
+            mixer.align_to_targets(&bank, 1);
+            process_clip_block(&mut mixer, &bank, &meters, &inputs, frames);
+            assert_eq!(meters.clip_count(0), 0);
+        }
+    }
+
+    #[test]
+    fn two_slots_keep_separate_clip_counts() {
+        let frames = 480;
+        let hot = vec![1.0f32; frames];
+        let quiet = minus_20_sine(frames);
+        let bank = StripParamBank::new();
+        let meters = StripMeterBank::new();
+        let mut mixer = StripMixer::new(48_000);
+        mixer.align_to_targets(&bank, 2);
+        process_clip_block(
+            &mut mixer,
+            &bank,
+            &meters,
+            &[
+                Some(StripBlockInput {
+                    left: hot.as_slice(),
+                    right: hot.as_slice(),
+                }),
+                Some(StripBlockInput {
+                    left: quiet.as_slice(),
+                    right: quiet.as_slice(),
+                }),
+            ],
+            frames,
+        );
+        assert_eq!(meters.clip_count(0), 1);
+        assert_eq!(meters.clip_count(1), 0);
     }
 
     #[test]
