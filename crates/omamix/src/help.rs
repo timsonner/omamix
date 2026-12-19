@@ -127,6 +127,8 @@ pub enum Control {
     TapCounters,
     StripMeter,
     MasterMeter,
+    StripClip,
+    MasterClip,
     LufsReading,
     MasterGainReduction,
     Latency,
@@ -235,6 +237,8 @@ impl Control {
         Control::TapCounters,
         Control::StripMeter,
         Control::MasterMeter,
+        Control::StripClip,
+        Control::MasterClip,
         Control::LufsReading,
         Control::MasterGainReduction,
         Control::Latency,
@@ -338,6 +342,8 @@ pub fn label(control: Control) -> &'static str {
         | Control::TapCounters
         | Control::StripMeter
         | Control::MasterMeter
+        | Control::StripClip
+        | Control::MasterClip
         | Control::LufsReading
         | Control::MasterGainReduction
         | Control::Latency
@@ -502,6 +508,8 @@ pub fn tooltip(control: Control) -> &'static str {
         }
         Control::StripMeter => "Live level of this strip. Keep peaks out of the red.",
         Control::MasterMeter => "Live level of the whole mix.",
+        Control::StripClip => "Clipping. Turn this strip down. Click to clear.",
+        Control::MasterClip => "Clipping. Turn the master down. Click to clear.",
         Control::LufsReading => "Loudness now, over 3 seconds, and since the last reset.",
         Control::MasterGainReduction => {
             "How much the compressor and the limiter are turning the mix down right now."

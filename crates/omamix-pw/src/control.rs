@@ -105,7 +105,9 @@ pub struct Levels {
     pub failure: Option<String>,
     pub master_peak: f32,
     pub master_rms: f32,
+    pub master_clip: u64,
     pub strips: Vec<(u64, f32, f32)>,
+    pub strip_clips: Vec<(u64, u64)>,
     pub strip_gr: Vec<(u64, f32)>,
     pub master_gr: f32,
     pub master_limit_gr: f32,
@@ -154,7 +156,9 @@ impl Levels {
             failure: None,
             master_peak: f32::NEG_INFINITY,
             master_rms: f32::NEG_INFINITY,
+            master_clip: 0,
             strips: Vec::new(),
+            strip_clips: Vec::new(),
             strip_gr: Vec::new(),
             master_gr: 0.0,
             master_limit_gr: 0.0,
@@ -205,7 +209,9 @@ impl Clone for Levels {
             failure: self.failure.clone(),
             master_peak: self.master_peak,
             master_rms: self.master_rms,
+            master_clip: self.master_clip,
             strips: self.strips.clone(),
+            strip_clips: self.strip_clips.clone(),
             strip_gr: self.strip_gr.clone(),
             master_gr: self.master_gr,
             master_limit_gr: self.master_limit_gr,
@@ -1674,6 +1680,7 @@ fn encode_levels(levels: &Levels) -> String {
     ));
     lines.push(format!("master_peak={}", hex_f32(levels.master_peak)));
     lines.push(format!("master_rms={}", hex_f32(levels.master_rms)));
+    lines.push(format!("master_clip={}", levels.master_clip));
     lines.push(format!("master_gr={}", hex_f32(levels.master_gr)));
     lines.push(format!(
         "master_limit_gr={}",
@@ -1703,6 +1710,9 @@ fn encode_levels(levels: &Levels) -> String {
             hex_f32(*peak),
             hex_f32(*rms)
         ));
+    }
+    for (id, count) in &levels.strip_clips {
+        lines.push(format!("clip\t{id}\t{count}"));
     }
     for (id, gr) in &levels.strip_gr {
         lines.push(format!("gr\t{id}\t{}", hex_f32(*gr)));
@@ -1912,6 +1922,8 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             levels.master_peak = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_rms=") {
             levels.master_rms = parse_f32(rest)?;
+        } else if let Some(rest) = line.strip_prefix("master_clip=") {
+            levels.master_clip = parse_u64(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_gr=") {
             levels.master_gr = parse_f32(rest)?;
         } else if let Some(rest) = line.strip_prefix("master_limit_gr=") {
@@ -1940,6 +1952,11 @@ fn decode_levels(body: &str) -> Result<Levels, ControlError> {
             let peak = parse_f32(parts.next().unwrap_or(""))?;
             let rms = parse_f32(parts.next().unwrap_or(""))?;
             levels.strips.push((id, peak, rms));
+        } else if let Some(rest) = line.strip_prefix("clip\t") {
+            let mut parts = rest.split('\t');
+            let id = parse_u64(parts.next().unwrap_or(""))?;
+            let count = parse_u64(parts.next().unwrap_or(""))?;
+            levels.strip_clips.push((id, count));
         } else if let Some(rest) = line.strip_prefix("gr\t") {
             let mut parts = rest.split('\t');
             let id = parse_u64(parts.next().unwrap_or(""))?;
@@ -2367,6 +2384,7 @@ fn legacy_levels_body(body: &str) -> bool {
             || line.starts_with("failure=")
             || line.starts_with("master_peak=")
             || line.starts_with("master_rms=")
+            || line.starts_with("master_clip=")
             || line.starts_with("master_gr=")
             || line.starts_with("master_limit_gr=")
             || line.starts_with("xruns=")
@@ -2378,6 +2396,7 @@ fn legacy_levels_body(body: &str) -> bool {
             || line.starts_with("quantum=")
             || line.starts_with("default=")
             || line.starts_with("strip\t")
+            || line.starts_with("clip\t")
             || line.starts_with("gr\t")
             || line.starts_with("slot\t")
             || line.starts_with("muted\t")
@@ -2814,6 +2833,24 @@ mod levels_protocol_tests {
         assert_eq!(older.null_cycles, 0);
         assert!(older.double_capture.is_empty());
         assert_eq!(older.sample_rate, 48_000);
+        assert_eq!(older.master_clip, 0);
+        assert!(older.strip_clips.is_empty());
+    }
+
+    #[test]
+    fn clip_counts_round_trip_and_absent_lines_are_zero() {
+        let mut levels = sample_levels(-20.0);
+        levels.master_clip = 4;
+        levels.strip_clips.push((1, 7));
+        let encoded = encode_levels(&levels);
+        assert!(encoded.contains("master_clip=4"), "{encoded}");
+        assert!(encoded.contains("clip\t1\t7"), "{encoded}");
+        let decoded = decode_levels(&encoded).unwrap();
+        assert_eq!(decoded.master_clip, 4);
+        assert_eq!(decoded.strip_clips, vec![(1, 7)]);
+        let older = decode_levels("published=1\nready=1\nmaster_peak=ff800000\n").unwrap();
+        assert_eq!(older.master_clip, 0);
+        assert!(older.strip_clips.is_empty());
     }
 
     fn encode_levels_legacy(levels: &Levels) -> String {
