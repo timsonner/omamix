@@ -541,12 +541,18 @@ impl WindowHost {
     }
 
     fn refresh_preset_names(&mut self) {
+        self.reload_preset_names(false);
+    }
+
+    fn reload_preset_names(&mut self, announce: bool) {
         match omamix_core::list_scene_presets() {
             Ok(user) => {
-                let scenes_dir = omamix_core::scenes_config_dir()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|_| "?".to_string());
-                self.preset_note = preset_refresh_note(user.len(), &scenes_dir);
+                if announce {
+                    let scenes_dir = omamix_core::scenes_config_dir()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|_| "?".to_string());
+                    self.preset_note = preset_refresh_note(user.len(), &scenes_dir);
+                }
                 self.preset_names = with_built_ins(user);
             }
             Err(err) => {
@@ -2104,7 +2110,7 @@ impl eframe::App for WindowHost {
                         self.load_preset(now);
                     }
                     if bar.refresh_presets {
-                        self.refresh_preset_names();
+                        self.reload_preset_names(true);
                     }
                     self.preset_pick = bar.preset_pick;
                     if bar.refresh_sources {

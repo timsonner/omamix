@@ -1,6 +1,6 @@
 use crate::help::{
-    self, Control, HEADER_MIC_OFF, HEADER_MIC_ON, HOVER_LINE, MASTER_FADER_TITLE, hint,
-    hint_enabled, label, tooltip,
+    self, Control, HEADER_MIC_OFF, HEADER_MIC_ON, MASTER_FADER_TITLE, hint, hint_above,
+    hint_above_enabled, label, tooltip,
 };
 use eframe::egui;
 use omamix_core::Strip;
@@ -157,7 +157,7 @@ fn header_mic_widget(ui: &mut egui::Ui, mic: &HeaderMic) -> (Option<bool>, egui:
             ui.add_enabled(false, egui::Button::new(HEADER_MIC_OFF)),
             Control::HeaderMic,
         );
-        ui.label(&mic.note);
+        hint(ui.label(&mic.note), Control::HeaderMicPick);
         return (None, response);
     }
     let mut mute = mic.mute;
@@ -398,12 +398,14 @@ pub fn strip_panel(
                 edit.clear_clip = meter_column(ui, meters, Control::StripMeter, Control::StripClip);
                 ui.vertical(|ui| {
                     hint(ui.label(label(Control::StripLevel)), Control::StripLevel);
-                    let response = hint(db_fader(ui, &mut edit.fader_db), Control::StripLevel);
+                    let response =
+                        hint_above(db_fader(ui, &mut edit.fader_db), Control::StripLevel);
                     fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
                 ui.vertical(|ui| {
                     hint(ui.label(label(Control::StripTrim)), Control::StripTrim);
-                    let response = hint(trim_fader(ui, &mut edit.trim_db), Control::StripTrim);
+                    let response =
+                        hint_above(trim_fader(ui, &mut edit.trim_db), Control::StripTrim);
                     fader_db_readout(ui, &mut edit.trim_db, &response, FaderInputKind::Trim);
                 });
             });
@@ -424,7 +426,7 @@ pub fn strip_panel(
             }
             ui.horizontal(|ui| {
                 hint(ui.label(label(Control::Pan)), Control::Pan);
-                let pan_resp = hint(
+                let pan_resp = hint_above(
                     ui.add(
                         egui::Slider::new(&mut edit.pan, -1.0..=1.0)
                             .step_by(0.05)
@@ -493,7 +495,7 @@ pub fn strip_panel(
                 );
                 ui.horizontal(|ui| {
                     hint(ui.label(label(Control::NrAmount)), Control::NrAmount);
-                    hint(
+                    hint_above(
                         ui.add(
                             egui::Slider::new(&mut edit.nr.mix, 0.0..=1.0)
                                 .step_by(0.05)
@@ -555,9 +557,10 @@ fn strip_header(ui: &mut egui::Ui, name: &str, source_muted: bool) {
         ui.set_min_height(22.0);
         ui.strong(name);
         ui.add_space(8.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(58.0, 16.0), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(58.0, 16.0), egui::Sense::hover());
         if source_muted {
             paint_muted_badge(ui, rect);
+            hint(response, Control::SourceMuted);
         }
     });
 }
@@ -697,7 +700,10 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 ui.label(label(Control::ListenVolume)),
                 Control::ListenVolume,
             );
-            let response = hint(listen_fader(ui, &mut edit.listen_trim_db), Control::ListenVolume);
+            let response = hint_above(
+                listen_fader(ui, &mut edit.listen_trim_db),
+                Control::ListenVolume,
+            );
             fader_db_readout(
                 ui,
                 &mut edit.listen_trim_db,
@@ -711,12 +717,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                 );
             }
             for app in view.double_capture {
-                hint(
-                    ui.label(format!(
-                        "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
-                    )),
-                    Control::DoubleCapture,
-                );
+                hint(ui.label(double_capture_line(app)), Control::DoubleCapture);
             }
             for line in listen_lines(
                 edit.monitor_mix,
@@ -751,7 +752,8 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
                     meter_column(ui, view.meters, Control::MasterMeter, Control::MasterClip);
                 ui.vertical(|ui| {
                     hint(ui.label(label(Control::MasterLevel)), Control::MasterLevel);
-                    let response = hint(db_fader(ui, &mut edit.fader_db), Control::MasterLevel);
+                    let response =
+                        hint_above(db_fader(ui, &mut edit.fader_db), Control::MasterLevel);
                     fader_db_readout(ui, &mut edit.fader_db, &response, FaderInputKind::Channel);
                 });
             });
@@ -976,7 +978,7 @@ fn eq_controls(
             Control::HighPass,
         );
         let slider_w = ui.available_width().max(80.0);
-        hint_enabled(
+        hint_above_enabled(
             ui.add_sized(
                 [slider_w, ui.spacing().interact_size.y],
                 egui::Slider::new(&mut edit.hpf_hz, HPF_MIN_HZ..=HPF_MAX_HZ)
@@ -993,7 +995,7 @@ fn eq_controls(
                     ui.set_width(band_w);
                     hint(ui.label(band_caption(*hz)), Control::EqBand);
                     let inactive = EqSettings::flat(sample_rate).band_disabled(index);
-                    let response = hint(
+                    let response = hint_above(
                         band_fader(ui, &mut edit.bands[index], !inactive, fader_w),
                         Control::EqBand,
                     );
@@ -1140,7 +1142,7 @@ fn range_slider(
     suffix: &str,
     control: Control,
 ) {
-    hint(
+    hint_above(
         ui.add(
             egui::Slider::new(value, range)
                 .text(label(control))
@@ -1452,11 +1454,19 @@ fn meter_y(rect: egui::Rect, db: f32) -> f32 {
 #[cfg(test)]
 pub(crate) const FADER_INPUT_HINT: &str = "Drag a fader, or click it and use arrow keys. Shift fine, PageUp/PageDown coarse, double-click or Home for 0 dB, Ctrl-click to type. Faders set this strip's level in Mix Mic. Use Mix Mic as the microphone in OBS or Chrome.";
 
-pub(crate) const NOBODY_LISTENING: &str = "Mix Mic: nobody listening. Faders shape Mix Mic, which OBS and Chrome can use as a microphone. Turn on Listen to hear it.";
+pub(crate) const NOBODY_LISTENING: &str = "Nobody is using Mix Mic yet.";
 
 pub(crate) const ROUTED_THROUGH_LISTEN: &str = "Routed apps are heard only through Listen.";
 
 const HARDWARE_MONITOR_HINT: &str = "If this device has hardware mic monitoring, set it to playback so you do not hear your voice twice.";
+
+fn double_capture_line(app: &str) -> String {
+    format!("Double capture: {app}. Record Mix Mic only.")
+}
+
+fn detail_is_healthy(detail: &str) -> bool {
+    detail == "Mix Mic published" || detail == "attached"
+}
 
 const SPEAKER_WARNING: &str = "This output looks like speakers. A live mic can pick it up.";
 
@@ -2204,36 +2214,19 @@ pub(crate) fn window_bar(ui: &mut egui::Ui, bar: WindowBar<'_>) -> WindowBarEdit
         }
         hint(ui.label(format!("xruns {}", bar.xruns)), Control::Xruns);
         ui.separator();
-        ui.label(bar.detail);
-        hint(ui.label(bar.mix_count), Control::MixMicClients);
+        if !bar.detail.is_empty() && !detail_is_healthy(bar.detail) {
+            ui.label(bar.detail);
+        }
+        let mix = hint(ui.label(bar.mix_count), Control::MixMicClients);
+        if bar.routed.is_some() {
+            hint(mix, Control::RoutedApps);
+        }
     });
-    hint(
-        ui.label(format!(
-            "listen underruns {}   overruns {}   fill {}",
-            bar.listen_underruns, bar.listen_overruns, bar.listen_fill
-        )),
-        Control::ListenCounters,
-    );
-    hint(
-        ui.label(format!(
-            "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
-            bar.null_cycles, bar.short_cycles, bar.nonfinite, bar.quantum_changes, bar.quantum
-        )),
-        Control::TapCounters,
-    );
     for app in bar.double_capture {
-        hint(
-            ui.label(format!(
-                "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic. {app}"
-            )),
-            Control::DoubleCapture,
-        );
+        hint(ui.label(double_capture_line(app)), Control::DoubleCapture);
     }
     if let Some(text) = bar.nobody {
         hint(ui.label(text), Control::NobodyListening);
-    }
-    if let Some(text) = bar.routed {
-        hint(ui.label(text), Control::RoutedApps);
     }
     if !bar.retarget_note.is_empty() {
         ui.label(bar.retarget_note);
@@ -2289,7 +2282,30 @@ pub(crate) fn window_bar(ui: &mut egui::Ui, bar: WindowBar<'_>) -> WindowBarEdit
         ui.label(bar.preset_note);
     }
     ui.separator();
-    ui.label(HOVER_LINE);
+    let diagnostics = egui::CollapsingHeader::new("Diagnostics")
+        .id_salt("header-diagnostics")
+        .show(ui, |ui| {
+            hint(
+                ui.label(format!(
+                    "listen underruns {}   overruns {}   fill {}",
+                    bar.listen_underruns, bar.listen_overruns, bar.listen_fill
+                )),
+                Control::ListenCounters,
+            );
+            hint(
+                ui.label(format!(
+                    "null {}   short {}   nonfinite {}   quantum changes {}   quantum {}",
+                    bar.null_cycles,
+                    bar.short_cycles,
+                    bar.nonfinite,
+                    bar.quantum_changes,
+                    bar.quantum
+                )),
+                Control::TapCounters,
+            );
+        });
+    let diagnostics_header = hint(diagnostics.header_response, Control::ListenCounters);
+    hint(diagnostics_header, Control::TapCounters);
     ui.horizontal(|ui| {
         if hint(
             ui.button(label(Control::RefreshSources)),
@@ -3282,7 +3298,7 @@ mod tests {
         let idle = mix_mic_copy(0, false, false);
         assert_eq!(idle.count, "Mix Mic: 0 listening");
         assert_eq!(idle.nobody, Some(NOBODY_LISTENING));
-        assert!(idle.nobody.unwrap().contains("nobody listening"));
+        assert!(idle.nobody.unwrap().contains("Nobody is using Mix Mic yet"));
         assert!(idle.routed.is_none());
         let hearing = mix_mic_copy(1, false, false);
         assert!(hearing.nobody.is_none());
@@ -3292,6 +3308,36 @@ mod tests {
         let routed = mix_mic_copy(2, true, true);
         assert_eq!(routed.routed, Some(ROUTED_THROUGH_LISTEN));
         assert!(routed.nobody.is_none());
+    }
+
+    #[test]
+    fn header_normal_state_hides_verbose_copy() {
+        let header = paint_header_bar();
+        assert!(!header.contains("listen underruns"));
+        assert!(!header.contains("quantum changes"));
+        assert!(!header.contains("Hover over any control"));
+        assert!(!header.contains("Faders shape Mix Mic"));
+        assert!(header.contains("Nobody is using Mix Mic yet."));
+        assert!(header.contains("Double capture: Recorder. Record Mix Mic only."));
+        assert!(header.contains("Diagnostics"));
+        assert!(!header.contains("Mix Mic published"));
+        assert!(!header.contains("Routed apps are heard only through Listen."));
+    }
+
+    #[test]
+    fn hint_above_paints_strip_and_master() {
+        let _ = paint_app_strip(true);
+        let _ = paint_device_strip();
+        let _ = paint_full_master();
+        let (align, alternatives) = crate::help::tooltip_aligns_above();
+        assert_eq!(align, egui::RectAlign::TOP_START);
+        assert!(
+            alternatives
+                .iter()
+                .all(|align| *align != egui::RectAlign::BOTTOM
+                    && *align != egui::RectAlign::BOTTOM_START
+                    && *align != egui::RectAlign::BOTTOM_END)
+        );
     }
 
     fn setup_device(
@@ -3518,6 +3564,7 @@ mod tests {
 
     const HEADER_CONTROLS: &[Control] = &[
         Control::HeaderMic,
+        Control::HeaderMicPick,
         Control::PresetName,
         Control::SavePreset,
         Control::PresetList,
@@ -3567,6 +3614,7 @@ mod tests {
         Control::CompMakeup,
         Control::StripMeter,
         Control::StripClip,
+        Control::SourceMuted,
         Control::RouteStatus,
         Control::PeerRate,
         Control::RouteSilent,
@@ -3576,6 +3624,7 @@ mod tests {
     const DEVICE_CONTROLS: &[Control] = &[
         Control::StripMeter,
         Control::StripClip,
+        Control::SourceMuted,
         Control::StripLevel,
         Control::StripTrim,
         Control::DbReadout,
@@ -3678,7 +3727,7 @@ mod tests {
         let apps = vec!["Recorder".to_string()];
         let mic = HeaderMic {
             mute: false,
-            note: String::new(),
+            note: HEADER_MIC_PICK.to_string(),
         };
         let ctx = egui::Context::default();
         let output = ctx.run_ui(wide_raw(0.0, None), |ui| {
@@ -3735,7 +3784,7 @@ mod tests {
                 48_000,
                 expand,
                 StripFace {
-                    source_muted: false,
+                    source_muted: true,
                     scope: Some(&wave),
                     route: Some(RouteState::Routed),
                     monitor_mix: false,
@@ -3761,7 +3810,7 @@ mod tests {
                 48_000,
                 false,
                 StripFace {
-                    source_muted: false,
+                    source_muted: true,
                     scope: None,
                     route: None,
                     monitor_mix: true,
@@ -3947,7 +3996,7 @@ mod tests {
 
         crate::help::clear_registered();
         let header = paint_header_bar();
-        assert!(header.contains(HOVER_LINE));
+        assert!(!header.contains("Hover over any control"));
         assert!(header.contains("Refresh sources"));
         assert!(header.contains("Source"));
         assert!(!header.contains("Drag a fader"));
