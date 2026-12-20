@@ -7,8 +7,15 @@ use egui::Response;
 
 pub const HEADER_MIC_OFF: &str = "Mic mute";
 pub const HEADER_MIC_ON: &str = "Mic muted";
-pub const HOVER_LINE: &str = "Hover over any control to see what it does.";
 pub const MASTER_FADER_TITLE: &str = "Master";
+
+const TOOLTIP_ABOVE_ALIGN: egui::RectAlign = egui::RectAlign::TOP_START;
+const TOOLTIP_ABOVE_ALTERNATIVES: &[egui::RectAlign] = &[
+    egui::RectAlign::TOP_END,
+    egui::RectAlign::TOP,
+    egui::RectAlign::RIGHT,
+    egui::RectAlign::LEFT,
+];
 
 #[cfg(test)]
 thread_local! {
@@ -25,26 +32,60 @@ pub fn take_registered() -> BTreeSet<Control> {
     REGISTERED.with(|set| std::mem::take(&mut *set.borrow_mut()))
 }
 
-pub fn hint(response: Response, control: Control) -> Response {
+pub fn tooltip_aligns_above() -> (egui::RectAlign, &'static [egui::RectAlign]) {
+    (TOOLTIP_ABOVE_ALIGN, TOOLTIP_ABOVE_ALTERNATIVES)
+}
+
+fn register(control: Control) {
     #[cfg(test)]
     REGISTERED.with(|set| {
         set.borrow_mut().insert(control);
     });
+    #[cfg(not(test))]
+    let _ = control;
+}
+
+pub fn hint(response: Response, control: Control) -> Response {
+    register(control);
     let text = tooltip(control);
     response.on_hover_text(text).on_disabled_hover_text(text)
 }
 
-pub fn hint_enabled(response: Response, control: Control) -> Response {
-    #[cfg(test)]
-    REGISTERED.with(|set| {
-        set.borrow_mut().insert(control);
+fn show_tooltip_above(response: &Response, text: &'static str, disabled: bool) {
+    if response.dragged() || response.drag_started() {
+        return;
+    }
+    let (align, alternatives) = tooltip_aligns_above();
+    let mut tip = if disabled {
+        egui::Tooltip::for_disabled(response)
+    } else {
+        egui::Tooltip::for_enabled(response)
+    };
+    tip.popup = tip.popup.align(align).align_alternatives(alternatives);
+    tip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
     });
-    response.on_hover_text(tooltip(control))
+}
+
+pub fn hint_above(response: Response, control: Control) -> Response {
+    register(control);
+    let text = tooltip(control);
+    show_tooltip_above(&response, text, false);
+    show_tooltip_above(&response, text, true);
+    response
+}
+
+pub fn hint_above_enabled(response: Response, control: Control) -> Response {
+    register(control);
+    show_tooltip_above(&response, tooltip(control), false);
+    response
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Control {
     HeaderMic,
+    HeaderMicPick,
     PresetName,
     SavePreset,
     PresetList,
@@ -129,6 +170,7 @@ pub enum Control {
     MasterMeter,
     StripClip,
     MasterClip,
+    SourceMuted,
     LufsReading,
     MasterGainReduction,
     Latency,
@@ -155,6 +197,7 @@ impl Control {
     #[cfg(test)]
     pub const ALL: &'static [Control] = &[
         Control::HeaderMic,
+        Control::HeaderMicPick,
         Control::PresetName,
         Control::SavePreset,
         Control::PresetList,
@@ -239,6 +282,7 @@ impl Control {
         Control::MasterMeter,
         Control::StripClip,
         Control::MasterClip,
+        Control::SourceMuted,
         Control::LufsReading,
         Control::MasterGainReduction,
         Control::Latency,
@@ -344,6 +388,8 @@ pub fn label(control: Control) -> &'static str {
         | Control::MasterMeter
         | Control::StripClip
         | Control::MasterClip
+        | Control::SourceMuted
+        | Control::HeaderMicPick
         | Control::LufsReading
         | Control::MasterGainReduction
         | Control::Latency
@@ -372,6 +418,9 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::HeaderMic => {
             "Mutes your mic strip everywhere omamix sends it. Click again to unmute."
         }
+        Control::HeaderMicPick => {
+            "No single mic strip was found. Mute your mic with its strip's M button."
+        }
         Control::PresetName => "Name for the preset you are about to save.",
         Control::SavePreset => {
             "Saves the current mixer as a named preset. Your live settings keep autosaving as usual."
@@ -389,13 +438,13 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::Source => "The device or app the next strip will carry.",
         Control::AddStrip => "Adds a strip for the picked source to the mixer.",
         Control::StripLevel => {
-            "How loud this strip is in the mix. Ctrl-click to type a value, double-click for 0 dB."
+            "Strip level in the mix. Default 0 dB. Ctrl-click to type, double-click for 0 dB."
         }
         Control::StripTrim => {
-            "Boosts or cuts the input before the effects and fader. Set it so the meter peaks below red."
+            "Boosts or cuts the input before effects and fader. Default 0 dB. Keep meter peaks out of the red."
         }
         Control::DbReadout => "Click to type an exact value in dB.",
-        Control::Pan => "Moves this strip left or right. Double-click to center.",
+        Control::Pan => "Moves this strip left or right. Default center. Double-click to center.",
         Control::Mute => "Mute: silences this strip in every output.",
         Control::Solo => "Solo: plays only soloed strips, so you can check one source alone.",
         Control::RemoveStrip => {
@@ -418,27 +467,35 @@ pub fn tooltip(control: Control) -> &'static str {
         }
         Control::Effects => "Noise reduction, EQ and compressor for this strip only.",
         Control::NoiseReduction => {
-            "Removes steady background noise like fans and hiss. Adds about 20 ms of delay."
+            "Removes steady background noise like fans and hiss. Adds about 20 ms of delay. Default off."
         }
-        Control::NrAmount => "How much of the cleaned sound to use. 1.0 is fully cleaned.",
+        Control::NrAmount => "How much cleaned sound to use. Default 1.0, fully cleaned.",
         Control::StripGainReduction => {
             "How much the compressor is turning this strip down right now."
         }
-        Control::Eq => "Turns the equalizer on. Moving any band turns it on for you.",
+        Control::Eq => "Turns the equalizer on. Moving any band turns it on for you. Default off.",
         Control::Flat => "Sets every EQ band back to 0 dB.",
-        Control::HighPass => "Cuts rumble below the cutoff, like desk bumps and breath pops.",
-        Control::HighPassCutoff => "Sounds below this frequency are cut. 80 Hz suits most voices.",
+        Control::HighPass => {
+            "Cuts rumble below the cutoff, like desk bumps and breath pops. Default off."
+        }
+        Control::HighPassCutoff => {
+            "Sounds below this frequency are cut. Default 80 Hz, which suits most voices."
+        }
         Control::EqBand => {
-            "Boosts or cuts sound around this frequency. Ctrl-click to type, double-click for 0 dB."
+            "Boosts or cuts around this frequency. Default 0 dB. Ctrl-click to type, double-click for 0 dB."
         }
-        Control::Compressor => "Evens out loud and quiet parts so the level stays steady.",
-        Control::CompThreshold => "Level where the compressor starts turning sound down.",
+        Control::Compressor => {
+            "Evens out loud and quiet parts so the level stays steady. Default off."
+        }
+        Control::CompThreshold => {
+            "Level where compression starts. Default -18 dB; lower compresses more."
+        }
         Control::CompRatio => {
-            "How hard it turns down. 4:1 means 4 dB over the threshold comes out as 1 dB."
+            "How hard it turns down. Default 4:1: 4 dB over the threshold comes out as 1 dB."
         }
-        Control::CompAttack => "How fast it reacts when sound gets loud.",
-        Control::CompRelease => "How fast it lets go after sound gets quiet again.",
-        Control::CompMakeup => "Turns the result back up after compressing.",
+        Control::CompAttack => "How fast it reacts when sound gets loud. Default 10 ms.",
+        Control::CompRelease => "How fast it lets go after sound gets quiet. Default 100 ms.",
+        Control::CompMakeup => "Turns the result back up after compressing. Default 0 dB.",
         Control::Lufs => {
             "Shows loudness in LUFS, the unit streaming sites use. Around -14 to -16 suits streams."
         }
@@ -451,37 +508,41 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::Listen => "Plays the mix to your headphones so you hear what Mix Mic sends.",
         Control::ListenOn => "Which headphones or speakers Listen plays to.",
         Control::ListenVolume => {
-            "Your headphone volume only. Mix Mic and recordings do not change."
+            "Headphone volume only. Default 0 dB. Mix Mic and recordings do not change."
         }
         Control::MixMinus => {
             "Adds a second mic, Mix Minus, for call apps. It is the mix without strips you leave out."
         }
         Control::Record => "Record the master output to a WAV file in the omamix recordings folder",
         Control::Ducking => {
-            "Lowers the other strips while you talk, like a radio DJ, then brings them back."
+            "Lowers the other strips while you talk, like a radio DJ, then brings them back. Default off."
         }
-        Control::DuckTrigger => "The strip whose sound makes the others duck. Auto uses your mic.",
-        Control::DuckThreshold => "How loud the trigger must be before ducking starts.",
-        Control::DuckDepth => "How far the other strips drop while ducking, in dB.",
-        Control::DuckAttack => "How fast the others drop once you start talking.",
-        Control::DuckRelease => "How fast the others come back after you stop.",
-        Control::DuckHold => "How long to wait after you stop before bringing the others back.",
+        Control::DuckTrigger => {
+            "The strip whose sound makes the others duck. Default Auto uses your mic."
+        }
+        Control::DuckThreshold => {
+            "How loud the trigger must be before ducking starts. Default -24 dB."
+        }
+        Control::DuckDepth => "How far the other strips drop while ducking. Default 10 dB.",
+        Control::DuckAttack => "How fast the others drop once you start talking. Default 10 ms.",
+        Control::DuckRelease => "How fast the others come back after you stop. Default 200 ms.",
+        Control::DuckHold => {
+            "How long to wait after you stop before the others come back. Default 250 ms."
+        }
         Control::MasterLevel => {
-            "Overall level of the mix, before the limiter. Changes Mix Mic and Mix Minus, not just Listen."
+            "Overall mix level before the limiter. Default 0 dB. Affects Mix Mic and Mix Minus."
         }
         Control::ResetIntegrated => "Starts the long-term loudness reading over.",
         Control::MasterEq => "Equalizer for the whole mix.",
         Control::ChainBypass => "Skips this master effect without losing its settings.",
         Control::ChainUp => "Moves this effect earlier in the master chain.",
         Control::ChainDown => "Moves this effect later in the master chain.",
-        Control::LimitCeiling => {
-            "The loudest the mix can ever get. Peaks above it are held down so they never clip."
-        }
+        Control::LimitCeiling => "The loudest the mix can get. Default -1 dBTP.",
         Control::LimitLookahead => {
-            "How far ahead the limiter looks to catch peaks. More is smoother but adds delay."
+            "How far ahead the limiter looks. Default 5 ms; more is smoother but adds delay."
         }
-        Control::ResetCeiling => "Sets the ceiling back to the default.",
-        Control::ResetLookahead => "Sets the lookahead back to the default.",
+        Control::ResetCeiling => "Sets the ceiling back to -1 dBTP.",
+        Control::ResetLookahead => "Sets the lookahead back to 5 ms.",
         Control::TypeDb => "Type a level like -6 or +3, then press Enter.",
         Control::TypeOk => "Applies the typed value.",
         Control::TypeCancel => "Closes without changing the level.",
@@ -510,6 +571,7 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::MasterMeter => "Live level of the whole mix.",
         Control::StripClip => "Clipping. Turn this strip down. Click to clear.",
         Control::MasterClip => "Clipping. Turn the master down. Click to clear.",
+        Control::SourceMuted => "This device is muted in the system mixer, outside omamix.",
         Control::LufsReading => "Loudness now, over 3 seconds, and since the last reset.",
         Control::MasterGainReduction => {
             "How much the compressor and the limiter are turning the mix down right now."
@@ -517,7 +579,7 @@ pub fn tooltip(control: Control) -> &'static str {
         Control::Latency => "Delay the master chain adds before sound reaches Mix Mic.",
         Control::RouteStatus => "Whether omamix has moved this app's sound in yet.",
         Control::DoubleCapture => {
-            "This app is recording Mix Mic and Listen, so the mix is in the file twice."
+            "This app records both Mix Mic and the Listen output, so the mix is recorded twice and will sound phasey. Capture only Mix Mic."
         }
         Control::PeerRate => "This strip's source rate, and the mix rate when they differ.",
         Control::ListenRateFault => {
@@ -576,7 +638,7 @@ mod tests {
             let cap = if *control == Control::AutoRoute {
                 160
             } else {
-                110
+                140
             };
             assert!(
                 text.chars().count() <= cap,
@@ -584,8 +646,55 @@ mod tests {
                 text.chars().count()
             );
             assert!(!text.contains('\u{2014}'), "{control:?}");
+            assert!(!text.contains('\u{2013}'), "{control:?}");
             assert!(seen.insert(*control), "duplicate {control:?}");
         }
         assert_eq!(seen.len(), Control::ALL.len());
+    }
+
+    #[test]
+    fn tooltip_aligns_above_the_widget() {
+        let (align, alternatives) = tooltip_aligns_above();
+        assert_eq!(align, egui::RectAlign::TOP_START);
+        assert!(!alternatives.is_empty());
+        for candidate in alternatives {
+            assert_ne!(*candidate, egui::RectAlign::BOTTOM);
+            assert_ne!(*candidate, egui::RectAlign::BOTTOM_START);
+            assert_ne!(*candidate, egui::RectAlign::BOTTOM_END);
+        }
+    }
+
+    #[test]
+    fn value_control_tooltips_name_the_default() {
+        let controls = [
+            Control::StripLevel,
+            Control::MasterLevel,
+            Control::StripTrim,
+            Control::ListenVolume,
+            Control::Pan,
+            Control::NrAmount,
+            Control::HighPassCutoff,
+            Control::EqBand,
+            Control::CompThreshold,
+            Control::CompRatio,
+            Control::CompAttack,
+            Control::CompRelease,
+            Control::CompMakeup,
+            Control::DuckThreshold,
+            Control::DuckDepth,
+            Control::DuckAttack,
+            Control::DuckRelease,
+            Control::DuckHold,
+            Control::DuckTrigger,
+            Control::LimitCeiling,
+            Control::LimitLookahead,
+        ];
+        for control in controls {
+            let text = tooltip(control);
+            assert!(
+                text.contains("Default"),
+                "{control:?} tooltip is missing Default: {text}"
+            );
+        }
     }
 }
