@@ -112,6 +112,8 @@ impl Waveform {
 pub struct StripMeters {
     pub peak: MeterDisplay,
     pub rms_db: f32,
+    pub clip_lit: bool,
+    pub clip_on: bool,
 }
 
 impl StripMeters {
@@ -119,6 +121,8 @@ impl StripMeters {
         Self {
             peak: MeterDisplay::new(),
             rms_db: f32::NEG_INFINITY,
+            clip_lit: false,
+            clip_on: false,
         }
     }
 }
@@ -223,6 +227,7 @@ pub struct StripEdit {
     pub mix_minus_exclude: bool,
     pub listen_exclude: bool,
     pub remove: bool,
+    pub clear_clip: bool,
     pub nr: NrEdit,
     pub eq: EqEdit,
     pub comp: CompEdit,
@@ -259,6 +264,7 @@ pub struct MasterEdit {
     pub reset_integrated: bool,
     pub publish_mix_minus: bool,
     pub record_toggle: bool,
+    pub clear_clip: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +366,7 @@ pub fn strip_panel(
         mix_minus_exclude: strip.mix_minus_exclude,
         listen_exclude: strip.listen_exclude,
         remove: false,
+        clear_clip: false,
         nr: NrEdit {
             enabled: strip.nr_enabled,
             mix: strip.nr_mix,
@@ -388,7 +395,7 @@ pub fn strip_panel(
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                meter_column(ui, meters, Control::StripMeter);
+                edit.clear_clip = meter_column(ui, meters, Control::StripMeter, Control::StripClip);
                 ui.vertical(|ui| {
                     hint(ui.label(label(Control::StripLevel)), Control::StripLevel);
                     let response = hint(db_fader(ui, &mut edit.fader_db), Control::StripLevel);
@@ -631,6 +638,7 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
         reset_integrated: false,
         publish_mix_minus: view.publish_mix_minus,
         record_toggle: false,
+        clear_clip: false,
     };
     ui.group(|ui| {
         let width = ui.available_width();
@@ -739,7 +747,8 @@ pub fn master_panel(ui: &mut egui::Ui, view: MasterView<'_>) -> MasterEdit {
             hint(ui.label(MASTER_FADER_TITLE), Control::MasterLevel);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                meter_column(ui, view.meters, Control::MasterMeter);
+                edit.clear_clip =
+                    meter_column(ui, view.meters, Control::MasterMeter, Control::MasterClip);
                 ui.vertical(|ui| {
                     hint(ui.label(label(Control::MasterLevel)), Control::MasterLevel);
                     let response = hint(db_fader(ui, &mut edit.fader_db), Control::MasterLevel);
@@ -1375,14 +1384,35 @@ fn paint_scope(ui: &egui::Ui, rect: egui::Rect, wave: &Waveform) {
     );
 }
 
-fn meter_column(ui: &mut egui::Ui, meters: &StripMeters, control: Control) {
+fn meter_column(
+    ui: &mut egui::Ui,
+    meters: &StripMeters,
+    control: Control,
+    clip_control: Control,
+) -> bool {
     ui.vertical(|ui| {
         hint(ui.label("meter"), control);
+        let (led_rect, led) = ui.allocate_exact_size(egui::vec2(18.0, 12.0), egui::Sense::click());
+        hint(led.clone(), clip_control);
+        paint_clip_led(ui, led_rect, meters.clip_lit, meters.clip_on);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(18.0, 220.0), egui::Sense::hover());
         hint(response, control);
         paint_meter(ui, rect, meters.rms_db, meters.peak.peak_db());
-    });
+        led.clicked()
+    })
+    .inner
+}
+
+fn paint_clip_led(ui: &mut egui::Ui, rect: egui::Rect, lit: bool, on: bool) {
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let color = if lit && on {
+        egui::Color32::from_rgb(220, 48, 48)
+    } else {
+        egui::Color32::from_rgb(70, 40, 42)
+    };
+    painter.circle_filled(center, 5.0, color);
 }
 
 fn paint_meter(ui: &mut egui::Ui, rect: egui::Rect, rms_db: f32, peak_db: f32) {
@@ -3536,6 +3566,7 @@ mod tests {
         Control::CompRelease,
         Control::CompMakeup,
         Control::StripMeter,
+        Control::StripClip,
         Control::RouteStatus,
         Control::PeerRate,
         Control::RouteSilent,
@@ -3544,6 +3575,7 @@ mod tests {
 
     const DEVICE_CONTROLS: &[Control] = &[
         Control::StripMeter,
+        Control::StripClip,
         Control::StripLevel,
         Control::StripTrim,
         Control::DbReadout,
@@ -3588,6 +3620,7 @@ mod tests {
         Control::DoubleCapture,
         Control::ListenRateFault,
         Control::MasterMeter,
+        Control::MasterClip,
         Control::LufsReading,
         Control::MasterGainReduction,
         Control::Latency,

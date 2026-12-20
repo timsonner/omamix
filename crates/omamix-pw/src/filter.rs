@@ -386,8 +386,10 @@ pub struct ProcessShared {
     pub observed_rate: Arc<AtomicU32>,
     /// Smoother state. Only the data loop (`process` and `clear_tap_slot`) touches it.
     mixer: RtMixer,
-    /// Master block peak and RMS, after the master fader.
+    /// Master block peak and RMS, after the master limiter.
     pub meter: AtomicMeter,
+    /// Master clip blocks, after the master limiter.
+    pub master_clip: omamix_core::meter::ClipCounter,
     /// Per-strip block peak and RMS, post-fader, before the master fader.
     pub strip_meters: StripMeterBank,
     /// Post-fader strip rings and the master ring. The writer drops when full.
@@ -571,6 +573,7 @@ impl ProcessShared {
                 observed_rate: Arc::new(AtomicU32::new(0)),
                 mixer: RtMixer::new(48_000),
                 meter: AtomicMeter::new(),
+                master_clip: omamix_core::meter::ClipCounter::new(),
                 strip_meters: StripMeterBank::new(),
                 scopes: RtScopes::new(),
                 record: RtRecord {
@@ -2098,6 +2101,9 @@ pub(crate) fn mix_resolved_strips(
     shared.record.push(out_l, out_r);
     let (peak, rms) = omamix_core::meter::block_peak_rms(out_l, out_r);
     shared.meter.store(peak, rms);
+    if omamix_core::meter::block_clips(peak) {
+        shared.master_clip.bump();
+    }
 }
 
 /// One 440 Hz sample at amplitude 0.2, and the next phase in `0.0..1.0`.
@@ -2699,6 +2705,7 @@ mod tests {
         let (peak, rms) = shared.strip_meters.load(1);
         assert!(peak.is_infinite() && peak.is_sign_negative());
         assert!(rms.is_infinite() && rms.is_sign_negative());
+        assert_eq!(shared.strip_meters.clip_count(1), 0);
     }
 
     #[test]
@@ -2882,6 +2889,8 @@ mod tests {
         assert_minus_20_sine(strip_peak, strip_rms);
         let (peak, rms) = shared.meter.load();
         assert_minus_20_sine(peak, rms);
+        assert_eq!(shared.master_clip.load(), 0);
+        assert_eq!(shared.strip_meters.clip_count(0), 0);
         let mut scope_l = vec![0.0f32; frames];
         let mut scope_r = vec![0.0f32; frames];
         assert_eq!(
@@ -3000,6 +3009,63 @@ mod tests {
             (rms - (tone_peak - 10.0 * 2.0f32.log10())).abs() <= 0.1,
             "tone rms {rms}"
         );
+    }
+
+    #[test]
+    fn master_full_scale_bumps_the_clip_count_and_a_quiet_tone_does_not() {
+        let mut filter = MixFilter::without_filter();
+        let mut chain = MasterChain::standard();
+        assert!(chain.set_bypass(1, true));
+        filter.apply_chain(&chain);
+        let shared = filter.shared();
+        let frames = 480;
+        let hot = vec![1.0f32; frames];
+        let inputs = [Some(StripBlockInput {
+            left: hot.as_slice(),
+            right: hot.as_slice(),
+        })];
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        for _ in 0..8 {
+            mix_resolved_strips(
+                shared.as_ref(),
+                &inputs,
+                &mut left,
+                &mut right,
+                frames as u32,
+                48_000,
+                1,
+            );
+        }
+        assert!(shared.master_clip.load() > 0);
+        assert!(shared.strip_meters.clip_count(0) > 0);
+
+        let quiet_shared = ProcessShared::new();
+        let sine = minus_20_sine(frames);
+        let quiet_inputs = [Some(StripBlockInput {
+            left: sine.as_slice(),
+            right: sine.as_slice(),
+        })];
+        mix_resolved_strips(
+            &quiet_shared,
+            &quiet_inputs,
+            &mut left,
+            &mut right,
+            frames as u32,
+            48_000,
+            1,
+        );
+        mix_resolved_strips(
+            &quiet_shared,
+            &quiet_inputs,
+            &mut left,
+            &mut right,
+            frames as u32,
+            48_000,
+            1,
+        );
+        assert_eq!(quiet_shared.master_clip.load(), 0);
+        assert_eq!(quiet_shared.strip_meters.clip_count(0), 0);
     }
 
     #[test]

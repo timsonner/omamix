@@ -33,6 +33,147 @@ pub const PEAK_DECAY_DB_PER_SEC: f32 = 20.0;
 /// [`BlockMeter`] and [`MeterDisplay`] keep publishing −∞ for silence.
 pub const METER_BAR_FLOOR_DB: f32 = -60.0;
 
+/// Peak at or above this dBFS counts as a clip. About 0.9886 linear.
+pub const CLIP_THRESHOLD_DBFS: f32 = -0.1;
+
+/// How long the clip LED keeps blinking after the last observed clip.
+pub const CLIP_BLINK_HOLD_SECS: f32 = 0.5;
+
+/// Half period of the clip LED blink. About 4 Hz.
+pub const CLIP_BLINK_HALF_PERIOD_SECS: f32 = 0.125;
+
+/// True when `peak_db` is finite and at or above [`CLIP_THRESHOLD_DBFS`].
+///
+/// Silence (−∞) and NaN do not clip.
+pub fn block_clips(peak_db: f32) -> bool {
+    peak_db.is_finite() && peak_db >= CLIP_THRESHOLD_DBFS
+}
+
+/// Clip blocks counted on the audio thread. The UI reads the count.
+#[derive(Debug)]
+pub struct ClipCounter {
+    count: AtomicU64,
+}
+
+impl ClipCounter {
+    pub const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn bump(&self) {
+        let _ = self
+            .count
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(1))
+            });
+    }
+
+    pub fn load(&self) -> u64 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub fn reset(&self) {
+        self.count.store(0, Ordering::Release);
+    }
+}
+
+impl Default for ClipCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// GUI-side clip latch. A count increase lights it until [`Self::clear`].
+#[derive(Clone, Copy, Debug)]
+pub struct ClipLatch {
+    last_seen: u64,
+    primed: bool,
+    latched: bool,
+    last_clip_secs: f32,
+    latest_clips: bool,
+}
+
+impl ClipLatch {
+    pub fn new() -> Self {
+        Self {
+            last_seen: 0,
+            primed: false,
+            latched: false,
+            last_clip_secs: f32::NEG_INFINITY,
+            latest_clips: false,
+        }
+    }
+
+    /// Record a published clip count and the latest block peak.
+    ///
+    /// The first observe only stores the count, so a re-attach does not
+    /// light a false clip. Later observes use a wrapping delta: a small
+    /// forward step, including a wrap through zero, latches. A large
+    /// backward jump means the slot was reset, so the latch only resyncs.
+    /// A latest peak that clips also latches, so a click during a live clip
+    /// lights again on the next poll.
+    pub fn observe(&mut self, count: u64, latest_peak_db: f32, now_secs: f32) {
+        self.latest_clips = block_clips(latest_peak_db);
+        if !self.primed {
+            self.last_seen = count;
+            self.primed = true;
+        } else {
+            let delta = count.wrapping_sub(self.last_seen);
+            self.last_seen = count;
+            if delta != 0 && delta <= u64::MAX / 2 {
+                self.latched = true;
+                if now_secs.is_finite() {
+                    self.last_clip_secs = now_secs;
+                }
+            }
+        }
+        if self.latest_clips {
+            self.latched = true;
+            if now_secs.is_finite() {
+                self.last_clip_secs = now_secs;
+            }
+        }
+    }
+
+    pub fn is_active(&self, now_secs: f32) -> bool {
+        if self.latest_clips {
+            return true;
+        }
+        now_secs.is_finite()
+            && self.last_clip_secs.is_finite()
+            && now_secs - self.last_clip_secs <= CLIP_BLINK_HOLD_SECS
+    }
+
+    pub fn is_lit(&self) -> bool {
+        self.latched
+    }
+
+    pub fn clear(&mut self) {
+        self.latched = false;
+        self.latest_clips = false;
+        self.last_clip_secs = f32::NEG_INFINITY;
+    }
+
+    pub fn blink_on(&self, now_secs: f32) -> bool {
+        if !self.is_active(now_secs) || !now_secs.is_finite() {
+            return false;
+        }
+        let step = (now_secs / CLIP_BLINK_HALF_PERIOD_SECS).floor();
+        if !step.is_finite() {
+            return false;
+        }
+        (step as i64).rem_euclid(2) == 0
+    }
+}
+
+impl Default for ClipLatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const SILENCE_PAIR: u64 = {
     let bits = f32::NEG_INFINITY.to_bits() as u64;
     bits | (bits << 32)
@@ -430,5 +571,94 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn block_clips_at_the_threshold_and_not_below_or_non_finite() {
+        assert_eq!(CLIP_THRESHOLD_DBFS, -0.1);
+        assert!(!block_clips(-0.11));
+        assert!(block_clips(-0.1));
+        assert!(block_clips(0.0));
+        assert!(block_clips(6.0));
+        assert!(!block_clips(f32::NEG_INFINITY));
+        assert!(!block_clips(f32::NAN));
+    }
+
+    #[test]
+    fn clip_counter_starts_at_zero_bumps_and_resets() {
+        let counter = ClipCounter::new();
+        assert_eq!(counter.load(), 0);
+        counter.bump();
+        assert_eq!(counter.load(), 1);
+        counter.bump();
+        assert_eq!(counter.load(), 2);
+        counter.reset();
+        assert_eq!(counter.load(), 0);
+    }
+
+    #[test]
+    fn clip_latch_holds_after_a_clip_and_clears_on_request() {
+        let mut latch = ClipLatch::new();
+        assert!(!latch.is_lit());
+        assert!(!latch.is_active(0.0));
+        latch.observe(0, f32::NEG_INFINITY, 0.0);
+        assert!(!latch.is_lit());
+
+        latch.observe(1, -0.1, 1.0);
+        assert!(latch.is_lit());
+        assert!(latch.is_active(1.0));
+        let first = latch.blink_on(1.0);
+        let second = latch.blink_on(1.0 + CLIP_BLINK_HALF_PERIOD_SECS);
+        assert_ne!(first, second);
+
+        latch.observe(1, -20.0, 1.0 + CLIP_BLINK_HOLD_SECS + 0.01);
+        assert!(latch.is_lit());
+        assert!(!latch.is_active(1.0 + CLIP_BLINK_HOLD_SECS + 0.01));
+        assert!(!latch.blink_on(1.0 + CLIP_BLINK_HOLD_SECS + 0.01));
+
+        latch.clear();
+        assert!(!latch.is_lit());
+        latch.observe(1, -20.0, 2.0);
+        assert!(!latch.is_lit());
+
+        latch.observe(2, -20.0, 2.1);
+        assert!(latch.is_lit());
+        latch.clear();
+        latch.observe(1, -20.0, 2.2);
+        assert!(!latch.is_lit());
+        latch.observe(2, -0.05, 2.3);
+        assert!(latch.is_lit());
+    }
+
+    #[test]
+    fn clip_latch_treats_wrap_as_a_clip_and_reset_or_reattach_as_quiet() {
+        let counter = ClipCounter::new();
+        counter.count.store(u64::MAX, Ordering::Release);
+        counter.bump();
+        assert_eq!(counter.load(), u64::MAX);
+
+        let mut latch = ClipLatch::new();
+        latch.observe(7, -20.0, 0.0);
+        assert!(!latch.is_lit());
+
+        let mut wrap = ClipLatch::new();
+        wrap.observe(u64::MAX - 1, -20.0, 0.0);
+        assert!(!wrap.is_lit());
+        wrap.observe(u64::MAX, -20.0, 0.1);
+        assert!(wrap.is_lit());
+        wrap.clear();
+        wrap.observe(0, -20.0, 0.2);
+        assert!(wrap.is_lit());
+        wrap.clear();
+        wrap.observe(0, -20.0, 0.3);
+        assert!(!wrap.is_lit());
+
+        latch.observe(8, -20.0, 0.4);
+        assert!(latch.is_lit());
+        latch.clear();
+        latch.observe(0, -20.0, 0.5);
+        assert!(!latch.is_lit());
+        latch.observe(1, -20.0, 0.6);
+        assert!(latch.is_lit());
     }
 }

@@ -145,7 +145,9 @@ pub struct WindowSnapshot {
     pub failure: Option<String>,
     pub master_peak: f32,
     pub master_rms: f32,
+    pub master_clip: u64,
     pub strips: Vec<(u64, f32, f32)>,
+    pub strip_clips: Vec<(u64, u64)>,
     /// Block-minimum gain reduction per strip id, in dB. 0 is no reduction.
     pub strip_gr: Vec<(u64, f32)>,
     /// Master compressor gain reduction, in dB.
@@ -184,7 +186,9 @@ struct WindowView {
     failure: Mutex<Option<String>>,
     master_peak: Mutex<f32>,
     master_rms: Mutex<f32>,
+    master_clip: Mutex<u64>,
     strips: Mutex<Vec<(u64, f32, f32)>>,
+    strip_clips: Mutex<Vec<(u64, u64)>>,
     strip_gr: Mutex<Vec<(u64, f32)>>,
     master_gr: Mutex<f32>,
     master_limit_gr: Mutex<f32>,
@@ -220,7 +224,9 @@ impl WindowView {
             failure: Mutex::new(None),
             master_peak: Mutex::new(f32::NEG_INFINITY),
             master_rms: Mutex::new(f32::NEG_INFINITY),
+            master_clip: Mutex::new(0),
             strips: Mutex::new(Vec::new()),
+            strip_clips: Mutex::new(Vec::new()),
             strip_gr: Mutex::new(Vec::new()),
             master_gr: Mutex::new(0.0),
             master_limit_gr: Mutex::new(0.0),
@@ -266,7 +272,9 @@ impl WindowView {
         self.published.store(snap.published, Ordering::Relaxed);
         *lock_mutex(&self.master_peak) = snap.master_peak;
         *lock_mutex(&self.master_rms) = snap.master_rms;
+        *lock_mutex(&self.master_clip) = snap.master_clip;
         *lock_mutex(&self.strips) = snap.strips;
+        *lock_mutex(&self.strip_clips) = snap.strip_clips;
         *lock_mutex(&self.strip_gr) = snap.strip_gr;
         *lock_mutex(&self.master_gr) = snap.master_gr;
         *lock_mutex(&self.master_limit_gr) = snap.master_limit_gr;
@@ -349,7 +357,9 @@ impl WindowEngine {
             failure: lock_mutex(&self.view.failure).clone(),
             master_peak: *lock_mutex(&self.view.master_peak),
             master_rms: *lock_mutex(&self.view.master_rms),
+            master_clip: *lock_mutex(&self.view.master_clip),
             strips: lock_mutex(&self.view.strips).clone(),
+            strip_clips: lock_mutex(&self.view.strip_clips).clone(),
             strip_gr: lock_mutex(&self.view.strip_gr).clone(),
             master_gr: *lock_mutex(&self.view.master_gr),
             master_limit_gr: *lock_mutex(&self.view.master_limit_gr),
@@ -1854,7 +1864,9 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     let (
         master_peak,
         master_rms,
+        master_clip,
         strips,
+        strip_clips,
         strip_gr,
         master_gr,
         master_limit_gr,
@@ -1869,6 +1881,7 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
     ) = if let Some(engine) = filter.borrow().as_ref() {
         let audio = engine.shared();
         let mut best: HashMap<u64, (f32, f32)> = HashMap::new();
+        let mut clips: HashMap<u64, u64> = HashMap::new();
         let mut reductions: HashMap<u64, f32> = HashMap::new();
         let mut slots: HashMap<u64, u16> = HashMap::new();
         for (peer, tap) in &inner.taps {
@@ -1888,6 +1901,8 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
             if rms > entry.1 {
                 entry.1 = rms;
             }
+            let clip = clips.entry(strip.id.0).or_insert(0);
+            *clip = clip.saturating_add(audio.strip_meters.clip_count(slot));
             let reduction = engine.strip_reduction(slot);
             let gr = reductions.entry(strip.id.0).or_insert(0.0);
             if reduction < *gr {
@@ -1901,6 +1916,10 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         for (id, (peak, rms)) in best {
             strips.push((id, peak, rms));
         }
+        let mut strip_clips = Vec::new();
+        for (id, count) in clips {
+            strip_clips.push((id, count));
+        }
         let mut strip_gr = Vec::new();
         for (id, gr) in reductions {
             strip_gr.push((id, gr));
@@ -1910,10 +1929,13 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
             strip_slots.push((id, slot));
         }
         let (master_peak, master_rms) = audio.meter.load();
+        let master_clip = audio.master_clip.load();
         (
             master_peak,
             master_rms,
+            master_clip,
             strips,
+            strip_clips,
             strip_gr,
             engine.master_comp_reduction(),
             engine.master_limit_reduction(),
@@ -1937,6 +1959,8 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         (
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
+            0,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             0.0,
@@ -1979,7 +2003,9 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
                 failure: None,
                 master_peak,
                 master_rms,
+                master_clip,
                 strips: strips.clone(),
+                strip_clips: strip_clips.clone(),
                 strip_gr: strip_gr.clone(),
                 master_gr,
                 master_limit_gr,
@@ -2031,7 +2057,9 @@ fn publish_view(shared: &LoopShared, filter: &RefCell<Option<MixFilter>>) {
         failure: None,
         master_peak,
         master_rms,
+        master_clip,
         strips,
+        strip_clips,
         strip_gr,
         master_gr,
         master_limit_gr,
